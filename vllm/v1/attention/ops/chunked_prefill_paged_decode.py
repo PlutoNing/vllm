@@ -306,6 +306,18 @@ def chunked_prefill_paged_decode(
     is_block_table_ptr: bool = False,
     causal: bool = True,
 ):
+    """【ROCM_ATTN 核心前向调度器：无需重排 Batch 的“Prefill + Decode 两棒接力”机制】
+    对比 `FLASH_ATTN`（单内核全包）和 `FLASHINFER`（先在 CPU 重排切片再调两个内核），本函数展示了第三种工程范式——**GPU 侧按 `query_len` 原地掩码过滤接力**：
+      - **第一棒（处理所有 `query_len > 1` 的 Prefill / Chunked Prefill 请求）**：
+        只要当前混合 Batch 中 `max_query_len > 1`，就启动 Triton 内核 `context_attention_fwd(..., skip_decode=True)`。
+        注意 `skip_decode=True`：该内核每个 CTA 处理一个序列时先读 `query_start_loc`，发现 `q_len == 1` 就立刻 `return` 不动 `output`！
+      - **第二棒（处理所有 `query_len == 1` 的 Decode 请求）**：
+        检查当前配置是否满足 AMD 手写 HIP C++ PagedAttention 内核的硬约束 (`use_rocm_custom_paged_attention` + 紧凑布局 + 2的幂次块大小)：
+          * **满足 (Fast Path)**：分配每 256 个 KV token 一段的 Split-KV 临时归约缓冲区 (`tmp_output`, `exp_sums`, `max_logits`)，
+            调用 `ops.paged_attention_rocm`（`csrc/rocm/attention.cu`，内部同样利用 `query_start_loc` 自动跳过 `q_len > 1` 的 Prefill 行！）。
+          * **不满足 (Fallback Path)**：例如开启了滑动窗口、Sinks、非标 `head_size` 或混合模型大 `block_size`（如 544/2048），
+            自动回退到上方的 `kernel_paged_attention_2d(..., filter_by_query_len=True)`，用 Triton 完美兼容任意步长与逻辑子块寻址！
+    """
     if sm_scale is None:
         sm_scale = 1.0 / (query.shape[2] ** 0.5)
 

@@ -279,3 +279,72 @@ GPUModelRunner.execute_model(scheduler_output)  (CPUModelRunner 同理)
    - **CPU 多指令集调度范式**：`backends/cpu_attn.py` 与 `backends/mla/amx_mla.py`
    - **NVIDIA 工业级双雄**：Unified 模式的 `backends/flash_attn.py` vs Split-Batch Plan-Run 模式的 `backends/flashinfer.py`
    - **AMD ROCm 双路线**：HIP+Triton 混合的 `backends/rocm_attn.py` vs AITER 三段式的 `backends/rocm_aiter_fa.py` / `backends/rocm_aiter_unified_attn.py`
+
+---
+
+## 六、开发者视角深度对比：`FLASH_ATTN` vs `ROCM_ATTN` vs `TRITON_ATTN` (含 `TRITON_MLA`)
+
+如果你作为底层后端开发者去维护或编写这三个后端，虽然它们对上都继承 `AttentionBackend` 四件套，但在内部面临着 **6 个核心工程维度的迥异权衡**：
+
+| 工程维度 | `FLASH_ATTN` (`flash_attn.py`) | `ROCM_ATTN` (`rocm_attn.py` + `chunked_prefill_paged_decode.py`) | `TRITON_ATTN` (`triton_attn.py`) & `TRITON_MLA` (`triton_mla.py`) |
+| :--- | :--- | :--- | :--- |
+| **1. KV Cache 物理内存布局契约** | 标准 4D `NHD`: `(B, N, H_kv, D)`。<br/>但因 Hopper/Blackwell 使用硬件 **TMA**，当 `H_kv=1` 时必须调 `canonicalize_singleton_dim_strides` 修复 16B 对齐。 | **非对称硬件特化布局 (`LHBNC`)**：<br/>通过 `customize_spec` 把 K/V 拆成两个外层大平面 (`[2, B, ...]`)；`PagedAttention.split_kv_cache` 进一步将 K 重塑为 **5D `x`-packed** `(B, H, D//x, N, x)`（16B 合并点积），将 V 重塑为 **转置 4D** `(B, H, D, N)`（沿序列连续加权）。 | 标准 4D `NHD`（任意 stride 兼容）。<br/>独创 **内联 Scale 雕刻术**：在 `customize_spec` 中给每个 head 尾部多塞 4B float32，用 `as_strided` 零拷贝切出 per-token-head 动态量化 Scale 视图。 |
+| **2. 混合 Batch (Prefill + Decode) 调度策略** | **真·单核 Unified**：<br/>`reorder_batch_threshold=None`，一次 `flash_attn_varlen_func` 同时算完任意长度的混合请求。 | **不重排 + 两棒 GPU 掩码接力**：<br/>`reorder_batch_threshold=None`；第一棒 Triton `context_attention_fwd(skip_decode=True)` 只算 `q_len>1`；第二棒 HIP `paged_attention_rocm`（或 Triton 2D fallback）只算 `q_len==1`！ | **`TRITON_ATTN`**：单核 Unified（纯 Decode 小 Batch 切 3D，含 Prefill 走 2D）。<br/>**`TRITON_MLA`**：继承 `MLACommon`，设置 `reorder_batch_threshold=1` 强制重排拆开，Prefill 委托给 `mla/prefill/`，自己只写 `forward_mqa`。 |
+| **3. 小 Batch Decode 的并行度不足 (Split-KV) 解法** | 沉入 C++ / CuTe 内核内部（FlashDecoding / FA3 Dynamic Split），在 `build()` 时通过 C++ `get_scheduler_metadata` 生成动态分块与信号量计划。 | 在 Python `chunked_prefill_paged_decode` 中按每 256 个 KV token 切一刀，每次动态 `torch.empty` 分配 `tmp_output`/`exp_sums`/`max_logits` 传给 `ops.paged_attention_rocm`。 | **`TRITON_ATTN`**：Builder 初始化时算好 `seq_threshold_3D = 128 // H_kv` 并预分配私有 16 段归约张量；小 Batch 时发 3D Grid + `reduce_segments`。<br/>**`TRITON_MLA`**：向全局共享 `WorkspaceManager` 申请 `num_kv_splits` 空间，调两阶段 `decode_attention_fwd`。 |
+| **4. 缓存写入 (`do_kv_cache_update`) 对称性** | 统一调用 `reshape_and_cache_flash`。 | **双路径严格配对**：块大小 16/32 且内存紧凑时调 HIP C++ `ops.reshape_and_cache`；混合模型存在 padding 空隙或大块时同步切回步长感知的 `triton_reshape_and_cache_flash`。 | 普通模式调 `triton_reshape_and_cache_flash`；细粒度量化调 `triton_reshape_and_cache_flash_per_token_head_quant`。 |
+| **5. 编译与 JIT 预热负担** | FA2/FA3 静态编译进 `.so`；FA4 是 CuTe-DSL 运行时 JIT，必须写 `FA4DenseAttentionKernel(VllmJitKernel)` 在启动期枚举形状 AOT 预编译，否则首请求卡顿。 | HIP 内核静态编译了有限宏模板（仅 `block_size` 16/32、`head_size` 64/128），超出模板范围靠运行时 Triton JIT 兜底。 | 全程依赖 Triton `@triton.jit` 惰性编译与 constexpr 死代码消除（未启用特性的指针传 `None` 省寄存器）。 |
+| **6. CUDA Graph 捕获难点** | FA3 支持 `ALWAYS`，但必须预分配固定长 `scheduler_metadata` 并把多余槽位清零；FA2 因 `max_q=1` 特化只能报 `UNIFORM_BATCH`。 | 支持 `ALWAYS`；捕图时不仅要把 `seq_lens` 填 1 加速捕图，还必须 `query_start_loc.zero_()` 防止 prefix prefill 算子非法访存。 | `TRITON_ATTN` 支持 `ALWAYS`，需把 `seq_threshold_3D` 对齐到捕获档位，保证捕图和重放都走 2D 或都走 3D 同一条路！ |
+
+---
+
+## 七、实战指南：如何从零实现并接入一个新的 Attention Backend？
+
+假设你要为一套新自研算子（例如自定义 CUDA/HIP C++ 核函数，或新的 Triton 变体算子 `MyCustomAttn`）在 vLLM V1 中开发后端，按以下 **5 步标准流程 + 6 条铁律** 即可平滑落地：
+
+### 标准开发 5 步法
+
+1. **第一步：确定继承基类（标准注意力 vs MLA）**
+   - 若服务标准 MHA/GQA/MQA 模型：在 `vllm/v1/attention/backends/` 下新建 `my_attn.py`，实现四件套：
+     - `MyAttentionBackend(AttentionBackend)`
+     - `MyAttentionMetadata`（`@dataclass`）
+     - `MyAttentionMetadataBuilder(AttentionMetadataBuilder[MyAttentionMetadata])`
+     - `MyAttentionImpl(AttentionImpl[MyAttentionMetadata])`
+   - 若服务 DeepSeek 类 MLA 模型且只需替换 Decode 核：直接参考 `mla/triton_mla.py`，继承 `MLACommonBackend` / `MLACommonMetadataBuilder` / `MLACommonImpl`，复写 `forward_mqa()` 即可（Prefill 和权重吸收自动白嫖父类！）。
+
+2. **第二步：在 `MyAttentionBackend` 中诚实声明“能力边界”**
+   - 设 `forward_includes_kv_cache_update = False`（推荐将写 Cache 与算 Attention 解耦）。
+   - 准确填写 `supported_dtypes`、`supported_kv_cache_dtypes`、`get_supported_head_sizes()`、`get_supported_kernel_block_sizes()`（如 `[16, 32]` 或 `[MultipleOf(16)]`）以及 `supported_kv_cache_layouts()`（若内核只认 head-major 就返回 `(KVCacheLayout.LBHNC,)`）。
+   - 若存在跨参数组合限制（例如“仅在 SM90 上支持 FP8”），重写 `supports_combination(...) -> str | None` 返回拒绝原因字符串，让平台 Selector 能安全降级而不崩溃。
+   - 若你的内核需要特殊的页内打包字节数或 K/V 分平面，重写 `customize_spec(spec)`。
+
+3. **第三步：在 `MyAttentionMetadataBuilder` 中规划 Batch 形态与持久化缓冲**
+   - **决定是否需要拆分 Prefill/Decode**：
+     - 如果你的内核是 Unified Varlen 核：保持 `reorder_batch_threshold = None`。
+     - 如果你有独立的 Decode 专用核和 Prefill 核：在 `__init__` 中调用 `self._init_reorder_batch_threshold(1, supports_spec_as_decode=...)`，然后在 `build()` 中调用 `backends/utils.py:split_decodes_and_prefills(common_attn_metadata)` 拿到切分点 `num_decodes` / `num_decode_tokens`。
+   - **分配临时空间**：凡是 Split-KV 归约缓冲、调度表等固定上限的 GPU 张量，要么在 Builder `__init__` 中按 `max_num_seqs` / `max_num_batched_tokens` 预分配，要么像 `triton_mla.py` 一样向 `current_workspace_manager()` 注册预留。
+   - 诚实设置 `_cudagraph_support`（不确定时先从 `AttentionCGSupport.NEVER` 或 `UNIFORM_SINGLE_TOKEN_DECODE` 起步，验证无动态同步后再升到 `UNIFORM_BATCH` / `ALWAYS`）。
+
+4. **第四步：实现 `MyAttentionImpl.do_kv_cache_update` 与 `forward`**
+   - **必须处理 Profile Run 空元数据**：在 `forward()` 开头检查 `if attn_metadata is None: return output.fill_(0)`（EngineCore 启动测量峰值显存时会传 `None`！）。
+   - **必须切片有效 Token**：启用 CUDA Graph 时传入的 `query` 和 `output` 带有尾部 Padding，务必对 `query[:attn_metadata.num_actual_tokens]` 和 `output[:attn_metadata.num_actual_tokens]` 操作，但最终 `return output`（返回完整切片前引用）。
+   - **严格配对读写布局**：确保 `do_kv_cache_update` 写入 `kv_cache` 的维度转置/打包方式，与 `forward` 读取时的视图完全一致（尤其注意混合模型下 `kv_cache.stride(0)` 可能大于单块元素数，内核寻址务必乘真实 `stride` 而非硬编码 `block_id * block_elements`！）。
+
+5. **第五步：注册后端并接入平台选择（零侵入或内置接入）**
+   - **方式 A（外部插件/实验阶段零侵入接入）**：无需改 vLLM 源码，直接用 `registry.py` 提供的装饰器：
+     ```python
+     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+
+     @register_backend(AttentionBackendEnum.CUSTOM)
+     class MyAttentionBackend(AttentionBackend): ...
+     ```
+     启动时传 `--attention-config.backend CUSTOM` 即可调用！
+   - **方式 B（合入主干自动优选）**：在 `registry.py:AttentionBackendEnum` 中新增枚举项（填完全限定类名字符串以保持懒加载），随后将枚举加入 `vllm/platforms/cuda.py` / `rocm.py` / `cpu.py` 的 `_get_backend_priorities()` 对应位置。
+
+### 后端开发者 6 条黄金避坑铁律
+1. **严禁在 `build()` 或 `forward()` 热路径触发隐式 GPU$\rightarrow$CPU 同步**：不要写 `.item()`、`.cpu()`、`torch.nonzero()`；需要 CPU 标量或数组时直接读 `common_attn_metadata.query_start_loc_cpu` 或 `seq_lens_cpu_upper_bound`。
+2. **CUDA Graph 捕获期严禁动态改变分支或新分配状态张量**：捕图时 `build_for_cudagraph_capture` 最好把 `seq_lens` 临时填小（如 `fill_(1)`）避免按 `max_model_len` 空跑超时，但要确保不会改变 2D/3D 等内核选择分支。
+3. **精简 `forward()` 中的 Python 侧张量视图操作**：在 Piecewise CUDA Graph 下，`Attention.forward` 运行在 Python Eager 模式，多写几个无意义的 `.view()` / `.slice()` 就会让 CPU 发射延迟超过 GPU 算子本身耗时。
+4. **Padding 槽位安全防护**：`slot_mapping` 中值为 `-1` 的位置代表 CUDA Graph Padding Token，写缓存核函数遇到 `slot_id < 0` 必须直接 `return` 丢弃，否则写到 `kv_cache[-1]` 会触发静默内存损坏或 IMA 崩溃。
+5. **未初始化 KV 尾部的 `0 * NaN = NaN` 陷阱**：物理块的最后几个未写满槽位可能残留 `NaN` 垃圾值；不能只对 `QK^T` 分数掩盖 `-inf`，在加载最后一个非满 Tile 的 `K` 和 `V` 时就必须加 `mask = token_idx < seq_len, other = 0.0`（参考 `chunked_prefill_paged_decode.py` 第 188 行）。
+6. **跨卡 DCP 合并时的对数底数一致性 (`lse_base_on_e`)**：若你的内核为加速使用了 `exp2` 并返回以 $2$ 为底的 `LSE`（如 FlashInfer `trtllm-gen`），务必在 `Impl` 上设 `lse_base_on_e = False`，否则跨卡归约分母会静默算错！
+

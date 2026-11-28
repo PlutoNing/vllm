@@ -959,6 +959,11 @@ def unified_attention(
         launch_num_warps = 8
         launch_num_stages = 2
 
+    # 【避免 GPU->CPU 同步的 Grid 上界推导技巧】
+    # 理想情况下需要启动 `\sum_i ceil(query_len[i] / BLOCK_Q)` 个 Q-block，但精确求和需要在 CPU 侧拿到每个请求的 `query_len`。
+    # 利用不等式 `ceil(x / B) <= floor(x / B) + 1`，对全 Batch 求和可得严格上界 `floor(total_tokens / BLOCK_Q) + num_seqs`！
+    # 这里直接用纯 Python 整数 `q.shape[0] // BLOCK_Q + num_seqs` 计算 launch grid（零同步、兼容 CUDA Graph），
+    # 多出来的少量空转块在 Kernel 内部通过二分查找 `cu_seqlens_q` 发现越界后立即 early-exit 返回。
     # Ideally we would launch with kernel with:
     # \sum_i[ceil(query_len[i] / BLOCK_Q)] blocks.
     # However, it is slow to realize the query_lens on cpu.
@@ -1038,6 +1043,12 @@ def unified_attention(
             f"(out.stride(1) = {out.stride(1)} != head_size = {head_size})."
         )
 
+    # 【2D 单阶段 vs 3D 两阶段分段归约路由开关】
+    # 仅当同时满足：① 3D 归约缓冲区已分配；② 纯单 token Decode (`max_seqlen_q == 1`)；
+    # ③ 并发请求数较少 (`num_seqs <= seq_threshold_3D`)；④ 未开启严格批不变性 (`not is_batch_invariant`) 时，启用 `use_3d = True`：
+    #   - `use_3d == False`: 启动 2D Grid `(total_num_q_blocks, num_kv_heads)`，单次 `kernel_unified_attention` 直接把最终结果写入 `out`。
+    #   - `use_3d == True` : 启动 3D Grid `(total_num_q_blocks, num_kv_heads, 16)`，各段结果先写入 `softmax_segm_*`，
+    #                        紧接着启动下方的 `reduce_segments` 内核做跨 16 段的 Online Softmax 合并写入 `out`！
     # Launch the 2D kernel if
     # 1. No intermediate tiled softmax buffers for the 3D kernel have been allocated, or
     # 2. The batch includes at least one prefill request, or

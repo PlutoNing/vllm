@@ -80,6 +80,14 @@ def get_flash_attn_version(
     kv_cache_block_size: int | None = None,
     supports_fa4_hd256: bool = False,
 ) -> int | None:
+    """【FLASH_ATTN 内部三代内核（FA2 / FA3 / FA4）动态路由决策树】
+    虽然外部统一叫 `FLASH_ATTN` 后端，但在 NVIDIA GPU 上底层其实集成了三套完全不同的内核实现：
+      - FA2 (CUDA C++ Warp-level MMA)    : 兼容性最广（SM80+，唯一支持 ALiBi 的版本），作为兜底基线。
+      - FA3 (Hopper CuTe C++ WGMMA + TMA): SM90 (H100/H800) 默认主力，支持异步流水线、AOT Tile Scheduler、FP8 KV、Sinks。
+      - FA4 (CuTe-DSL Python JIT 内核)   : SM100 (Blackwell) 默认主力，且在 SM90 上补齐 FA3 不支持的超宽头 (head_size=512)、
+                                           Diff-KV+Sinks、自定义 `mask_mod`（如多模态 `mm_prefix` 双向区间与 `R-SWA`）。
+    本函数按【硬件默认代际 -> 用户显式覆盖 -> 特性不兼容降级/升级】三步选出最终 `fa_version`。
+    """
     if current_platform.is_xpu():
         return 2
     if current_platform.is_rocm():

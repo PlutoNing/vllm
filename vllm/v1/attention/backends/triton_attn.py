@@ -97,6 +97,19 @@ class TritonAttentionMetadata:
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
+    """【TRITON_ATTN 元数据构建器：小 Batch 3D 分段 Softmax (Split-KV) 的幕后总设计师】
+    核心设计巧思（对比 `FLASH_ATTN` 在 C++ 内部动态 Split-KV、`ROCM_ATTN` 在 forward 里每次 `torch.empty`）：
+      1. **为什么需要 2D vs 3D 两套 Grid 模式？**
+         - 2D 模式的启动网格为 `(total_num_q_blocks, num_heads_kv)`。当包含 Prefill 或并发序列数 `num_seqs` 足够大时，
+           CTA（线程块）数量充足，每个 CTA 独占算完一个 `(q_block, kv_head)` 的全长 KV，无需跨块归约开销。
+         - 但在**纯 Decode (`max_query_len == 1`) 且并发请求很少**时（例如 `batch_size = 2`，GQA `num_heads_kv = 4`），
+           2D Grid 只能启动 `2 * 4 = 8` 个线程块！而现代 GPU 有上百个 SM/CU（H100 132 SM，MI300X 304 CU），90% 以上的算力闲置！
+         - 因此当 `num_seqs <= seq_threshold_3D`（`128 // num_heads_kv`）时，自动切换为 **3D Split-KV 模式**：
+           把每个请求的 KV 历史沿长度方向切成 `NUM_PAR_SOFTMAX_SEGMENTS = 16` 段并行计算，线程块数瞬间放大 16 倍！
+      2. **CUDA Graph 零分配设计**：
+         - 在 `__init__` 中一次性预分配好 3D 模式所需的持久化归约缓冲区 `self.softmax_segm_output`、`softmax_segm_max`、`softmax_segm_expsum`；
+         - 若启用了 Decode Full CUDA Graph，还将 `seq_threshold_3D` 对齐到最近的 `cudagraph_capture_sizes` 档位，确保捕图和重放永远走同一分支！
+    """
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
@@ -393,7 +406,17 @@ class TritonAttentionImpl(AttentionImpl):
     _v_scale_cache: torch.Tensor | None = None
 
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
-        """Extract per-head scale views from the padded content dimension.
+        """【TRITON_ATTN 独门内存技巧：从 KV Cache 尾部 Padding 中零拷贝“雕刻”出 float32 Scale 视图】
+        当启用细粒度的 `int4_per_token_head` / `int8_per_token_head` / `fp8_per_token_head` 在线量化时，
+        每个 `(block, token_slot, kv_head)` 都需要额外存 K 和 V 两个 `float32` (各 4 字节) 的动态量化缩放因子。
+        如果去修改 EngineCore 的 Block Allocator 单独再管两张 Scale Tensor，侵入性极大！
+        `TRITON_ATTN` 的做法非常优雅：
+          1. 在 `TritonAttentionBackend.customize_spec()` 中，直接给每个 token-head 的字节数多报 `2 * 4 = 8` 字节，
+             使物理内容区变成 `[ K量化数据(hs) | K_scale(4B) | V量化数据(hs) | V_scale(4B) ]`；
+          2. 在首次运行进入本函数时，通过 `kv_cache.untyped_storage()` + `torch.as_strided(...)` 直接指向那两段 4B 偏移，
+             零拷贝构造出 `dtype=torch.float32`、形状为 `(num_blocks, block_size, num_kv_heads)` 的 `_k_scale_cache` 和 `_v_scale_cache`！
+
+        Extract per-head scale views from the padded content dimension.
 
         The KV cache is packed as logical shape
         ``(num_blocks, nkv, block_size, 2 * (hs + pad))`` where
@@ -662,6 +685,11 @@ class TritonAttentionImpl(AttentionImpl):
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
+        # 【核心算子发射：调用纯 Triton 编写的跨平台 Unified Attention】
+        # 对比 `FLASH_ATTN`（调 C++/CuTe `flash_attn_varlen_func`）和 `ROCM_ATTN`（调 HIP + Triton 两棒接力）：
+        # 这里单点进入 `vllm/v1/attention/ops/triton_unified_attention.py:unified_attention`，
+        # 在函数内部根据 `max_seqlen_q == 1 and num_seqs <= seq_threshold_3D` 自动决定发射单趟 2D Kernel
+        # 还是发射 `3D Segmented Kernel + reduce_segments` 两趟流水线！
         unified_attention(
             q=query[:num_actual_tokens],
             k=key_cache,

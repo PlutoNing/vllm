@@ -770,6 +770,14 @@ def decode_attention_fwd(
     v_scale=None,
     is_mla=False,
 ):
+    """【两阶段 Split-KV Triton Decode 算子总入口（供 `TRITON_MLA` 等调用）】
+    采用经典的 Flash-Decoding 两阶段流水线：
+      - Stage 1 (`_decode_att_m_fwd` / `_decode_grouped_att_m_fwd`):
+        将每个序列的历史 KV 切成 `num_kv_splits` 份并行计算局部 Attention，把局部输出写入 `attn_logits[..., :D]`，局部 LSE 写入 `attn_logits[..., D]`。
+        当 `is_mla=True` 时，针对 MLA 的 `576 = 512(kv_lora_rank) + 64(rope)` 非 2 幂次头维度拆成两块 `tl.dot` 累加，避免 Padding 浪费！
+      - Stage 2 (`_decode_softmax_reducev_fwd`):
+        读取 `attn_logits` 中所有 split 的局部输出与局部 LSE，执行精确的 Online Softmax 归约，产出最终 `o` 和全局 `lse`。
+    """
     assert num_kv_splits == attn_logits.shape[2]
 
     if k_scale is None:

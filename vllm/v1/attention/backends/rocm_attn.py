@@ -74,6 +74,14 @@ class RocmAttentionMetadata:
 
 
 class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadata]):
+    """【ROCM_ATTN 元数据构建器】
+    对比 `FlashAttentionMetadataBuilder` 和 `TritonAttentionMetadataBuilder`：
+      1. **轻量极简的 CPU 开销**：没有 FA3 的 AOT `scheduler_metadata` 计算，也没有 FlashInfer 的 `plan()`，
+         在常规非 Cascade 情况下几乎只是把 `CommonAttentionMetadata` 的张量引用直接打包转发！
+      2. **同样不重排 Batch (`reorder_batch_threshold = None`)**：虽然 `ROCM_ATTN` 底层把 Prefill 和 Decode 交给了两个不同的算子，
+         但它**并没有在 CPU 侧把请求重排切开**，而是靠两个算子在 GPU 侧各自读取 `query_start_loc` 动态跳过不属于自己的请求（见 `chunked_prefill_paged_decode`）！
+      3. **支持全图捕获 (`AttentionCGSupport.ALWAYS`)**：注意看下面 `build_for_cudagraph_capture` 的特殊防越界处理。
+    """
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
 
     def __init__(
@@ -253,7 +261,13 @@ class RocmAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        """K and V as two head groups so the native HIP kernels address each side
+        """【定制 KVCacheSpec：声明 K 和 V 为两个独立的外部平面】
+        对比 `FLASH_ATTN` / `TRITON_ATTN` 默认把 `[K, V]` 拼在最后一维 (`2 * head_size`)：
+        `ROCM_ATTN` 配合 `LHBNC` 布局将 `num_head_slots` 设为 `2`、`state_content_bytes` 设为单侧 `num_kv_heads * head_size * dtype_bytes`，
+        使得分配出的单层 `kv_cache` 在转置前两个轴后满足 `[2, num_blocks, ...]`，从而让 `kv_cache[0]` 指向整块连续 K 平面、
+        `kv_cache[1]` 指向整块连续 V 平面，满足 `csrc/rocm/attention.cu` 原生 HIP 内核硬编码的寻址假设。
+
+        K and V as two head groups so the native HIP kernels address each side
         as one contiguous region (x-packed interior applied in split_kv_cache)."""
         if spec.state_content_bytes is not None:
             return spec
@@ -442,6 +456,10 @@ class RocmAttentionImpl(AttentionImpl):
                 layer,
             )
 
+        # 【ROCM_ATTN 前向核心：1) 拆解 5D K / 4D V 特殊视图 -> 2) 调用两阶段混合接力算子】
+        # 注意：`kv_cache` 绑定进来的逻辑视图是 `[num_blocks, 2, block_size, num_kv_heads * head_size]`，
+        # 先 `.transpose(0, 1)` 变成 `[2, num_blocks, ...]`，再交给 `PagedAttention.split_kv_cache` 重塑为
+        # 5D `key_cache` `[B, H_kv, D//x, N, x]` 与 4D `value_cache` `[B, H_kv, D, N]`。
         # The bound view is logical [B, 2, N, H*hs]; split_kv_cache expects
         # the K/V groups first.
         key_cache, value_cache = PagedAttention.split_kv_cache(
@@ -499,6 +517,14 @@ class RocmAttentionImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ):
+        """【ROCM_ATTN 的双路径 KV Cache 写入（必须与 Decode 读取路径严格配对！）】
+        开发者避坑示范：写缓存（Cache Write）和读缓存（Attention Forward）必须采用完全一致的物理步长假设！
+          - 路径 1 (`block_size in (16, 32) and has_native_layout`): 常规纯 Attention 模型，物理块紧凑连续，
+            调用极速原生 HIP C++ 算子 `ops.reshape_and_cache` 写入 `x`-packed K / 转置 V。
+          - 路径 2 (其他块大小，或 Attention+Mamba 混合模型导致 KV 块之间存在 Padding 空隙使 `stride(0)` 不紧凑):
+            原生 HIP C++ 算子不支持自定义外层 stride（会写串位破坏内存！），因此自动回退到步长感知的
+            `triton_reshape_and_cache_flash`（同时 `chunked_prefill_paged_decode` 中也会同步回退到 Triton Decode 内核！）。
+        """
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
             return
         key_cache, value_cache = PagedAttention.split_kv_cache(

@@ -50,6 +50,14 @@ def _compute_num_kv_splits(max_seq_len: int, sm_count: int) -> int:
 
 
 class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
+    """【TRITON_MLA 元数据构建器：复用 MLA 公共骨架 + 全局共享 Workspace 预留】
+    对比 `TritonAttentionMetadataBuilder`（在 Builder 自身属性分配私有 3D 归约缓存）：
+      1. `TRITON_MLA` 继承自 `MLACommonMetadataBuilder`（`mla_attention.py`），自动获得将混合 Batch 重排并切分为
+         `attn_metadata.prefill` 与 `attn_metadata.decode` 两部分的能力（默认 `reorder_batch_threshold = 1`）。
+      2. **现代 Workspace 内存池范式**：在 `__init__` 中通过 `_reserve_attn_logits_workspace()` 向 Worker 级全局共享的
+         `WorkspaceManager` 声明最大所需的 Split-KV 临时空间 `(B, q_num_heads, max_splits, kv_lora_rank + 1)`。
+         全模型几十层 MLA 甚至其他算子复用同一块显存池，既不像每层私有缓存那样浪费显存，也不会在 CUDA Graph 捕获后发生动态扩容报错！
+    """
     _cudagraph_support: ClassVar[AttentionCGSupport] = (
         AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
@@ -274,6 +282,14 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         attn_metadata: MLACommonMetadata,
         layer: AttentionLayer,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """【TRITON_MLA 的 Decode 核心 (`forward_mqa`)】
+        注意它与 `TRITON_ATTN.forward()` 的分工差异：
+          - MLA 的 Prefill (`forward_mha`) 已由父类 `MLACommonImpl` 统一委托给 `mla/prefill/` 插件（上投影还原多头后跑 FA/FlashInfer）；
+          - 进入 `forward_mqa` 时，父类已经完成了 Q 侧的矩阵吸收 (`q_nope @ W_UK`)，传入的 `q` 维度为 `512 + 64 = 576`；
+          - `kv_c_and_k_pe_cache` 是单头压缩缓存 `(num_blocks, page_size, 576)`：其中完整 576 维作为 Key，前 512 维切片 `kv_c_cache` 直接作为 Value！
+          - 随后根据 SM/CU 数量动态算出 `num_kv_splits`，从共享 `WorkspaceManager` 取出 `attn_logits`（最后一维 `+1` 存每段 LSE），
+            调用两阶段 Triton 算子 `decode_attention_fwd(..., is_mla=True)` 返回 `(o, lse)`（随后由父类完成输出侧 `o @ W_UV` 反吸收）。
+        """
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
 

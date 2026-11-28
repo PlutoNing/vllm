@@ -92,7 +92,13 @@ FA4_DENSE_MAX_SEQLEN_K = 8192
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
-    """Warm paged, causal FA4 on Blackwell and Hopper."""
+    """【FA4 CuTe-DSL 内核的 JIT 预热包装器】
+    开发者视角注意：FA2/FA3 是预编译进 `.so` 的 C++ 模板，而 FA4 是运行时通过 Python CuTe-DSL JIT 编译成机器码的。
+    如果在第一次真实推理请求到来时才触发 JIT 编译，会导致严重的首请求延迟抖动（甚至破坏 CUDA Graph 捕获）。
+    因此这里继承 `VllmJitKernel`：在引擎 Warmup 阶段通过 `get_warmup_keys()` 枚举可能命中的形状组合，
+    提前调用 `compile()` 把 FA4 前向内核（以及 `head_dim=512` 时的 SplitKV Combine 归约内核）编译进缓存；
+    而在常规运行时 `__call__` 直接透传调用 `flash_attn_varlen_func`（对 FA2/FA3/FA4 统一入口）。
+    """
 
     @dataclass(frozen=True)
     class CompileKey:
@@ -432,6 +438,14 @@ class FlashAttentionBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        """【多参数联合约束校验（重要扩展点）】
+        开发者提示：单维度的 `supports_head_size` / `supports_dtype` 无法表达“特性 A 与硬件 B 组合时不兼容”的交叉约束。
+        例如：
+          1. Attention Sinks 需要 FA3/FA4，因此在 SM80/SM89 (`< 9.0`) 上必须拒绝（从而让平台自动降级到 `TRITON_ATTN`）；
+          2. FP8 KV Cache 仅在 SM90 (FA3) 或 SM100 (FA4) 特定头维度下支持；
+          3. 多模态 `mm_prefix` 双向区间掩码在 `FLASH_ATTN` 中依赖 FA4 的 `mask_mod`，若回退到 FA2/FA3 则必须拒绝（交由组合后端 `TRITON_FLASH_ATTN` 处理）。
+        返回 `None` 表示校验通过；返回字符串则作为拒绝理由记录到日志并触发 Selector 顺位降级。
+        """
         if has_sink and device_capability < DeviceCapability(9, 0):
             return "sink not supported on compute capability < 9.0"
         if (
@@ -467,6 +481,14 @@ class FlashAttentionBackend(AttentionBackend):
 
 @dataclass
 class FlashAttentionMetadata:
+    """【FLASH_ATTN 每个推理 Step 构建的专属元数据包】
+    结构拆解为 5 大功能区：
+      1. 基础 Unified Varlen 寻址区: `num_actual_tokens`, `query_start_loc` (cu_seqlens_q), `seq_lens` (seqused_k), `block_table`, `slot_mapping`
+      2. Cascade Attention 级联公共前缀区: 当多个请求共享长 System Prompt 时，拆成 `prefix_*` (无因果单 batch 广播) + `suffix_*` (各自独立后缀)
+      3. GQA DCP (Decode Context Parallelism) 区: 多卡切分长上下文 KV Cache 时，本 rank 负责的局部 KV 长度 `dcp_context_kv_lens`
+      4. FA3 硬件 AOT 调度区: `scheduler_metadata`（在 CPU/小核上预先算好 Hopper Persistent Kernel 的 Tile 分配与动态 Split-KV 计划）
+      5. FA4 CuTe-DSL 自定义掩码辅助张量: `mm_prefix_query_range_tensor` (多模态双向区间) 与 `rswa_*` (参考滑动窗口)
+    """
     # NOTE(sang): Definition of context_len, query_len, and seq_len.
     # |---------- N-1 iteration --------|
     # |---------------- N iteration ---------------------|
@@ -556,6 +578,17 @@ def _maybe_symmetrize_window(
 
 
 class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
+    """【FLASH_ATTN 元数据构建器】
+    注意两个与对比后端（ROCM_ATTN / TRITON_ATTN）截然不同的工程重点：
+      1. **不设置 `reorder_batch_threshold`（保持默认 `None`）**：因为 `flash_attn_varlen_func` 是原生 Unified 算子，
+         不需要像 FlashInfer 那样在 CPU 上把 Decode 和 Prefill 请求重排切开。
+      2. **CUDA Graph 等级随 FA 版本分化**：
+         - FA3 支持 `AttentionCGSupport.ALWAYS`（任意混合 Prefill+Decode Batch 均可进 Full CUDA Graph）；
+         - FA2 在 `max_query_len == 1` 时会走特殊的 packed-GQA 内核分支，导致以 `max_query_len=1` 捕获的整图无法安全重放混合 Batch，
+           因此降级为 `UNIFORM_BATCH`（触发引擎回退到 `FULL_AND_PIECEWISE` 模式）。
+      3. **持久化 Buffer 预分配原则（CUDA Graph 铁律）**：在 `__init__` 中预先分配固定显存地址的 `self.scheduler_metadata`、
+         `_dcp_context_kv_lens`、`mm_prefix_query_ranges_gpu` 等；在每步 `build()` 中只做原地 `.copy_()` 切片更新，绝不在捕获期新分配显存！
+    """
     # FA3:
     # Supports full cudagraphs for all cases.
     #
@@ -782,6 +815,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         fast_build: bool = False,
     ) -> FlashAttentionMetadata:
         """
+        【每步推理前向准备：将 CommonAttentionMetadata 转化为 FlashAttentionMetadata】
+        核心工作是为 FA3 预计算 `scheduler_metadata`（调用 C++ `get_scheduler_metadata`），分三条互斥路径：
+          - 分支 A (`dcp_world_size > 1`) : 计算当前 DCP rank 分到的历史上下文长度 `local_context_kv_lens`，为跨卡 Context Attention 生成调度表。
+          - 分支 B (`use_cascade == True`): 公共前缀长度达标，生成两份调度表——`prefix_scheduler_metadata` (batch=1, causal=False) 和 `suffix_scheduler_metadata`。
+          - 分支 C (常规路径)             : 直接基于 `query_start_loc` 和 `seq_lens` 生成单份 `scheduler_metadata`，并通过 `_store_scheduler_metadata`
+                                            拷入预分配的静态缓冲区（把多余尾部清零，防止 Persistent CTA 读到脏数据越界写坏输出！）。
+
         fast_build disables AOT scheduling, used when there will be few
         iterations i.e. spec-decode
         """
@@ -1244,6 +1284,14 @@ class FlashAttentionImpl(AttentionImpl):
                 layer,
             )
 
+        # 【硬件细节重难点：KV Cache 视图切分与 TMA 16字节对齐修复】
+        # 1) 传入的 `kv_cache` 逻辑形状为 `(num_blocks, num_kv_heads, block_size, 2 * head_size)`；
+        #    FlashAttention 内核要求 Page Table 寻址格式为 `(num_blocks, block_size, num_kv_heads, head_size)`（即 NHD），
+        #    因此零拷贝执行 `.transpose(1, 2).split(head_size, dim=-1)` 拆出 `key_cache` 和 `value_cache`。
+        # 2) 为什么要调 `canonicalize_singleton_dim_strides`？
+        #    当模型做 Tensor Parallel 后若 `num_kv_heads == 1`（或 MQA），维度大小为 1 的轴在 PyTorch `transpose/split` 后
+        #    可能保留非标准的退化 stride；而 Hopper/Blackwell (FA3/FA4) 使用硬件 TMA (Tensor Memory Accelerator) 异步搬运描述符，
+        #    TMA 硬件强制要求所有非最外层 stride 必须是 16 字节的整数倍！否则会直接报硬件级 misaligned address 错误！
         # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         # Fix degenerate strides on size-1 dims (e.g. num_kv_heads=1 with TP).
@@ -1393,6 +1441,12 @@ class FlashAttentionImpl(AttentionImpl):
                     block_table = block_table[:, :num_pages]
                     num_splits = 1
 
+                # 【核心算子发射：统一调用 FA2 / FA3 / FA4 Varlen Paged 内核】
+                # 注意无论是纯 Prefill、纯 Decode 还是 Chunked Prefill + Decode 混合 Batch，
+                # 在 `FLASH_ATTN` 中都通过这一处调用一次性完成：
+                #   - `q` 传入扁平的新 token 张量 `[num_actual_tokens, num_heads, head_size]`
+                #   - `k`, `v` 直接传入整个物理分页池 `key_cache`, `value_cache`（注意：刚才 `do_kv_cache_update` 已经把当前步的新 K/V 写进去了！）
+                #   - `cu_seqlens_q` 告诉内核每个请求有几个新 Q token；`seqused_k` + `block_table` 告诉内核去哪些物理页读多少个历史+当前 KV token！
                 _FA4_DENSE_ATTENTION_KERNEL(
                     q=query[:num_actual_tokens],
                     k=key_cache,
@@ -2000,6 +2054,18 @@ def cascade_attention(
     v_descale: torch.Tensor | None = None,
     s_aux: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """【Cascade Attention（两级级联公共前缀注意力）执行函数】
+    原理解析（Online Softmax 结合律的经典应用）：
+    假设 Batch 里有 32 个请求共享同一段长达 4096 token 的 System Prompt：
+      - 普通做法：32 个请求各自去 HBM 读一遍这 4096 个 KV token -> 重复读取 32 次，HBM 带宽爆炸！
+      - Cascade 做法：
+        Step 1 (Prefix Pass): 把所有请求的 Q 拼成 `batch_size=1` 的超长 Query（`cu_prefix_query_lens = [0, total_tokens]`），
+               只用第 0 个请求的公共页表 `block_table[:1]` 和 `causal=False`，让所有 Q **一次性共享读取 1 遍公共前缀 KV**（转化为高算术强度的矩阵乘！），
+               算出部分输出 `prefix_output` 和对数分母 `prefix_lse`；
+        Step 2 (Suffix Pass): 用切掉公共块后的页表 `block_table[:, num_common_kv_blocks:]` 和 `causal=True`，各请求独立算自己独有的后缀部分，
+               得到 `suffix_output` 和 `suffix_lse`；
+        Step 3 (Merge Pass) : 调用 Triton 算子 `merge_attn_states`，利用 LSE 精确缩放合并两段结果，数学上与单次全量 Attention **100% 等价**！
+    """
     assert alibi_slopes is None, "Cascade attention does not support ALiBi."
     # TODO: Support sliding window.
     assert sliding_window == (-1, -1), (

@@ -1,0 +1,150 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "vLLM 0.30 CPU 单进程单步调试 (tiny-llama)",
+      "type": "debugpy",
+      "python": "${workspaceFolder}/.venv-vllm-0.30.0-cpu/bin/python",
+      "request": "launch",
+      "program": "${workspaceFolder}/docs/notes/cpu_smoke.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "stopOnEntry": true,
+      "args": [
+        "--preset",
+        "tiny-llama",
+        "--inproc"
+      ],
+      "env": {
+        "VLLM_TARGET_DEVICE": "cpu",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+        "VLLM_CPU_KVCACHE_SPACE": "1",
+        "VLLM_CPU_OMP_THREADS_BIND": "0",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false"
+      }
+    },
+    {
+      "name": "vLLM 0.30 CPU 单进程调试 (Qwen2.5-0.5B 复用本地模型)",
+      "type": "debugpy",
+      "python": "${workspaceFolder}/.venv-vllm-0.30.0-cpu/bin/python",
+      "request": "launch",
+      "program": "${workspaceFolder}/docs/notes/cpu_smoke.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "stopOnEntry": false,
+      "args": [
+        "--preset",
+        "qwen2",
+        "--inproc",
+        "--max-tokens",
+        "16"
+      ],
+      "env": {
+        "VLLM_TARGET_DEVICE": "cpu",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+        "VLLM_CPU_KVCACHE_SPACE": "1",
+        "VLLM_CPU_OMP_THREADS_BIND": "0-7",
+        "OMP_NUM_THREADS": "8",
+        "MKL_NUM_THREADS": "8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false"
+      }
+    },
+    {
+      "name": "vLLM 0.30 CPU 单进程调试 (GPT-2)",
+      "type": "debugpy",
+      "python": "${workspaceFolder}/.venv-vllm-0.30.0-cpu/bin/python",
+      "request": "launch",
+      "program": "${workspaceFolder}/docs/notes/cpu_smoke.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "stopOnEntry": false,
+      "args": [
+        "--preset",
+        "gpt2",
+        "--inproc",
+        "--max-tokens",
+        "16"
+      ],
+      "env": {
+        "VLLM_TARGET_DEVICE": "cpu",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+        "VLLM_CPU_KVCACHE_SPACE": "1",
+        "VLLM_CPU_OMP_THREADS_BIND": "0-7",
+        "OMP_NUM_THREADS": "8",
+        "MKL_NUM_THREADS": "8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false"
+      }
+    },
+    {
+      "name": "vLLM 0.30 CPU 请求积压与 Chunked Prefill / Prefix Cache",
+      "type": "debugpy",
+      "python": "${workspaceFolder}/.venv-vllm-0.30.0-cpu/bin/python",
+      "request": "launch",
+      "program": "${workspaceFolder}/docs/notes/cpu_smoke.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "stopOnEntry": false,
+      "args": [
+        "--preset",
+        "tiny-llama",
+        "--inproc",
+        "--num-requests",
+        "32",
+        "--max-num-seqs",
+        "4",
+        "--max-num-batched-tokens",
+        "64",
+        "--max-tokens",
+        "16",
+        "--prompt-repeat",
+        "2",
+        "--enable-prefix-caching"
+      ],
+      "env": {
+        "VLLM_TARGET_DEVICE": "cpu",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+        "VLLM_CPU_KVCACHE_SPACE": "1",
+        "VLLM_CPU_OMP_THREADS_BIND": "0-7",
+        "OMP_NUM_THREADS": "8",
+        "MKL_NUM_THREADS": "8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false"
+      }
+    },
+    {
+      "name": "vLLM 0.30 CPU V1 多进程 ZMQ 架构调试 (subProcess)",
+      "type": "debugpy",
+      "python": "${workspaceFolder}/.venv-vllm-0.30.0-cpu/bin/python",
+      "request": "launch",
+      "program": "${workspaceFolder}/docs/notes/cpu_smoke.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "stopOnEntry": false,
+      "subProcess": true,
+      "args": [
+        "--preset",
+        "tiny-llama"
+      ],
+      "env": {
+        "VLLM_TARGET_DEVICE": "cpu",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "1",
+        "VLLM_CPU_KVCACHE_SPACE": "1",
+        "VLLM_CPU_OMP_THREADS_BIND": "0-3",
+        "OMP_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false"
+      }
+    }
+  ]
+}

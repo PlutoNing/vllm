@@ -340,6 +340,10 @@ class Attention(nn.Module, AttentionLayerBase):
         model_config = vllm_config.model_config
         self.use_mm_prefix = model_config is not None and model_config.is_mm_prefix_lm
 
+        # 【步骤 1：按层动态选择 AttentionBackend】
+        # 在模型加载（`load_model`）构造每一层 `Attention` 时，若模型未硬编码指定 `attn_backend`，
+        # 则调用 `vllm.v1.attention.selector.get_attn_backend(...)`，根据本层的 head_size、dtype、
+        # kv_cache_dtype、是否有 sink / sliding_window / mm_prefix 等特征 + 当前硬件平台动态选出后端类。
         # During model initialization, the default dtype is set as the model
         # weight and activation dtype.
         dtype = torch.get_default_dtype()
@@ -413,6 +417,10 @@ class Attention(nn.Module, AttentionLayerBase):
             if block_n is not None:
                 extra_impl_args.setdefault("block_n", block_n)
 
+        # 【步骤 2：实例化后端算子执行器 `self.impl` 并注册到全局静态上下文】
+        # - `self.impl` 是 `AttentionImpl` 子类实例（如 `FlashAttentionImpl` / `CPUAttentionBackendImpl`），持有算子执行逻辑。
+        # - `static_forward_context[prefix] = self` 将当前 Attention 模块按层名注册到 `compilation_config` 中，
+        #   后续在自定义算子（`unified_attention_with_output`）内部仅凭字符串 `layer_name` 即可取回本层实例及其绑定的 `kv_cache`！
         impl_cls = self.attn_backend.get_impl_cls()
         self.impl = impl_cls(  # type: ignore[assignment]  # impl_cls always returns an AttentionImpl subclass
             num_heads,
@@ -430,6 +438,9 @@ class Attention(nn.Module, AttentionLayerBase):
         self.backend = AttentionBackendEnum[self.attn_backend.get_name()]
         self.dtype = dtype
 
+        # 在 CUDA / ROCm / CPU 平台上，`opaque_attention_op()` 返回 True (`use_direct_call = False`)：
+        # 此时 `forward()` 会走 `torch.ops.vllm.unified_attention_with_output` 不透明自定义算子，
+        # 避免 `torch.compile` (Dynamo/Inductor) 追踪进复杂的 C++/CUDA/Triton 分页注意力内核。
         # For cuda-alike (CUDA and ROCM) and cpu platforms, we control how
         # torch.compile works by registering the attention as one giant
         # opaque custom op. For other platforms, we directly call them
@@ -555,6 +566,12 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
             )
         else:
+            # 【CUDA / ROCm / CPU 标准执行路径：通过 PyTorch Custom Op 桥接到后端 `self.impl`】
+            # 1) 若后端将 KV Cache 写入与注意力计算解耦 (`forward_includes_kv_cache_update == False`)，
+            #    先调用 `torch.ops.vllm.unified_kv_cache_update` -> `self.impl.do_kv_cache_update(...)`，
+            #    并返回空张量 `kv_cache_dummy_dep` 作为假数据依赖传给下一步，防止 `torch.compile` 重排两个算子的先后顺序！
+            # 2) 调用 `torch.ops.vllm.unified_attention_with_output` -> 从全局 `ForwardContext` 取出
+            #    ModelRunner 预先构建好的本层 `attn_metadata` 和 `self.kv_cache` -> 最终调用 `self.impl.forward(...)`！
             # Skip this if sharing KV cache with an earlier attention layer.
             encoded = _encode_layer_name(self.layer_name)
             if (

@@ -190,6 +190,13 @@ def init_attn_backend(
     active_layer_names: set[str] | None = None,
     draft_layer_names: set[str] | None = None,
 ) -> tuple[list[list[AttentionGroup]], AttentionCGSupportInfo, list[int]]:
+    """【Model Runner V2 架构下的 Attention 后端与 MetadataBuilder 初始化入口】
+    与 V1 `GPUModelRunner.initialize_kv_cache` 职责对应，分三阶段完成：
+      - Phase 1: 遍历每个 `KVCacheGroup`，按 `(backend.full_cls_name(), spec, num_heads_q)` 聚合生成 `AttentionGroup`。
+      - Phase 2: 调用 `prepare_kernel_block_sizes` 协商每个组的底层算子块大小。
+      - Phase 3: 调用 `group.create_metadata_builders` 实例化各组的 `AttentionMetadataBuilder`（并共享 Workspace 缓冲区），
+                 最后通过 `get_attn_cg_support` 计算全模型最低的 CUDA Graph 支持等级。
+    """
     # Phase 1: discover attention groups for each kv cache group.
     attn_groups: list[list[AttentionGroup]] = []
 

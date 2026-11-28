@@ -257,6 +257,14 @@ class KVBlockZeroer:
 
 @dataclass
 class AttentionGroup:
+    """【AttentionGroup：Worker 侧共享同一个 MetadataBuilder 的层分组单元】
+    为什么需要 `AttentionGroup`？
+    一个 80 层的 Transformer 模型如果每层都在每个 Step 独立调用一次 `MetadataBuilder.build()`，
+    会产生 80 倍重复的 CPU 计算和 H2D 拷贝开销！
+    因此 Worker 在初始化时，将属于同一个 `KVCacheGroup` 且拥有相同 `(AttentionBackend, KVCacheSpec, num_heads_q)`
+    的所有层归并为一个 `AttentionGroup`（例如全模型 80 个标准 GQA 层通常只合并为 1 个 `AttentionGroup`）。
+    每个 Step 只需调用 1 次 `builder.build()`，产出的 `AttentionMetadata` 对象直接赋给组内所有层共享！
+    """
     backend: type[AttentionBackend]
     layer_names: list[str]
     kv_cache_spec: KVCacheSpec

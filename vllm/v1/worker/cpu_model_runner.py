@@ -23,6 +23,14 @@ logger = init_logger(__name__)
 
 
 class CPUModelRunner(GPUModelRunner):
+    """【CPU 平台专属 ModelRunner】
+    架构亮点：`CPUModelRunner` 直接继承并复用了 `GPUModelRunner` 的整体调度对接、`InputBatch` 管理、
+    `AttentionGroup` 聚合以及每步 `CommonAttentionMetadata` -> `CPUAttentionMetadataBuilder.build()` 的完整流水线！
+    区别仅在于：
+      1. 禁用 CUDA Graph 和 Cascade Attention；
+      2. `_postprocess_tensors()` 将所有 `CpuGpuBuffer` 的 `.gpu` 引用直接指向 `.cpu` 张量，消除无意义的拷贝；
+      3. 若未安装 Triton-CPU，则将部分辅助 Triton 小算子（如 `compute_slot_mapping_kernel`）替换为 C++ 原生实现。
+    """
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # avoid calling accelerator APIs for methods inherited from super class
         _set_torch_accelerator_to_noop()

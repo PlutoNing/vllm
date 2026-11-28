@@ -149,6 +149,11 @@ class FlashInferMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
 
 
 class FlashInferMLABackend(MLACommonBackend):
+    """【NVIDIA Blackwell (SM100) 首选 MLA 后端 (`FLASHINFER_MLA`)】
+    在 Blackwell (B200/GB200) 上位列 MLA 最高优先级；在 `forward_mqa` Decode 阶段调用 FlashInfer 封装的
+    TensorRT-LLM `trtllm_batch_decode_with_kv_cache_mla`（若特定 TP 头数不满足 tile 对齐则自动回退至 `cute-dsl` 内核），
+    原生支持 BF16 与 FP8 压缩潜在 KV Cache。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

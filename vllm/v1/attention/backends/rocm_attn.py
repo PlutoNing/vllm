@@ -161,6 +161,16 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
 
 
 class RocmAttentionBackend(AttentionBackend):
+    """【AMD ROCm 平台默认标准注意力后端 (`ROCM_ATTN`)】
+    定位：在未额外开启 AITER MHA/Unified 或常规 CDNA/RDNA 场景下，`RocmPlatform` 的第一顺位标准注意力后端。
+    核心混合架构（HIP C++ Decode + Triton Prefill）：
+      1. **KV Cache 特殊布局 (`LHBNC`)**：通过 `customize_spec` 将 K 和 V 拆成两个独立的连续平面（外层维度为 2），
+         并对 Value Cache 内部做 `x`-packed 向量化重排，以匹配 `csrc/rocm/attention.cu` 中 AMD 手写 HIP PagedAttention 内核的寻址要求
+         （也正因该非对称布局，`supports_kv_connector()` 返回 `False`）。
+      2. **前向分发 (`chunked_prefill_paged_decode`)**：
+         - 纯 Decode 且满足条件（block_size 为 16/32、无滑动窗口、head_size 为 64/128）时，调用极低延迟的 **ROCm C++/HIP 自定义 PagedAttention 内核**；
+         - Prefill / Chunked Prefill 阶段或超参超出 HIP 内核模板范围时，无缝回退到 **Triton Context/Paged Attention 内核**。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [
         torch.float16,
         torch.bfloat16,

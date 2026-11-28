@@ -93,7 +93,18 @@ def _get_mla_prefill_backend_priorities(
 def get_mla_prefill_backend(
     vllm_config: "VllmConfig",
 ) -> "type[MLAPrefillBackend]":
-    """Select the MLA prefill backend based on configuration and device.
+    """【MLA Prefill 子后端独立选择器】
+    为什么 MLA 有两套选择器？
+    1. 外层 `vllm/v1/attention/selector.py:get_attn_backend(use_mla=True)` 决定整个 MLA 层用哪个主后端（主要决定 **Decode `forward_mqa`** 用什么内核，
+       如 `FLASHINFER_MLA`、`FLASH_ATTN_MLA`、`FLASHMLA`、`ROCM_AITER_MLA`、`TRITON_MLA`）。
+    2. 在 GPU 上，MLA 的 **Prefill `forward_mha`** 会将潜在向量上投影还原为标准多头 K/V，因此所有继承 `MLACommonImpl` 的 GPU MLA 后端
+       都共享本选择器挑选出的可插拔 `MLAPrefillBackend`：
+         - NVIDIA Hopper (SM90)    : `FLASH_ATTN` (FA3)
+         - NVIDIA Blackwell (SM100): `FLASH_ATTN` (FA4) 或 `TRTLLM_RAGGED` -> `FLASHINFER`
+         - AMD ROCm                : `ROCM_AITER_FA` -> `FLASH_ATTN`
+         - CPU (`CPU_MLA`)         : `CPU` (`cpu_sdpa.py` PyTorch SDPA)
+
+    Select the MLA prefill backend based on configuration and device.
 
     This function first checks for explicit user preferences via
     mla_prefill_backend in AttentionConfig, then falls back to automatic

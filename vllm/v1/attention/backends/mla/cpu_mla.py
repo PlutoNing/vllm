@@ -48,7 +48,11 @@ logger = init_logger(__name__)
 
 
 class CPUMLABackend(MLACommonBackend):
-    """Attention backend descriptor for CPU MLA."""
+    """【CPU 平台通用 MLA 参考后端 (`CPU_MLA`)】
+    定位：当 CPU **不支持 Intel AMX**（例如普通 x86 AVX2/AVX512 或 ARM CPU）运行 DeepSeek-V2/V3 等 MLA 模型时的功能兜底后端。
+    特点：固定 `head_size=576`、`block_size=16`；Prefill 走 PyTorch 原生 SDPA，Decode 走 C++ `mla_decode_kvcache_cpu`。
+    若主机支持 Intel AMX + bf16，`CpuPlatform.get_attn_backend_cls` 会优先选择同目录下的高性能后端 `AMXMLABackend` (`amx_mla.py`)。
+    """
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [
         torch.float16,

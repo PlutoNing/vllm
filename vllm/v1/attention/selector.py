@@ -17,26 +17,50 @@ from vllm.v1.attention.backends.registry import (
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
+# ============================================================================
+# 【架构枢纽：Attention 后端动态选择器 (selector.py)】
+#
+# 调用层次：
+#   模型各注意力层初始化 (如 `Attention.__init__` / `MLAAttention.__init__`)
+#     └── `get_attn_backend(...)`
+#           ├── 1. 从全局 `VllmConfig` 提取模型与运行时约束，打包为可哈希的 `AttentionSelectorConfig`
+#           ├── 2. 检查用户是否通过 `--attention-config.backend` 或 `backend_per_kind` 显式指定了后端
+#           └── 3. `_cached_get_attn_backend(...)` (@cache 缓存相同特征层的选择结果)
+#                 └── `current_platform.get_attn_backend_cls(...)`
+#                       ├── NVIDIA GPU -> `CudaPlatformBase.get_attn_backend_cls` (vllm/platforms/cuda.py)
+#                       ├── AMD GPU    -> `RocmPlatform.get_attn_backend_cls`     (vllm/platforms/rocm.py)
+#                       └── CPU        -> `CpuPlatform.get_attn_backend_cls`      (vllm/platforms/cpu.py)
+#                 └── `resolve_obj_by_qualname(...)` 懒加载并返回选中的 `AttentionBackend` 子类
+#
+# 核心思想：
+#   训练决定模型的“注意力数学机制”（如标准 GQA、滑动窗口、MLA、Sparse 等，体现在入参特征中）；
+#   推理时 `selector.py` 结合【模型机制特征 + 运行时并行/量化配置 + 当前计算硬件平台】动态挑选出
+#   最匹配的底层算子后端类！同一个混合模型的不同层（例如全注意力层 vs 滑动窗口层）甚至可选出不同后端。
+# ============================================================================
+
 
 class AttentionSelectorConfig(NamedTuple):
+    """封装影响 Attention 后端合法性与优先级的所有维度特征（NamedTuple 天然可哈希，支持 @cache）。
+    该配置会被展开传给候选后端的 `AttentionBackend.validate_configuration(**config._asdict())` 做准入校验。
+    """
     head_size: int
     dtype: torch.dtype
     kv_cache_dtype: CacheDType | None
     block_size: int | None
-    use_mla: bool = False
-    has_sink: bool = False
-    use_sparse: bool = False
-    use_mm_prefix: bool = False
+    use_mla: bool = False  # 是否为 DeepSeek 式多头潜在注意力 (MLA)
+    has_sink: bool = False  # 是否包含 Attention Sink (如 StreamingLLM / GPT-OSS)
+    use_sparse: bool = False  # 是否使用稀疏注意力 (Top-K Indexer 等)
+    use_mm_prefix: bool = False  # 多模态 PrefixLM 是否需要在图像 token 区间开启双向注意力
     use_per_head_quant_scales: bool = False
     attn_type: str = AttentionType.DECODER
-    has_sliding_window: bool = False
+    has_sliding_window: bool = False  # 是否启用滑动窗口注意力 (SWA)
     use_non_causal: bool = False
     use_batch_invariant: bool = False
-    use_kv_connector: bool = False
-    use_pcp: bool = False
+    use_kv_connector: bool = False  # 是否启用跨实例 PD 分离 / KV 传输连接器
+    use_pcp: bool = False  # Prefill Context Parallelism
     use_adaptive_verification: bool = False
-    use_dcp: bool = False
-    use_rswa: bool = False
+    use_dcp: bool = False  # Decode Context Parallelism
+    use_rswa: bool = False  # Reference Sliding Window Attention
 
     def __repr__(self):
         return (
@@ -101,6 +125,33 @@ def get_attn_spec_kind(
     return KVCacheSpecKind.FULL_ATTENTION
 
 
+""" flowchart TD
+    subgraph P1["阶段 1：Worker 模型加载期（逐层动态选后端）"]
+        A1["Worker.load_model()"] --> A2["Attention.__init__() / MLAAttention.__init__()<br/>(vllm/model_executor/layers/attention/attention.py)"]
+        A2 --> A3["get_attn_backend()<br/>(vllm/v1/attention/selector.py)"]
+        A3 --> A4["current_platform.get_attn_backend_cls()<br/>cuda.py / rocm.py / cpu.py 按优先级 + validate_configuration() 选定 Backend"]
+        A4 --> A5["self.impl = attn_backend.get_impl_cls()(...)<br/>注册 static_forward_context[layer_name] = self"]
+    end
+
+    subgraph P2["阶段 2：EngineCore 启动握手期（KV 布局决议与 Builder 初始化）"]
+        B1["EngineCore._initialize_kv_caches()<br/>(vllm/v1/engine/core.py)"] --> B2["1. get_kv_cache_specs() + backend.customize_spec()"]
+        B2 --> B3["2. resolve_kv_cache_layout()<br/>(backends/utils.py 求所有后端支持布局交集)"]
+        B3 --> B4["3. determine_available_memory() 显存压测 + 计算物理块数"]
+        B4 --> B5["4. model_executor.initialize_from_config()"]
+        B5 --> B6["GPUModelRunner / CPUModelRunner.initialize_kv_cache()<br/>聚合 AttentionGroup -> 决议 CUDAGraph 等级 -> 实例化 MetadataBuilder -> 分配并绑定 layer.kv_cache"]
+    end
+
+    subgraph P3["阶段 3：每个推理 Step 执行期（构建 Metadata + 自定义算子穿透）"]
+        C1["ModelRunner.execute_model() -> _prepare_inputs()"] --> C2["(可选) reorder_batch_to_split_decodes_and_prefills()<br/>构造全模型共享 CommonAttentionMetadata"]
+        C2 --> C3["每个 AttentionGroup 调用 1 次 builder.build()<br/>生成后端专属 attn_metadata[layer_name]"]
+        C3 --> C4["with set_forward_context(attn_metadata=..., slot_mapping=...):<br/>执行 self.model(...)"]
+        C4 --> C5["Attention.forward() 调用不透明 Custom Op 绕过 torch.compile 图追踪"]
+        C5 --> C6["torch.ops.vllm.unified_kv_cache_update<br/>-> layer.impl.do_kv_cache_update() 写入分页物理块"]
+        C6 --> C7["torch.ops.vllm.unified_attention_with_output<br/>-> layer.impl.forward() 调用底层 C++/CUDA/HIP/Triton 核函数"]
+    end
+
+    P1 --> P2 --> P3
+ """
 def get_attn_backend(
     head_size: int,
     dtype: torch.dtype,
@@ -114,7 +165,10 @@ def get_attn_backend(
     num_heads: int | None = None,
     has_sliding_window: bool = False,
 ) -> type[AttentionBackend]:
-    """Selects which attention backend to use and lazily imports it."""
+    """【Attention 后端选择总入口】
+    由模型中的每个注意力层（如 `Attention.__init__`、`MLAAttention.__init__`）在模型加载期间调用。
+    根据当前层的超参 + 全局 `VllmConfig` + 当前硬件平台 (`current_platform`)，选出并懒加载对应的 `AttentionBackend` 类。
+    """
 
     if kv_cache_dtype is not None:
         valid_cache_dtypes = get_args(CacheDType)

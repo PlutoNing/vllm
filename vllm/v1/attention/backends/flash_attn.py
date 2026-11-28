@@ -281,6 +281,21 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
 
 
 class FlashAttentionBackend(AttentionBackend):
+    """【NVIDIA GPU 主力标准注意力后端 (`FLASH_ATTN`，集成 FA2 / FA3 / FA4)】
+    定位：在 NVIDIA Ampere (SM80)、Ada (SM89)、Hopper (SM90) 等架构上标准 MHA/GQA 模型的**第一优先级默认后端**，
+    同时在 Blackwell (SM100) 非因果注意力或特定 head_dim=256 (FA4 CuteDSL) 场景下也被优先选用。
+
+    核心架构机制：
+      1. **多代内核自适应路由** (`get_flash_attn_version`)：
+         - FA2 : 面向 SM80/SM89 (A100, RTX 4090 等)，支持 `UNIFORM_BATCH` 级别 CUDA Graph。
+         - FA3 : 面向 SM90 Hopper (H100/H200/H800)，利用异步 WGMMA + TMA，支持 `AttentionCGSupport.ALWAYS`（全混合 Batch 整图捕获）、
+                 AOT 硬件调度器元数据 (`get_scheduler_metadata`)、FP8 KV Cache 和 Attention Sinks。
+         - FA4 : 基于 CuTe DSL JIT 编译的新一代内核（针对 Blackwell/Hopper 特定 head_dim 如 256/512 及 `mm_prefix` 深度优化）。
+      2. **Unified Varlen 调用**：无需将 Batch 拆成 Decode 和 Prefill 两半，统一通过 `flash_attn_varlen_func`
+         配合 `page_table` (即 `block_table`) 和 `cu_seqlens_q` 一次性处理混合 Chunked Prefill + Decode 请求！
+      3. **支持 Cascade Attention（级联公共前缀注意力）**：当多个请求共享长 System Prompt 时，可先算一次公共前缀，再通过
+         `merge_attn_states` 合并各自后缀的 LSE 与 Output，显著节省重复 KV 读取带宽。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

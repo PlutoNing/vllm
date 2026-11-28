@@ -41,6 +41,11 @@ logger = init_logger(__name__)
 
 
 class FlashAttnMLABackend(MLACommonBackend):
+    """【NVIDIA Hopper (SM90) 首选 MLA 后端 (`FLASH_ATTN_MLA`)】
+    继承自 `MLACommonBackend`（所有 MLA 后端共享位于 `mla_attention.py` 的骨架：Prefill 走可插拔 `mla/prefill/` MHA 后端，
+    Decode 走子类的 `forward_mqa`）。本后端专用于算力 `major == 9` (H100/H200/H800)，在 `forward_mqa` 中调用支持 576/512 维度的
+    FA3 Varlen MQA 内核，且支持将短 Prefill (`reorder_batch_threshold = 512`) 一并并入 Decode MQA 通路高效处理。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

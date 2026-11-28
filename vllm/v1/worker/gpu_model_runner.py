@@ -2511,6 +2511,12 @@ class GPUModelRunner(
             common_attn_metadata: CommonAttentionMetadata,
             ubid: int | None = None,
         ) -> None:
+            """【每步推理前向准备阶段：构建单个 AttentionGroup 的后端专属 Metadata】
+            调用链：`GPUModelRunner.execute_model` -> `_prepare_inputs` -> `_build_attn_group_metadata`
+              -> `builder.build(common_prefix_len, common_attn_metadata)`
+              -> 将构建好的 `attn_metadata_i` 填入 `attn_metadata_dict[layer_name]`
+              -> 随后在 `execute_model` 中通过 `with set_forward_context(attn_metadata=...)` 暴露给各层算子！
+            """
             attn_group = self.attn_groups[kv_cache_gid][attn_gid]
             builder = attn_group.get_metadata_builder(ubid or 0)
             kv_cache_spec = kv_cache_groups[kv_cache_gid].kv_cache_spec
@@ -7420,6 +7426,16 @@ class GPUModelRunner(
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
         """
+        【Worker ModelRunner (V1 GPU & CPU 共用) 初始化 Attention 后端构建器与物理 KV Cache 的入口】
+        由 `EngineCore._initialize_kv_caches` -> `Executor.initialize_from_config` -> `Worker.initialize_from_config` 调用。
+        内部按严格顺序执行四步：
+          1. `initialize_attn_backend(...)`      : 扫描模型所有注意力层，按 `(backend, spec, num_heads_q)` 聚合成 `self.attn_groups`，
+                                                   并根据所有后端的 `AttentionCGSupport` 决议 CUDA Graph 模式。
+          2. `prepare_kernel_block_sizes(...)`   : 计算每个 KV Cache Group 底层算子实际使用的 `kernel_block_size`（支持大块虚拟切分）。
+          3. `initialize_metadata_builders(...)` : 调用每个后端的 `get_builder_cls()` 实例化 `AttentionMetadataBuilder`，
+                                                   并汇总 `reorder_batch_threshold`（决定每步是否把 Decode 请求排到前面）。
+          4. `initialize_kv_cache_tensors(...)`  : 分配底层大块连续显存/内存，按决议好的 `KVCacheLayout` 创建张量视图并绑定到每层 `layer.kv_cache`。
+
         Initialize KV cache based on `kv_cache_config`.
         Args:
             kv_cache_config: Configuration for the KV cache, including the KV

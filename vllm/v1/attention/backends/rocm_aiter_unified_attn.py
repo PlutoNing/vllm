@@ -53,6 +53,12 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
 
 
 class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
+    """【AMD ROCm AITER 统一注意力后端 (`ROCM_AITER_UNIFIED_ATTN`)】
+    定位：调用 AITER 库中的 `aiter.ops.triton.unified_attention`，采用标准块紧凑型 `LBHNC` 内存布局（K/V 打包在最后一维，
+    不同于 `ROCM_ATTN` 的外层分离布局），因此：
+      1. 原生兼容分布式 **KV Connector**（如 PD 分离架构下的 MoRI RDMA 传输）；
+      2. 支持单个 Unified Kernel 同时跑混合 Prefill + Decode，且是 AMD RDNA 显卡启用 AITER 时的首选后端。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

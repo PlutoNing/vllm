@@ -272,6 +272,15 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
 
 
 class TritonAttentionBackend(AttentionBackend):
+    """【跨 GPU 平台（NVIDIA CUDA & AMD ROCm & Intel XPU）通用的纯 Triton 注意力后端 (`TRITON_ATTN`)】
+    核心地位：
+      1. **硬件无关的高性能兜底**：完全使用 OpenAI Triton 编写（算子位于 `vllm/v1/attention/ops/triton_unified_attention.py`），
+         不依赖特定的 CUDA C++ (FlashAttn/FlashInfer) 或 HIP C++ 扩展，在 NVIDIA 和 AMD GPU 上均可开箱即用。
+      2. **特性覆盖最全**：原生支持 Unified Varlen 执行（无需拆分 Prefill/Decode，`AttentionCGSupport.ALWAYS` 支持全图捕获）、
+         滑动窗口、Attention Sinks、ALiBi/ALiBi-sqrt、多模态双向 `mm_prefix`、R-SWA，以及 FP8 / INT8 / INT4 per-token-head 在线量化 KV Cache。
+      3. **自适应 2D / 3D Kernel 调度**：当并发序列数较少（`< seq_threshold_3D`）导致 GPU SM/CU 占不满时，自动切换为
+         沿 KV 序列维度并行切分（`num_par_softmax_segments = 16`）的 3D 分段 Softmax 内核，充分利用 GPU 并行度！
+    """
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """Per-token-head modes pack inline fp32 scales after each head's

@@ -128,6 +128,12 @@ class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
 
 
 class TritonMLABackend(MLACommonBackend):
+    """【跨 GPU 平台（NVIDIA CUDA & AMD ROCm）通用的纯 Triton MLA 后端 (`TRITON_MLA`)】
+    定位：
+      - 在 NVIDIA SM120 (RTX 5090 等消费级 Blackwell) 上是默认首选 MLA 后端；
+      - 在 NVIDIA Hopper/SM100 及 AMD ROCm 上作为无需特定硬件汇编库的通用 MLA 兜底后端。
+      - `forward_mqa` Decode 阶段调用 `vllm/v1/attention/ops/triton_decode_attention.py:decode_attention_fwd`（Split-KV 分段规约）。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

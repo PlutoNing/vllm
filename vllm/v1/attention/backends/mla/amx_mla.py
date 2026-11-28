@@ -84,6 +84,14 @@ def _expand_block_table(block_table: torch.Tensor, block_size: int) -> torch.Ten
 
 
 class AMXMLABackend(MLACommonBackend):
+    """【CPU 平台 Intel AMX 高性能 MLA 后端 (`AMX_MLA`)】
+    定位：在支持 Intel AMX 矩阵指令集的 x86 服务器 CPU 上运行 DeepSeek-V2/V3/R1 (bf16) 的主力生产级后端。
+    核心优化：
+      1. 权重预打包：`process_weights_after_loading` 将 `W_UK` 和 `W_UV` 提前转为 VNNI 内存格式，配合 `ops.bmm_cpu` 加速矩阵吸收。
+      2. 潜在空间直接 Prefill：重写 `forward_mha`，不像 GPU 那样展开成标准多头 MHA，而是直接在 576 维潜在空间调用
+         `ops.cpu_mla_extend` 一次性完成带 Prefix Cache 的因果注意力计算。
+      3. Split-KV 多核并行 Decode：`forward_mqa` 调用 `ops.cpu_mla_decode`，按 CPU 物理线程数动态切分 KV 序列并行规约。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
 
     @classmethod

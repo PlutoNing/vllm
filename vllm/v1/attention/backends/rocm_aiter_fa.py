@@ -828,6 +828,16 @@ class AiterFlashAttentionMetadataBuilder(
 
 
 class AiterFlashAttentionBackend(AttentionBackend):
+    """【AMD ROCm 高性能 AITER FlashAttention 后端 (`ROCM_AITER_FA`)】
+    定位：面向 AMD Instinct CDNA3 / CDNA4 数据中心加速卡（MI300X `gfx942`、MI325X、MI350 `gfx950`，即 `get_cdna_version() > 2`），
+    基于 AMD 官方算子库 **AITER (AI Tensor Engine for ROCm)** 构建的高吞吐注意力后端。
+
+    核心三段式混合流水线：
+      `AiterFlashAttentionMetadataBuilder` 将输入 Batch 精细重排并切分为三段：`[Decode | Extend (带历史缓存的Chunked Prefill) | Pure Prefill]`：
+      - **Pure Prefill** : 直接调用 AITER 汇编级优化的 `rocm_aiter_ops.flash_attn_varlen_func`；
+      - **Extend**       : 先用 Triton gather 历史分页 KV，或分段计算历史 Prefix 与当前 Suffix 后通过 `merge_attn_states` 合并 LSE；
+      - **Decode**       : 根据配置支持 Shuffle KV 布局 + AITER **Gluon Triton Paged Decode**（支持 128 大页）或 **AITER ASM 手写汇编 PagedAttention (`pa_fwd_asm`)**！
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
 
     @classmethod

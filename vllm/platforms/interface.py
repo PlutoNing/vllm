@@ -376,7 +376,14 @@ class Platform:
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
     ) -> str:
-        """Get the attention backend class of a device."""
+        """【硬件平台选择 Attention 后端的核心钩子方法】
+        由 `vllm/v1/attention/selector.py:get_attn_backend` 调用。
+        各硬件子类重写此方法以实现硬件感知的动态后端路由：
+        - NVIDIA GPU : `CudaPlatformBase.get_attn_backend_cls` (vllm/platforms/cuda.py)
+        - AMD GPU    : `RocmPlatform.get_attn_backend_cls`     (vllm/platforms/rocm.py)
+        - CPU        : `CpuPlatform.get_attn_backend_cls`      (vllm/platforms/cpu.py)
+        返回值是选中后端类的完全限定路径字符串（如 "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend"）。
+        """
         return ""
 
     @classmethod

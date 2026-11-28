@@ -252,6 +252,21 @@ class EngineCore:
 
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
+        """【vLLM V1 EngineCore 编排 Attention 后端与 KV Cache 初始化的总控中心】
+        注意：在进入此方法之前，Worker 进程已经执行了 `load_model()`，期间每个 `Attention` 层在 `__init__` 中
+        已经通过 `get_attn_backend()` 选好了各自的 `AttentionBackend` 类并实例化了 `self.impl`。
+
+        本方法在 EngineCore 进程中通过 RPC 协调所有 Worker 完成以下 5 步全局握手：
+          Step 1 (`get_kv_cache_specs`): 从各 Worker 收集每层汇报的 `KVCacheSpec`（已由 `backend.customize_spec()` 定制）。
+          Step 2 (`resolve_kv_cache_layout`): 收集所有活跃后端支持的物理内存布局 (`supported_kv_cache_layouts`)，
+                 求交集决议出全局唯一的 `KVCacheLayout`（如 `LBNHC`/`NHD` 或 `LBHNC`/`HND`），并下发给所有 Worker。
+          Step 3 (`determine_available_memory`): 让 Worker 跑一次假数据前向（Profile Run）测量权重+激活峰值显存，
+                 算出剩余多少字节可分配给分页 KV Cache。
+          Step 4 (`get_kv_cache_configs` & `generate_scheduler_kv_cache_config`): 将同规格的层归并为 `KVCacheGroup`，
+                 计算出物理块总数 `num_gpu_blocks`。
+          Step 5 (`model_executor.initialize_from_config`): 触发各 Worker 的 `ModelRunner.initialize_kv_cache()`，
+                 在 Worker 内正式构建 `AttentionGroup`、实例化 `AttentionMetadataBuilder`，并分配物理 KV Cache 张量绑定到各层！
+        """
         start = time.time()
 
         # register all kvcache specs in enginecore process.

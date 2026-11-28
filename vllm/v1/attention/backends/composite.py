@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Reusable attention backend composition and routing policies."""
+"""Reusable attention backend composition and routing policies.
+
+【组合注意力后端框架 (composite.py)】
+设计目的：当单一算子后端无法同时高效覆盖某种特殊请求形态时（典型场景：多模态 PrefixLM 模型在 Prefill 阶段需要对
+图像 token 区间做双向注意力 `mm_prefix`，而 `FlashInfer` 或 Hopper `FA3` 不支持任意双向区间掩码，只有 `TritonAttention` 支持；
+但到了纯文本 Decode 阶段，又希望用回性能更高的 `FlashInfer` / `FA3`），本模块允许将两个子后端（如 `Triton` + `FlashInfer`）
+组合成一个复合后端（如 `TRITON_FLASHINFER` / `TRITON_FLASH_ATTN`），共享同一份 KV Cache，并在每个 Step 的 `build()` 时
+按路由策略动态决定当前 Batch 走子后端 0 还是子后端 1！
+"""
 
 import functools
 import math

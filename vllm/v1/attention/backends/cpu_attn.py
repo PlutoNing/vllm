@@ -40,8 +40,22 @@ from vllm.v1.kv_cache_interface import (
 
 logger = init_logger(__name__)
 
+""" CPU 标准注意力主力后端。要求 block_size 为 32 的倍数（默认 128）及 head-major 的 LBHNC 布局。
+在初始化时通过 _get_attn_isa() 自动探测主机指令集（x86 Intel AMX "amx"、AVX-512/AVX2 "vec"、
+ARM NEON "neon"、RISC-V "rvv"）；每步 build() 调用 ops.cpu_attn_get_scheduler_metadata 预生成 
+OpenMP 多核负载均衡（含 Split-KV）计划，forward() 调用 C++ ops.cpu_attention_with_kv_cache 
+统一完成计算。 """
 
 class CPUAttentionBackend(AttentionBackend):
+    """【CPU 平台主力标准注意力后端 (`CPU_ATTN`)】
+    适用范围：x86_64 (Intel AMX / AVX-512 / AVX2)、ARM64 (NEON)、RISC-V (RVV)、s390x、PowerPC 上的所有非 MLA 模型。
+    架构特点：
+      1. `forward_includes_kv_cache_update = False`: 先通过 `do_kv_cache_update` 调用 C++ `cpu_attn_reshape_and_cache`
+         将 K/V 按硬件友好的 VNNI/Tile 内存排布写入缓存，再调用 `cpu_attention_with_kv_cache` 执行统一注意力计算。
+      2. 物理块大小要求为 32 的倍数 (`MultipleOf(32)`，CPU 平台默认设为 128)，强制使用 `LBHNC` (head-major) 布局。
+      3. 原生支持 Unified Varlen 执行（无需重排拆分 Prefill 与 Decode），并在 `CPUAttentionMetadataBuilder.build()` 中
+         调用 `ops.cpu_attn_get_scheduler_metadata` 为 OpenMP 多核线程预先做好负载均衡任务划分（支持 Split-KV）。
+    """
     forward_includes_kv_cache_update: bool = False
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [
@@ -484,6 +498,15 @@ def _get_attn_isa(
     head_size: int | None = None,
     kv_cache_dtype: str | None = None,
 ) -> str:
+    """【CPU 后端底层 SIMD/矩阵指令集 (ISA) 自动探测与派发函数】
+    在 `CPUAttentionMetadataBuilder.__init__` 中调用一次，并将选出的 `isa` 字符串绑定到每层 `layer.isa`，
+    供底层 `csrc/cpu/` 中的 C++ 算子分发到对应的硬件加速模板：
+      - `"amx"`   : x86 Intel Xeon (Sapphire Rapids 及更新) AMX Tile 硬件矩阵单元（bf16 吞吐最高）
+      - `"vec"`   : x86 AVX-512 / AVX2 向量化实现（32 对齐）
+      - `"vec16"` : head_size 仅 16 对齐而非 32 对齐时的通用向量回退路径
+      - `"neon"`  : ARM64 (如 AWS Graviton / Apple Silicon / 鲲鹏) NEON / BFMMLA 指令集
+      - `"rvv"`   : RISC-V Vector 向量扩展
+    """
     fp8_kv = is_quantized_kv_cache(kv_cache_dtype) if kv_cache_dtype else False
     if head_size is not None and head_size % 32 != 0 and head_size % 16 == 0:
         if fp8_kv:

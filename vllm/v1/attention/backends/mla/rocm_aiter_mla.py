@@ -243,6 +243,11 @@ def _aiter_mla_small_head_mode() -> str:
 
 
 class AiterMLABackend(MLACommonBackend):
+    """【AMD ROCm 首选高性能 MLA 后端 (`ROCM_AITER_MLA`)】
+    定位：在开启 AITER MLA (`VLLM_ROCM_USE_AITER` 等) 的 AMD Instinct MI300X/MI325X/MI350 加速卡上运行 DeepSeek MLA 模型的首选后端。
+    特点：将物理块表展开为 token 级索引 (`page_size=1` 视图)，Decode 阶段动态路由至 AITER 持久化调度的手写 ASM 内核
+    或小头数 Gluon Triton 内核 (`mla_gluon`)，Prefill 阶段配合 `ROCM_AITER_FA` 或 `mla_prefill_ps_asm_fwd` 执行。
+    """
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

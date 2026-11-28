@@ -395,6 +395,20 @@ class BatchDCPPrefillWrapper:
 
 
 class FlashInferBackend(AttentionBackend):
+    """【NVIDIA GPU 高性能注意力后端 (`FLASHINFER`，集成 FlashInfer 原生内核 + TensorRT-LLM `trtllm-gen` / XQA)】
+    定位：
+      - 在 **NVIDIA Blackwell (SM100, 如 B200/GB200)** 上是标准因果 GQA/MHA 模型的**第一优先级默认后端**；
+      - 在 Hopper (SM90) / Ampere (SM80) 上紧随 `FLASH_ATTN` 之后，且是唯一原生支持 **NVFP4 KV Cache** 及注意力输出量化融合的主力后端。
+
+    核心架构与执行流（与 FlashAttention 的 Unified 模式形成鲜明对比）：
+      1. **强制重排并拆分 Prefill 与 Decode**：`FlashInferMetadataBuilder` 设置 `reorder_batch_threshold`（通常为 1 或投机 token 数），
+         将每个 Step 的混合 Batch 排成 `[Decode 请求在前 | Prefill 请求在后]`。
+      2. **Plan-Run 两阶段执行模型**：
+         - 在 CPU 侧 `FlashInferMetadataBuilder.build()` 中完成切分与 `wrapper.plan(...)`（预计算 KV 分块负载均衡与 tile 调度表）；
+         - 在 GPU 侧 `FlashInferImpl.forward()` 中分别对 `query[:num_decode_tokens]` 和 `query[num_decode_tokens:]` 调用最优内核：
+           * Blackwell SM100 优先走 `trtllm_batch_context_with_kv_cache` (Prefill) + `trtllm_batch_decode_with_kv_cache` (`trtllm-gen` Decode)；
+           * 其他架构或特定配置走 NVIDIA XQA Decode 内核或 FlashInfer 原生 `BatchDecodeWithPagedKVCacheWrapper` / `BatchPrefillWithPagedKVCacheWrapper`。
+    """
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """NVFP4 stores K and V as separate per-head slots of packed fp4 data

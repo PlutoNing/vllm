@@ -32,11 +32,82 @@ if TYPE_CHECKING:
 
 from vllm.v1.kv_cache_interface import KVCacheLayout, get_kv_quant_mode
 
+""" Attention 后端都是“通用”的吗？——分三层看
+
+接口层是通用的：所有后端都遵守 vllm/v1/attention/backend.py 的统一协议，对 EngineCore 的调度器和分页块分配器
+屏蔽硬件差异。
+硬件层不通用（除 Triton 外）：大多数极致性能后端强绑定特定硬件甚至特定代际（如 FLASH_ATTN_MLA 仅限 SM90，AMX_MLA 
+仅限支持 AMX 的 x86 CPU）。唯一跨 NVIDIA CUDA 与 AMD ROCm 较通用的是纯 OpenAI Triton 编写的 TRITON_ATTN 和 
+TRITON_MLA，它们常作为高优先后端不支持某特性时的通用高性能兜底（Fallback）。
+特性支持矩阵不通用（支持自动顺位降级 & 同模型多后端）：每个后端通过 AttentionBackend.validate_configuration() 
+声明自己支持的 head_size、dtype、kv_cache_dtype、block_size、sliding_window、sink 等。如果第一优先级后端不
+支持当前模型的某个超参，选择器会自动顺位降级到下一个合法后端；甚至在**混合模型（Hybrid Model）**中，全注意力层、
+滑动窗口层、Mamba 层在同一次推理里可以各自绑定不同的后端。 """
+
+""" 核心抽象概念与接口在哪？（vllm/v1/attention/backend.py）
+所有后端的统一接口定义在 vllm/v1/attention/backend.py，每个后端由职责正交的 “四件套” 组成：
+
+AttentionBackend（静态描述符与工厂类） 不实例化。负责声明支持的 dtype / head_size / kernel_block_size / 物理
+内存布局 supported_kv_cache_layouts()，提供准入校验 validate_configuration()，并通过 get_impl_cls() 和 
+get_builder_cls() 返回下面两个核心类。
+AttentionImpl / MLAAttentionImpl（算子执行层，每层 1 个实例 layer.impl）
+标准注意力继承 AttentionImpl：大多数 V1 后端设 forward_includes_kv_cache_update = False，将写缓存
+（do_kv_cache_update）与算注意力（forward）拆成两步，方便编译期融合 RoPE + KV Cache Update。
+DeepSeek 类模型继承 MLAAttentionImpl：拆分为 forward_mha()（Prefill 阶段将潜在向量上投影还原为多头 MHA）和 
+forward_mqa()（Decode 阶段利用矩阵吸收 Weight Absorption 直接在压缩的潜在 KV Cache 上做单头 MQA，极大降低
+显存带宽）。
+CommonAttentionMetadata 与 AttentionMetadata（步级元数据包）
+V1 核心机制（Unified Ragged Batch）：vLLM V1 默认开启 Chunked Prefill，不再把 Prefill 和 Decode 硬拆成两次
+迭代，而是将当前步所有请求的新 token 拼成一维变长张量 [num_actual_tokens, ...]，用 CommonAttentionMetadata 
+中的前缀和 query_start_loc（即 cu_seqlens_q）、总上下文长度 seq_lens、物理块表 block_table_tensor 和写槽位 
+slot_mapping 描述边界。
+AttentionMetadataBuilder（元数据构建器，每个 AttentionGroup 1 个常驻实例） 负责在每个推理 Step 前将 
+CommonAttentionMetadata 加工成后端专属的 AttentionMetadata，并声明两个影响全局引擎行为的关键属性：
+_cudagraph_support（AttentionCGSupport）：决定该后端能否把 Attention 算子一起录进 Full CUDA Graph（如 FA3、
+TRITON_ATTN 为 ALWAYS），还是只能在 Attention 处断图走 Piecewise CUDA Graph。
+reorder_batch_threshold：引出后端的两大执行流派——
+Unified 流派（reorder_batch_threshold = None）：如 FLASH_ATTN (FA2/FA3)、TRITON_ATTN、CPU_ATTN、
+ROCM_AITER_UNIFIED_ATTN，单个统一内核直接算完乱序混合的 Prefill + Decode。
+Split-Batch 流派（reorder_batch_threshold = 1 等）：如 FLASHINFER、ROCM_AITER_FA、所有 MLA 后端。要求 
+Runner 先调用 backends/utils.py:reorder_batch_to_split_decodes_and_prefills() 把输入请求原地重排成 
+[Decode | Short Extend | Long Extend | Pure Prefill]，从而在 forward() 中零拷贝切片分别调用专属 Decode 
+Kernel 与 Prefill Kernel。
+ """
+# ============================================================================
+# 【架构总览：vLLM V1 Attention 后端核心抽象接口 (backend.py)】
+#
+# 本文件定义了 vLLM V1 引擎中所有 Attention 后端必须遵守的“四件套”统一协议：
+#   1. AttentionBackend        : 后端“静态描述符 & 工厂类”（声明支持哪些 dtype/head_size/
+#                                block_size/特性，负责校验配置并返回 Impl 和 Builder 类）。
+#   2. AttentionMetadata       : 单次推理 Step 构建出的后端专属元数据包（供算子消费）。
+#      (配套 CommonAttentionMetadata: ModelRunner 每步生成的全模型共享基础元数据)
+#   3. AttentionMetadataBuilder: 元数据构建器（在 Worker 初始化时每个 AttentionGroup 实例化
+#                                一个；每步推理在 CPU/GPU 侧把 CommonAttentionMetadata 加工成
+#                                后端专属的 AttentionMetadata，如切分 prefill/decode、plan 等）。
+#   4. AttentionImplBase       : 真正的算子执行层基类，派生出两条主干：
+#      - AttentionImpl         : 标准 MHA/GQA/MQA 注意力实现（核心接口: forward + do_kv_cache_update）
+#      - MLAAttentionImpl      : DeepSeek MLA 多头潜在注意力实现（核心接口: forward_mha 处理
+#                                Prefill + forward_mqa 处理权重吸收后的 Decode）
+#
+# 上下游调用层次：
+#   - 模型构造期: Attention.__init__ -> selector.get_attn_backend() -> Platform.get_attn_backend_cls()
+#                 -> Backend.validate_configuration() -> Backend.get_impl_cls()() 实例化 Impl
+#   - 引擎启动期: EngineCore._initialize_kv_caches -> 收集 KVCacheSpec & 决议 KVCacheLayout
+#                 -> GPUModelRunner.initialize_kv_cache -> Backend.get_builder_cls()() 实例化 Builder
+#   - 每步推理期: ModelRunner._prepare_inputs -> Builder.build(CommonAttentionMetadata) -> 存入 ForwardContext
+#                 -> 模型前向调用自定义算子 unified_kv_cache_update & unified_attention_with_output
+#                 -> 从 ForwardContext 取出 Metadata -> 调用 Impl.do_kv_cache_update() & Impl.forward()
+# ============================================================================
+
 
 class AttentionType(str, Enum):
     """
-    Attention type.
-    Use string to be compatible with `torch.compile`.
+    注意力计算类型枚举（继承 str 以兼容 torch.compile 图捕获）。
+    决定 KV Cache 是否需要分配、因果掩码如何应用以及 Q/K/V 来源：
+    - DECODER         : 自回归解码器自注意力（LLM 最主流路径，使用分页 Paged KV Cache）。
+    - ENCODER         : Encoder-Decoder 模型中的 Encoder 自注意力（无自回归 KV Cache）。
+    - ENCODER_ONLY    : 纯编码器模型（如 BERT/ViT/Embedding）的双向注意力（仅 Prefill，无持久化 KV Cache）。
+    - ENCODER_DECODER : Cross-Attention 交叉注意力（Q 来自 Decoder，K/V 来自 Encoder 缓存）。
     """
 
     DECODER = "decoder"
@@ -56,8 +127,24 @@ class MultipleOf:
         self.base = base
 
 
+""" AttentionBackend（静态描述符与工厂类） 不实例化。负责声明支持的 dtype / head_size / 
+kernel_block_size / 物理内存布局 supported_kv_cache_layouts()，提供准入校验 
+validate_configuration()，并通过 get_impl_cls() 和 get_builder_cls() 返回下面两个核心类。
+AttentionImpl / MLAAttentionImpl（算子执行层，每层 1 个实例 layer.impl）
+CommonAttentionMetadata 与 AttentionMetadata（步级元数据包）
+
+"""
 class AttentionBackend(ABC):
-    """Abstract class for attention backends."""
+    """Attention 后端的抽象基类（静态描述符 + 类工厂，本身不被实例化）。
+
+    核心职责：
+    1. 【能力声明】：声明支持的激活 dtype (`supported_dtypes`)、KV Cache 量化类型
+       (`supported_kv_cache_dtypes`)、head_size、物理块大小 (`get_supported_kernel_block_sizes`)、
+       内存布局偏好 (`supported_kv_cache_layouts`) 以及高级特性（MLA/Sink/滑动窗口/DCP/PCP 等）。
+    2. 【准入校验】：`validate_configuration()` 在平台动态选后端时被逐一调用，不满足则返回
+       原因列表，供 `CudaPlatform` / `RocmPlatform` 自动顺位降级（Fallback）到下一个候选后端。
+    3. 【组件工厂】：通过 `get_impl_cls()` 和 `get_builder_cls()` 绑定对应的算子实现类与元数据构建器类。
+    """
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list["CacheDType"]] = [
@@ -66,6 +153,11 @@ class AttentionBackend(ABC):
         "bfloat16",
     ]
 
+    # 标记 impl.forward() 内部是否已经顺带完成了 KV Cache 写入：
+    # - True : forward() 内部自己写 KV Cache（例如部分 MLA / Mamba / 融合路径）。
+    # - False: 绝大多数 V1 标准后端（FlashAttn / FlashInfer / Triton / ROCm / CPU_ATTN）设为 False，
+    #          此时上层 Attention.forward() 会先单独调用 `unified_kv_cache_update` (-> impl.do_kv_cache_update)，
+    #          再调用 `unified_attention_with_output` (-> impl.forward)，便于图优化pass融合 RoPE+Cache 写入。
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
 
@@ -381,13 +473,32 @@ class AttentionMetadata:
 T = TypeVar("T", bound=AttentionMetadata)
 
 
+""" V1 核心机制（Unified Ragged Batch）：vLLM V1 默认开启 Chunked Prefill，不再把 
+Prefill 和 Decode 硬拆成两次迭代，而是将当前步所有请求的新 token 拼成一维变长张量 
+[num_actual_tokens, ...]，用 CommonAttentionMetadata 中的前缀和 query_start_loc
+（即 cu_seqlens_q）、总上下文长度 seq_lens、物理块表 block_table_tensor 和写槽位 
+slot_mapping 描述边界。 """
 @dataclass
 class CommonAttentionMetadata:
     """
-    Per-batch attention metadata, shared across layers and backends.
-    AttentionMetadataBuilder instances use it to construct per-layer metadata.
+    【全模型共享的 Batch 级基础注意力元数据】
+    每个推理 Step 开始时，由 Worker 的 ModelRunner（如 `GPUModelRunner._prepare_inputs` 或
+    `vllm/v1/worker/gpu/attn_utils.py:build_attn_metadata`）根据 Scheduler 下发的调度结果构造。
+    随后传递给各个 `AttentionGroup` 的 `AttentionMetadataBuilder.build()`，加工成各后端专属的 Metadata。
 
-    For many of the tensors we keep both GPU and CPU versions.
+    核心张量语义说明（理解 vLLM V1 Continuous Batching / Chunked Prefill 的关键）：
+    - V1 引擎不再在调度层强行把 Prefill step 和 Decode step 分成两次独立前向，而是将所有请求本次被调度的
+      新 token 拍平拼接成一维 `[num_actual_tokens, ...]`（即 Ragged / Varlen Tensor）：
+      * `query_start_loc` / `query_start_loc_cpu`: shape `(batch_size + 1,)`，前缀和数组（即 FlashAttn 中的 `cu_seqlens_q`）。
+        第 `i` 个请求在本次 step 中的新 query token 区间为 `[query_start_loc[i], query_start_loc[i+1])`，
+        长度 `query_len = query_start_loc[i+1] - query_start_loc[i]`（纯 Decode 请求 `query_len == 1`）。
+      * `seq_lens`: shape `(batch_size,)`，第 `i` 个请求包含本次新 token 在内的**总有效上下文长度**
+        （历史已缓存 context_len + 本次新 query_len）。
+      * `block_table_tensor`: shape `(batch_size, max_blocks_per_req)`，每个请求对应的逻辑块 -> 物理块 ID 映射表。
+      * `slot_mapping`: shape `(num_actual_tokens,)`，本次每个新 token 应当写入物理 KV Cache 的一维槽位下标
+        （`physical_block_id * block_size + block_offset`，Padding token 为 `-1`）。
+    - 许多字段同时维护 GPU Tensor 和 CPU Tensor 副本，是为了避免在 MetadataBuilder.build() 期间触发
+      昂贵的 GPU->CPU 同步拷贝（`cudaStreamSynchronize`）。
     """
 
     query_start_loc: torch.Tensor
@@ -557,9 +668,13 @@ M = TypeVar("M")
 
 
 class AttentionCGSupport(Enum):
-    """Constants for the cudagraph support of the attention backend
-    Here we do not consider the cascade attention, as currently
-    it is never cudagraph supported."""
+    """注意力后端对 CUDA Graph（静态图捕获与重放）的支持等级枚举。
+    Worker 初始化时会对模型中所有 AttentionGroup 取最小值（木桶效应），以此决定整机 CUDA Graph 策略：
+    - ALWAYS (3)                     : 支持任意混合 Prefill+Decode Batch 的整图捕获（如 FA3、Triton Unified、ROCm Unified）。
+    - UNIFORM_BATCH (2)              : 支持所有请求 query_len 相等的 Batch 整图捕获（如普通 Decode query_len=1，或投机采样验证 query_len=1+K）。
+    - UNIFORM_SINGLE_TOKEN_DECODE (1): 仅支持纯单 token Decode (query_len==1) 的 Attention 整图捕获（混合 Batch 需退回 Piecewise 分段图）。
+    - NEVER (0)                      : Attention 算子本身不能进 CUDA Graph，只能用 Piecewise CUDA Graph（图在 Attention 自定义算子处断开，前后算子捕图，Attention 走 Eager）。
+    """
 
     ALWAYS = 3
     """Cudagraph always supported; supports mixed-prefill-decode"""
@@ -573,7 +688,31 @@ class AttentionCGSupport(Enum):
     """NO cudagraph support"""
 
 
+""" AttentionMetadataBuilder（元数据构建器，每个 AttentionGroup 1 个常驻实例） 负责在每个
+推理 Step 前将 CommonAttentionMetadata 加工成后端专属的 AttentionMetadata，并声明两个
+影响全局引擎行为的关键属性：
+_cudagraph_support（AttentionCGSupport）：决定该后端能否把 Attention 算子一起录进 Full 
+CUDA Graph（如 FA3、TRITON_ATTN 为 ALWAYS），还是只能在 Attention 处断图走 Piecewise CUDA Graph。
+reorder_batch_threshold：引出后端的两大执行流派——
+Unified 流派（reorder_batch_threshold = None）：如 FLASH_ATTN (FA2/FA3)、TRITON_ATTN、
+CPU_ATTN、ROCM_AITER_UNIFIED_ATTN，单个统一内核直接算完乱序混合的 Prefill + Decode。
+Split-Batch 流派（reorder_batch_threshold = 1 等）：如 FLASHINFER、ROCM_AITER_FA、所有 
+MLA 后端。要求 Runner 先调用 backends/utils.py:reorder_batch_to_split_decodes_and_prefills() 
+把输入请求原地重排成 [Decode | Short Extend | Long Extend | Pure Prefill]，从而在 forward() 
+中零拷贝切片分别调用专属 Decode Kernel 与 Prefill Kernel。 """
 class AttentionMetadataBuilder(ABC, Generic[M]):
+    """【后端专属注意力元数据构建器基类】
+    生命周期：在 Worker 初始化阶段（`AttentionGroup.create_metadata_builders`）实例化并常驻内存，
+    因此可以在 `__init__` 中预分配持久化的 GPU/Pinned-CPU 缓冲区（供 CUDA Graph 捕获/重放复用地址）。
+    每步执行：在每个 Step 前向之前调用 `build(common_prefix_len, common_attn_metadata)` 生成 `M`。
+
+    关键类属性 `reorder_batch_threshold`：
+    - 若为 `None`（例如 `TritonAttentionMetadataBuilder`、`CPUAttentionMetadataBuilder`）：后端使用 Unified Kernel，
+      不需要对混合 Batch 重排，任意顺序的 Prefill/Decode 请求可一次性算完。
+    - 若为整数（例如 `1`，常见于 FlashInfer、MLA、ROCm AITER FA）：要求 ModelRunner 在调用 `build()` 之前，
+      把 `query_len <= threshold` 的 Decode 请求全部交换到 Batch 最前面，形成 `[Decode | Extend | Prefill]` 连续分区，
+      从而让 `impl.forward()` 可以零拷贝切片分别调用专属 Decode Kernel 和 Prefill Kernel！
+    """
     # Does this backend/builder support CUDA Graphs for attention (default: no).
     # Do not access directly. Call get_cudagraph_support() instead.
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
@@ -868,8 +1007,20 @@ class AttentionImplBase(ABC, Generic[T]):
         """Prepare implementation-specific state for the current batch."""
 
 
+""" 标准注意力继承 AttentionImpl：大多数 V1 后端设 forward_includes_kv_cache_update = False，
+将写缓存（do_kv_cache_update）与算注意力（forward）拆成两步，方便编译期融合 RoPE + KV Cache Update。 """
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
-    """Standard attention implementation with forward method."""
+    """【标准注意力（MHA / GQA / MQA）算子执行实现基类】
+    每个模型的 `Attention` 层在 `__init__` 时会通过 `backend.get_impl_cls()(...)` 持有一个本类子类的实例 `self.impl`。
+
+    核心执行契约：
+    1. `do_kv_cache_update(...)`: 当 `Backend.forward_includes_kv_cache_update == False` 时，由自定义算子
+       `torch.ops.vllm.unified_kv_cache_update` 调用，将当前步新算出的 K/V 按 `slot_mapping` 写入分页 `kv_cache`。
+    2. `forward(...)`: 由自定义算子 `torch.ops.vllm.unified_attention_with_output` 调用，结合当前步 Q 和分页 `kv_cache`
+       以及 `attn_metadata`，完成注意力核心计算并将结果原地写入预分配的 `output` 张量。
+    3. 融合算子钩子（`fused_output_quant_supported` / `fused_rope_kvcache_supported` 等）：供 `vllm/compilation`
+       中的 Inductor 图优化 Pass 查询是否可以把 RoPE + Cache 写入或 Attention 输出量化融合进单个算子。
+    """
 
     kv_cache_dtype: str
 
@@ -982,8 +1133,19 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         raise NotImplementedError
 
 
+""" DeepSeek 类模型继承 MLAAttentionImpl：拆分为 forward_mha()（Prefill 阶段将潜在向量
+上投影还原为多头 MHA）和 forward_mqa()（Decode 阶段利用矩阵吸收 Weight Absorption 直接在
+压缩的潜在 KV Cache 上做单头 MQA，极大降低显存带宽）。 """
 class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
-    """MLA attention implementation with forward_mqa and forward_mha methods."""
+    """【MLA (Multi-head Latent Attention，如 DeepSeek-V2/V3/R1) 算子执行实现基类】
+    为什么 MLA 要单独拆出一个 Impl 基类，提供 `forward_mha` 和 `forward_mqa` 两个方法？
+    因为 MLA 在数学上虽然属于同一种模型架构，但在推理工程上 Prefill 和 Decode 采取了截然不同的等价变换：
+    - `forward_mha(...)`（用于 Prefill 计算密集阶段）：将低秩潜在向量 `kv_c_normed` 通过 `kv_b_proj` 上投影还原出
+      多头 K/V，转化为标准的多头注意力（MHA，通常复用 FlashAttn / FlashInfer / TRT-LLM Ragged 等 Prefill 后端）。
+    - `forward_mqa(...)`（用于 Decode 访存受限阶段）：采用【矩阵吸收 (Weight Absorption)】技巧，把 `W_UK` 吸收到 Q 侧、
+      `W_UV` 吸收到 Attention 输出侧，直接对 KV Cache 中压缩存储的单头潜在向量 `(kv_c, k_pe)`（维度如 512+64=576）
+      做多查询注意力（MQA，即 1 个共享 Latent KV Head 对应所有 Q Heads），大幅节省显存占用与 HBM 带宽！
+    """
 
     hisparse_cache: "HiSparseCacheHandle | None" = None
     supports_pcp: bool = True

@@ -141,6 +141,17 @@ class CpuPlatform(Platform):
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
     ) -> str:
+        """【CPU 平台 Attention 后端选择入口】
+        CPU 后端体系比 GPU 精简直接，按是否使用 MLA 分为两类：
+        1. 标准 MHA/GQA/MQA (`use_mla=False`):
+           统一返回 `CPU_ATTN` (`CPUAttentionBackend`)。注意：指令集差异（x86 Intel AMX / AVX-512 / AVX2、
+           ARM NEON、RISC-V RVV、s390x VXE、PowerPC VSX）是在 `CPUAttentionMetadataBuilder.__init__`
+           中通过 `_get_attn_isa()` 动态探测并分发到不同 C++ 模板算子的！
+        2. MLA 多头潜在注意力 (`use_mla=True`):
+           - 若当前是 x86 架构且硬件支持 Intel AMX 矩阵扩展 (`torch.cpu._is_amx_tile_supported()`)，
+             优先选择高性能的 `AMX_MLA` (`AMXMLABackend`，支持 bf16、chunked prefill、prefix caching)；
+           - 否则回退到通用参考实现 `CPU_MLA` (`CPUMLABackend`，使用 PyTorch SDPA 做 Prefill + C++ `mla_decode_kvcache` 做 Decode)。
+        """
         if attn_selector_config.use_sparse:
             raise NotImplementedError("Sparse Attention is not supported on CPU.")
         if attn_selector_config.use_mla:

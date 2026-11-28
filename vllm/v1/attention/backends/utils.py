@@ -256,7 +256,15 @@ def resolve_kv_cache_layout(
     supported_layouts: list[list[str]],
     kv_cache_specs: Iterable[KVCacheSpec] | None = None,
 ) -> KVCacheLayout:
-    """Resolve one KV cache layout for the whole model.
+    """【全局物理 KV Cache 内存布局决议函数】
+    在 `EngineCore._initialize_kv_caches` 中运行一次。
+    为什么需要决议 Layout？因为不同硬件/内核对 KV Cache 在内存中的维度排列偏好不同：
+      - `LBNHC` (对应 FlashInfer 的 `NHD`, 即 `[Layer, Block, block_size(N), num_kv_heads(H), head_dim*2(C)]`)：FlashAttn 等最常用默认布局。
+      - `LBHNC` (对应 FlashInfer 的 `HND`, 即 `[Layer, Block, num_kv_heads(H), block_size(N), head_dim*2(C)]`)：`CPU_ATTN`、Blackwell `trtllm-gen` 偏好的 head-major 布局。
+      - `LHBNC` (`[Layer, K/V_group(H), Block, ...]`)：`ROCM_ATTN` 原生 HIP 算子偏好的 K/V 平面分离布局。
+    本函数对所有 Worker 汇报的后端支持布局求交集，选出全模型所有后端都兼容的最优物理布局！
+
+    Resolve one KV cache layout for the whole model.
 
     Runs once in the engine core. Every worker reports the layouts its backends
     support, most preferred first (``get_supported_kv_cache_layouts``); all
@@ -885,6 +893,14 @@ def reorder_batch_to_split_decodes_and_prefills(
     decode_threshold: int = 1,
 ) -> bool:
     """
+    【混合 Batch 原地重排核心工具函数】
+    当任意活跃后端的 `MetadataBuilder.reorder_batch_threshold` 不为 `None`（例如 FlashInfer、ROCm AITER FA、MLA）时，
+    ModelRunner 会在构造 `CommonAttentionMetadata` 之前调用此函数，直接交换 `InputBatch` 中的请求槽位，
+    将整个 Batch 严格排成 4 个连续区间：
+        `[ 0: decode | 1: short_extend | 2: long_extend | 3: pure_prefill ]`
+    这样后续 `split_decodes_and_prefills()` 只需找到分界下标，后端 `forward()` 就能用零拷贝切片 `query[:num_decode_tokens]`
+    和 `query[num_decode_tokens:]` 分别喂给高度特化的 Decode Kernel 和 Prefill Kernel！
+
     Reorders the batch to split into prefill and decode requests; places all
     requests with <= decode_threshold tokens at the front of the batch.
 

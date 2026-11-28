@@ -89,10 +89,24 @@ def _get_backend_priorities(
     head_size: int | None = None,
     use_mm_prefix: bool = False,
 ) -> list[AttentionBackendEnum]:
-    """Get backend priorities with lazy import to avoid circular dependency."""
+    """【NVIDIA CUDA 平台 Attention 后端动态优先级表】
+    根据【模型机制 (是否 MLA)】+【NVIDIA GPU 算力代际 (Compute Capability / SM 版本)】生成候选优先级列表：
+      - SM80/SM89 : Ampere / Ada (A100, RTX 4090, L40S 等) -> `major == 8`
+      - SM90      : Hopper (H100, H200, H20 等)           -> `major == 9`
+      - SM100     : Blackwell 数据中心卡 (B100, B200, GB200)-> `major == 10`
+      - SM120     : Blackwell 消费级/工作站 (RTX 5090 等)  -> `major == 12`
+
+    注意：这里返回的只是“优先级候选顺序”，随后 `get_valid_backends()` 会按此顺序逐一调用
+    每个后端的 `validate_configuration()`，自动跳过未安装依赖或不支持当前超参（如 head_size/sink/block_size）
+    的后端，最终挑选出【排在最前且通过全部校验】的后端！
+    """
     from vllm.utils.torch_utils import is_quantized_kv_cache
 
     if use_mla:
+        # 1) MLA 模型分支（如 DeepSeek-V2/V3/R1）：
+        #    - SM100 (Blackwell): 优先 FLASHINFER_MLA (trtllm-gen 内核) -> CUTLASS_MLA -> FLASH_ATTN_MLA -> FLASHMLA -> TRITON_MLA
+        #    - SM120 (RTX 50系) : 优先 TRITON_MLA
+        #    - SM90 (Hopper)及更早: 优先 FLASH_ATTN_MLA (FA3) -> FLASHMLA -> FLASHINFER_MLA -> TRITON_MLA
         if device_capability.major == 10:
             # Sparse MLA backend priorities
             # See https://github.com/vllm-project/vllm/issues/35807 for
@@ -152,6 +166,12 @@ def _get_backend_priorities(
                 *sparse_tail,
             ]
     else:
+        # 2) 标准 MHA / GQA / MQA 模型分支（如 Llama, Qwen, Gemma, Mistral 等）：
+        #    - SM100 (Blackwell, 因果注意力): 首选 `FLASHINFER`（底层走 TensorRT-LLM `trtllm-gen` 第五代 Tensor Core 内核），
+        #      其次 `FLASH_ATTN` -> `TRITON_ATTN` -> `FLEX_ATTENTION`。
+        #    - SM90 (Hopper) / SM80 (Ampere) / SM89 (Ada) 等其他代际: 首选 `FLASH_ATTN`（Hopper 自动用 FA3/FA4，Ampere 用 FA2），
+        #      其次 `FLASHINFER` -> `TRITON_ATTN`（纯 Triton 通用兜底） -> `FLEX_ATTENTION`。
+        #    - 若启用了多模态 PrefixLM (`use_mm_prefix=True`)，则在队首插入组合后端 `TRITON_FLASHINFER` 或 `TRITON_FLASH_ATTN`。
         # SM100f defaults to FlashInfer for TRTLLM causal attention, but its non-causal
         # cutlass path (used for dflash attention) is known to have problems.
         # So prefer FlashAttention when non-causal on SM100f.
@@ -453,6 +473,12 @@ class CudaPlatformBase(Platform):
         attn_selector_config: AttentionSelectorConfig,
         num_heads: int | None = None,
     ) -> str:
+        """【NVIDIA CUDA 平台后端选择主入口】
+        流程：
+        1. 若用户显式指定了 `selected_backend`：单独对该后端执行 `validate_configuration()`，合法则直接采用，否则报错。
+        2. 若未指定（默认 auto）：调用 `get_valid_backends()` 遍历 `_get_backend_priorities()` 候选列表，
+           过滤掉未安装或能力不匹配的后端，选择优先级最高（`priority` 最小）的合法后端。
+        """
         device_capability = cls.get_device_capability()
         assert device_capability is not None
 

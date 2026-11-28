@@ -451,6 +451,21 @@ def _get_backend_priorities(
     use_sparse: bool,
     use_kv_connector: bool = False,
 ) -> list[AttentionBackendEnum]:
+    """【AMD ROCm 平台 Attention 后端动态优先级表】
+    AMD GPU 主要分为两大架构线：
+      - CDNA 数据中心加速卡（如 MI250 `gfx90a`、MI300X/MI325X `gfx942`、MI350 `gfx950`）
+      - RDNA 消费级/工作站显卡（如 RX 7900 XTX `gfx1100`、RX 9070 XT `gfx1201`）
+    核心算子生态：vLLM 原生 HIP PagedAttention (`ROCM_ATTN`)、AMD 官方高性能算子库 AITER (`ROCM_AITER_*`)，
+    以及跨平台通用的 OpenAI Triton 内核 (`TRITON_ATTN` / `TRITON_MLA`)。
+
+    优先级策略：
+      1. 稀疏 MLA (`use_sparse=True`) : `ROCM_AITER_MLA_SPARSE`
+      2. 稠密 MLA (`use_mla=True`)    : 若启用 AITER MLA 则优先 `ROCM_AITER_MLA` -> `TRITON_MLA` -> `ROCM_AITER_TRITON_MLA`；否则走 `TRITON_MLA`。
+      3. 标准 MHA/GQA                 :
+         - 默认队首为 `ROCM_ATTN`（HIP C++ 自定义 PagedAttention Decode + Triton Prefill，但不支持 KV Connector 传输）；
+         - 若环境变量开启了 AITER MHA / Unified，则依次加入 `ROCM_AITER_FA`、`ROCM_AITER_UNIFIED_ATTN`（RDNA 开启 AITER 时置顶）；
+         - 最后由跨平台纯 Triton 后端 `TRITON_ATTN` 保底。
+    """
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 
     if use_sparse:

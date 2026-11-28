@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 独立编译产物（AOT / Standalone）序列化与内容哈希去重缓存（仅 GPU `VLLM_COMPILE` 使用，CPU 不用）
+# - 核心类：`VllmSerializableFunction` 与 `StandaloneCompiledArtifacts`。
+# - 作用：支持把所有切分子图在各尺寸下的编译字节流打包持久化落盘；由于 Transformer 各层的非 Attention 子图结构
+#   往往完全一致，这里利用 SHA-256 对编译产物按内容去重存储，大幅缩减缓存体积并加速二次冷启动加载。
+# ============================================================================
 
 import contextlib
 import hashlib

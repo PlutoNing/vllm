@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 去 Guard 单次 Dynamo 编译包装器（CPU 与 GPU 后端共用，执行入口）
+# - 核心类：`TorchCompileWithNoGuardsWrapper`（由 `@support_torch_compile` 动态注入模型类）。
+# - 核心原理：用 `torch.compile(self.forward, fullgraph=True, backend=...)` 包装模型前向，
+#   并通过 `guard_filter_fn` 丢弃所有 Dynamo Guards（及可选 `bytecode_hook` 直接替换字节码），
+#   保证模型只在预热首次调用时做 1 次 Dynamo 追踪，后续推理 Batch 大小任意变化都不会重新追踪。
+# - GPU vs CPU 分流点：通过 `compilation_config.init_backend()` 决定传给 torch.compile 的后端——
+#   * CPU 默认（`DYNAMO_TRACE_ONCE`）：传入字符串 `"inductor"`，直接走 PyTorch 原生整图编译；
+#   * GPU 默认（`VLLM_COMPILE`）：传入 `VllmBackend` 实例（见 backends.py），进入分段编译与 CUDAGraph 流水线。
+# ============================================================================
 
 import os
 import sys

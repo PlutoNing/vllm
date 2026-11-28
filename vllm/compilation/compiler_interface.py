@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 底层编译器适配接口层（仅 GPU `VLLM_COMPILE` 模式下由 `CompilerManager` 调用，CPU 不用）
+# - 核心类：`CompilerInterface` 抽象基类，以及 `InductorAdaptor`、`InductorStandaloneAdaptor`、
+#   `EagerAdaptor` 和辅助伪造形状环境的 `AlwaysHitShapeEnv`。
+# - 作用：屏蔽不同 PyTorch 版本 `torch._inductor`（`compile_fx` vs `standalone_compile`）的内部差异，
+#   使 vLLM 能在脱离原始 Dynamo 追踪上下文后，对同一个 FX 子图传入不同 Token 尺寸重复编译并读写磁盘缓存。
+# ============================================================================
 import contextlib
 import copy
 import os

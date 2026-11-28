@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] vLLM 自定义 Inductor FX 图优化与算子融合 Pass 管理器（仅 GPU `VLLM_COMPILE` 模式使用，CPU 不用）
+# - 核心类：`PostGradPassManager`（由 `VllmBackend.configure_post_pass` 注册到 Inductor 的 `post_grad_custom_post_pass`）。
+# - 统管 `passes/` 子目录下的三大类图变换 Pass（均在函数化后的 FX 图上按顺序执行）：
+#   1. `passes/fusion/` ：GPU 高性能跨算子融合（如 Add+RMSNorm、RMSNorm+Quant、Act+Quant、QKNorm+RoPE、
+#      AllReduce+RMSNorm、异步张量并行 `AsyncTPPass` 等；注：`rocm_aiter_*` 为 AMD 专用，只看 CUDA/CPU 可忽略）；
+#   2. `passes/ir/`     ：vLLM 自定义 IR 算子的函数化、按 `KernelConfig.ir_op_priority` 降级落地（Lowering）与冗余 Clone 消除；
+#   3. `passes/utility/`：无用算子清理（DCE / NoOp 消除）以及最后一步还原原位修改（`FixFunctionalizationPass`）以消除多余拷贝。
+# ============================================================================
 import functools
 from collections.abc import Callable
 from typing import Any, ParamSpec, TypeVar

@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 顶层切分缝合图（Stitching Graph）纯 Python 代码生成器（仅 GPU `VLLM_COMPILE` 使用，CPU 不用）
+# - 核心函数：`generate_execution_code()` / `compile_execution_fn()`（由 `VllmBackend` 末尾调用）。
+# - 作用：把切分后的顶层串联图（依次调用 `[子图0 -> Attention -> 子图2 -> ...]`）直接编译为原生 Python 函数，
+#   绕过 `fx.GraphModule` 的 `nn.Module.__call__` 解释开销，并通过生命周期分析在中间变量最后一次使用后立即插入
+#   `del` 语句，第一时间归还中间激活张量显存。
+# ============================================================================
 """Code generation for split_gm stitching graph execution.
 
 Generates a plain Python function that replaces the FX GraphModule's

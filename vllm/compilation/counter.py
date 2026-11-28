@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 全局编译与静态图捕获统计计数器（CPU 与 GPU 后端共用）
+# - 核心对象：全局单例 `compilation_counter`（`CompilationCounter`）。
+# - 作用：记录整个进程内捕获的 FX 图数、分段子图数、Inductor 编译次数、缓存命中/保存次数以及 CUDA Graph 录制数量，
+#   供 `monitor.py` 状态校验和单元测试 `with compilation_counter.expect(...):` 精确断言编译行为。
+# ============================================================================
 
 import copy
 import dataclasses

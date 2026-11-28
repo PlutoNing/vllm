@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 计算图切分边界判定规则（仅 GPU `VLLM_COMPILE` 模式使用，CPU 不用）
+# - 核心函数：`should_split()`（供 `backends.split_graph` 在 FX 图上切分使用）与
+#   `inductor_partition_rule_context()`（供可选的 Inductor 原生图分区使用）。
+# - 作用：判断某个 FX 节点是否属于 `splitting_ops`（默认是 `unified_attention` 等动态注意力算子），
+#   从而把静态可捕获的稠密算子段与动态注意力算子精准剥离开。
+# ============================================================================
 
 import contextlib
 from collections.abc import Generator

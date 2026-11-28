@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] CUDA Graph 录制（Capture）、重放（Replay）与统计核心实现（仅 GPU 使用，CPU 不用；enforce_eager=True 时禁用）
+# - 核心类：`CUDAGraphWrapper`、`CUDAGraphEntry`、`CUDAGraphStat`、`CUDAGraphLogging`。
+# - 双层挂载架构（理解 V1 GPU 低延迟的关键）：
+#   1. 内层 `PIECEWISE` 模式：由 `backends.py` 包在每个非 Attention 的 `PiecewiseBackend` 子图外；
+#      当遇到含 Chunked Prefill 的混合批次时，稠密计算段走 CUDA Graph 重放，中间夹着的 Attention 走 Eager 执行。
+#   2. 外层 `FULL` 模式：由 `GPUModelRunner` 直接包在整个 `self.model` 最外层；
+#      当整个批次全是 Decode 请求且尺寸命中捕获档位时，连同 Attention 在内整张模型一键重放（内层包装器自动直通让路）。
+# - 原理：以 `BatchDescriptor`（如 Pad 后的 Token 数）为 Key 缓存录制好的 `torch.cuda.CUDAGraph`，复用共享显存池。
+# ============================================================================
 
 import dataclasses
 import weakref

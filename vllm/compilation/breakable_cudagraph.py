@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 运行时流断点式分段 CUDA Graph（仅 GPU 可选实验特性，默认关闭，需设 `VLLM_USE_BREAKABLE_CUDAGRAPH=1`）
+# - 核心接口：`BreakableCUDAGraphWrapper` 与装饰器 `@eager_break_during_capture`（贴在 Attention 等自定义算子上）。
+# - 原理（对比 `backends.py` 的 FX 静态切图）：不再依赖 `torch.compile` 预先把 FX 图切碎，而是开启单次 CUDA Stream
+#   Capture 跑完整前向；每当撞上带 `@eager_break_during_capture` 的动态算子时，当场结束当前段录制、Eager 执行该算子、
+#   再开启新一段录制，最终录成 `[Graph段, Eager函数, Graph段, ...]` 列表在推理期按序重放（要求原位写固定地址 Buffer）。
+# ============================================================================
 """Breakable CUDA graph capture/replay.
 
 This is an alternative to :class:`CUDAGraphWrapper` that replaces vLLM's

@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 模型图编译入口装饰器（CPU 与 GPU 后端共用，第一步入口）
+# - 核心接口：`@support_torch_compile`（贴在 Qwen2Model / LlamaModel 等 nn.Module 上）
+#   以及在子类上屏蔽编译的 `@ignore_torch_compile`。
+# - 核心原理：拦截被装饰类的实例化过程，自动将 forward 参数的第 0 维（num_tokens）标记为动态维度，
+#   并让模型实例动态混入 `TorchCompileWithNoGuardsWrapper`（见 wrapper.py）。
+# - 何时生效：只要 `CompilationMode != NONE`（即未设置 enforce_eager=True）就会在模型首次前向时触发；
+#   若 `CompilationMode.NONE`，则完全退化为无开销的原样调用。
+# ============================================================================
 
 import contextlib
 import hashlib

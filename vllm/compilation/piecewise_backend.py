@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 单个分段计算子图的编译与运行时按形状派发器（仅 GPU `VLLM_COMPILE` 模式使用，CPU 不用）
+# - 核心类：`PiecewiseBackend`（由 `backends.PiecewiseCompileInterpreter` 为每个非 Attention 子图创建）。
+# - 核心原理：
+#   1. 编译期：持有一段纯计算 FX 子图（如两层 Attention 之间的 MLP + Norm + Linear），通过 `CompilerManager`
+#      先编译一个支持任意动态 Token 数的通用版本（Range），再为 `compile_sizes` 中的特定尺寸编译特化版本；
+#   2. 推理期（`__call__`）：根据当前 Step 实际的 `num_tokens` 落入哪个 `Range`，极速分发给对应的已编译函数。
+# ============================================================================
 
 import dataclasses
 import io

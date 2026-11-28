@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 静态图捕获包装器抽象接口协议（`AbstractStaticGraphWrapper`）
+# - 作用：解耦各硬件平台的静态图实现；在标准 NVIDIA/AMD GPU 平台上，具体实现类为 `cuda_graph.CUDAGraphWrapper`
+#   （通过 `current_platform.get_static_graph_wrapper_cls()` 动态解析；CPU 无静态图概念，不使用）。
+# ============================================================================
 
 from collections.abc import Callable
 from typing import Any, Protocol

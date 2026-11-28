@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] 编译与预热耗时监控、调试转储及非法捕获拦截（CPU 与 GPU 后端共用）
+# - 核心函数：
+#   * `monitor_torch_compile()`：统计首次 `torch.compile` 总耗时，并在配置了调试目录时联动 `depyf` 导出转换代码；
+#   * `monitor_profiling_run()`：统计初始 Profiling 预热耗时，并断言此阶段不再意外触发新的后端编译；
+#   * `validate_cudagraph_capturing_enabled()`：安全护栏，防止在正式服务运行期（非预热录制阶段）意外触发 CUDA Graph 录制。
+# ============================================================================
 
 import contextlib
 import time

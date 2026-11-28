@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ============================================================================
+# [模块定位] vLLM 自定义编译后端与分段切图总控中枢（仅 GPU 默认 `VLLM_COMPILE` 模式使用，CPU 不用）
+# - 核心类与函数：
+#   * `VllmBackend`：传给 `torch.compile(..., backend=...)` 的顶层入口（每个编译模块调用一次）；
+#   * `split_graph()`：按 `splitting_ops`（主要是动态 Attention 算子）把完整 FX 图切分为多段子图；
+#   * `PiecewiseCompileInterpreter`：遍历切分后的非 Attention 纯计算子图，逐个替换为 `PiecewiseBackend`
+#     并在需要时套上内层分段 `CUDAGraphWrapper(PIECEWISE)`；
+#   * `CompilerManager`：管理子图编译产物的磁盘缓存（`vllm_compile_cache.py`）与按需调用底层编译器。
+# - 何时触发：GPU 引擎启动做首次前向（Profiling / Warmup）触发 Dynamo 追踪完成时进入 `VllmBackend.__call__`。
+# ============================================================================
 
 import ast
 import dataclasses

@@ -141,7 +141,16 @@ class BlockHashToBlockMap:
 
 
 class BlockPool:
-    """BlockPool that manages KVCacheBlocks.
+    """【vLLM v0.30 物理块号分配与零开销 Prefix Caching 核心池】
+    核心设计精髓：
+      1. 块号 `0` 永久弹出作为 `self.null_block`（`is_null=True`），专供滑动窗口过期块、Mamba 空洞块、
+         Padding 行占位，无需在显存中为被跳过的历史区间浪费真实物理块。
+      2. 所有空闲块 + `ref_cnt == 0` 的缓存块统一串在侵入式双向链表 `FreeKVCacheBlockQueue` 中（全程零对象分配，O(1) 摘除/插入）。
+      3. 【惰性驱逐（Lazy Eviction）】：块被 `free_blocks` 释放时**不抹除哈希、不清显存**，仅仅 `ref_cnt` 归零挂到队尾；
+         若下次请求（或刚被抢占的同一请求恢复调度）命中它，直接 `touch()` 从空闲队列 O(1) 摘回、`ref_cnt += 1` 零成本满血复活！
+         只有当显存真正耗尽、`get_new_blocks()` 从队头弹出该块分给别人覆写时，才调用 `_maybe_evict_cached_block()` 擦除旧哈希！
+
+    BlockPool that manages KVCacheBlocks.
     It provides methods to allocate, free and cache the kv cache blocks. The
     free_block_queue stores the free blocks in eviction order to enable
     allocation, free, and cache eviction. The cached_block_hash_to_block

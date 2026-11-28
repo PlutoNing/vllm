@@ -244,7 +244,12 @@ class KVCacheBlockCopy(NamedTuple):
 
 
 class FreeKVCacheBlockQueue:
-    """This class organizes a list of KVCacheBlock objects to a doubly linked
+    """【零 Python 对象分配的 O(1) 侵入式双向链表空闲/LRU 队列】
+    直接复用 `KVCacheBlock.prev_free_block / next_free_block` 指针，配合哨兵头尾节点消除分支判断：
+      - 队头（head 侧）：优先弹出的块（未满无哈希块 prepend 到最前优先复用；其次是最久未访问的 LRU 缓存块）。
+      - 队尾（tail 侧）：刚释放的带哈希缓存块 append 到队尾，最大化驻留时间等待后续请求 Prefix Cache 命中。
+      - 任意中间节点被 Prefix Cache `touch()` 命中时，O(1) 从链表中间摘除！
+    This class organizes a list of KVCacheBlock objects to a doubly linked
     list of free blocks. We implement this class instead of using Python
     builtin deque to support removing a block in the middle of the queue
     in O(1) time. To close the performance gap to the builtin deque which is
@@ -1751,6 +1756,13 @@ def get_kv_cache_config_from_groups(
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
     size = bytes_per_block * num_blocks
 
+    # 【混合架构统一显存池核心黑科技：多 Group 从字节 0 重叠别名（Byte-0 Overlay Aliasing）】
+    # 无论模型有多少个异构 KV Cache Group（例如 Group 0 是 FullAttention，Group 1 是 Mamba 或 SlidingWindow），
+    # Worker 只分配**唯一一块**大小为 `size = bytes_per_block * num_blocks` 的 int8 GPU 显存大数组，
+    # 且每个 Group 的 `KVCacheTensor` 都从这同一块显存的 `offset = 0` 开始建立视图！
+    # 为什么不同 Group 重叠指向同一片物理字节却不会互相踩坏数据？
+    # 因为控制面只有一个共享 `BlockPool`！任意时刻，某个物理块号 `block_id = b` 要么分给了 Group 0，要么分给了 Group 1，
+    # 绝不可能同时被两个 Group 持有——这彻底消除了异构层按固定比例切分显存池导致的木桶效应浪费！
     # Groups alias from byte 0. Spec regions are laid out differently:
     #
     # block-outer (the same packing repeats for every block):

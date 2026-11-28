@@ -50,6 +50,12 @@ logger = init_logger(__name__)
 
 class SingleTypeKVCacheManager(ABC):
     """
+    【单类型 KV Cache 页表规则管理器】
+    在 V0 中，滑动窗口、Mamba、Cross-Attention 硬塞在同一个 BlockManager 分支判断里；
+    v0.30 将每种注意力机制的“块何时分配、滑出窗口如何置空 (`null_block`)、前缀如何命中”抽成独立子类：
+      - `FullAttentionManager`   : 标准因果注意力，所有历史块一直保留到请求结束。
+      - `SlidingWindowManager`   : 滑出窗口的历史老块自动释放（`ref_cnt -= 1`），原页表位置替换为 `null_block(0)` 占位。
+      - `MambaManager`           : 管理线性注意力/SSM 递推状态槽位及 `align` 模式边界快照检查点。
     An abstract base class for a manager that handle the kv cache management
     logic of one specific type of attention layer.
     """

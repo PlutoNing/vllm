@@ -50,6 +50,15 @@ from vllm.v1.request import Request
 
 
 class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+    """【v0.30 原生异步 KV Cache 卸载连接器 —— 取代 v0.6 `CacheEngine.swap_in / swap_out`】
+    当用户设置 `--kv-offloading-size <GiB>`（默认 `kv_offloading_backend="native"`）时自动启用：
+      - 双角色解耦架构：
+        * `SCHEDULER` 角色（运行在 EngineCore）：维护二级缓存索引（支持 ARC 自适应替换策略或 LRU，乃至 CPU->FS/Obj/P2P 多级分层），
+          在 `get_num_new_matched_tokens` 中汇报 GPU 未命中但 CPU 命中的外部前缀块，驱动调度器免重算加载。
+        * `WORKER` 角色（运行在 GPUWorker）：在独立 CUDA Stream 上与模型前向计算异步重叠，
+          执行 H2D `start_load_kv`（换入）与 D2H `prepare_store_kv`（换出备份），不阻塞主计算流！
+    """
+
     @cached_property
     def _bounding_group_ids(self) -> tuple[int, ...]:
         """Prefix-cacheable groups this connector does not offload.

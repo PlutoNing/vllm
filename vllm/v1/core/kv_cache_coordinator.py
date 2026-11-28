@@ -65,6 +65,12 @@ def _validate_prefix_cache_retention_interval(
 
 class KVCacheCoordinator(ABC):
     """
+    【多 KV Cache Group 协调器】
+    统一持有唯一个物理块池 `self.block_pool`，并为每个 `KVCacheGroup` 实例化对应的
+    `SingleTypeKVCacheManager`：
+      - 纯标准模型（如 Llama/Qwen）只有 1 个 Group -> 走 `UnitaryKVCacheCoordinator`；
+      - 混合架构（如 Gemma3 全注意力+滑动窗口、Qwen3-Next/Jamba 注意力+Mamba）有多个 Group
+        -> 走 `HybridKVCacheCoordinator`，求所有 Group 共同命中的最长前缀长度并协同分配块。
     Coordinate the KV cache of different KV cache groups.
     """
 

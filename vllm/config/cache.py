@@ -79,6 +79,19 @@ class CacheConfig:
     #    走统一的异步 KV Connector 卸载到 CPU。
     # 2. 原生支持 Attention + Sliding Window + Mamba 混合架构（统一页字节对齐 + 分组管理），
     #    并支持比物理块更细粒度的前缀哈希匹配（prefix_match_unit）。
+    #
+    # 【v0.6 旧类名 -> v0.30 核心实现类速查映射】：
+    # - 旧 `BlockSpaceManagerV1/V2` -> `KVCacheManager` (`vllm/v1/core/kv_cache_manager.py`)
+    #                                 + `KVCacheCoordinator` (`vllm/v1/core/kv_cache_coordinator.py`)
+    #                                 + `SingleTypeKVCacheManager` (`vllm/v1/core/single_type_kv_cache_manager.py`)
+    #                                 + `BlockPool` / `FreeKVCacheBlockQueue` (`vllm/v1/core/block_pool.py`)
+    # - 旧 `CacheEngine` (显存分配) -> `EngineCore._initialize_kv_caches` (`vllm/v1/engine/core.py`)
+    #                                 -> `GPUWorker.initialize_from_config` (`vllm/v1/worker/gpu_worker.py`)
+    #                                 -> `GPUModelRunner.initialize_kv_cache` (`vllm/v1/worker/gpu/model_runner.py`)
+    #                                 -> `allocate_kv_cache` & `create_kv_cache_views` (`vllm/v1/worker/utils.py`)
+    # - 旧 `CacheEngine.swap_in/out`-> 抢占默认零拷贝释放 + 惰性前缀复用 (`Scheduler._preempt_request`)；
+    #                                 二级缓存卸载与 PD 分离统一走 `KVConnectorBase_V1` / `OffloadingConnector`
+    #                                 (`vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py`)
     # =========================================================================
 
     # 默认物理缓存块大小（每个 Block 包含 16 个连续 Token）

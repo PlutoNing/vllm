@@ -1371,6 +1371,10 @@ def get_kv_cache_spec_sliding_window(kv_cache_spec: KVCacheSpec) -> int | None:
 @dataclass
 class KVCacheTensor:
     """
+    【物理显存切片蓝图：告诉 Worker 如何在一整块 `int8` 连续显存大仓库上切出各层视图】
+    第 `l` 层、第 `b` 号物理块的起始字节偏移 = `offset + l * layer_stride + b * block_stride`。
+    注意混合模型中多个 `KVCacheTensor` 的字节区间会互相重叠（`offset=0` 共享同一块 `size` 字节底盘），
+    因为全局只有一个 `BlockPool`，任意时刻同一个 `block_id` 只归属某一个 Group，绝不会冲突。
     A class for specifying how the workers should initialize the KV cache.
 
     Placement of a set of same-shaped layers in the KV cache allocation.
@@ -1424,6 +1428,11 @@ class KVCacheGroupSpec:
 @dataclass
 class KVCacheConfig:
     """
+    【EngineCore 显存压测后生成、同时驱动 Scheduler 控制面与 Worker 数据面的核心契约】
+    包含三大件：
+      1. `num_blocks`       : 显存池总共切出了多少个物理块（传给 `BlockPool`）。
+      2. `kv_cache_tensors` : Worker 端如何在单块 `int8` 显存上用 `as_strided` 切出每层视图。
+      3. `kv_cache_groups`  : 哪些层共用同一张页表（纯 Llama 只有 1 组；Gemma3/Jamba 等混合模型有多组）。
     The KV cache configuration of a model.
     """
 

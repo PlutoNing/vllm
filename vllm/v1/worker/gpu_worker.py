@@ -733,7 +733,13 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
-        """Allocate GPU KV cache with the specified kv_cache_config."""
+        """【Worker 侧分配 KV Cache 入口 —— 旧版 v0.6 `CacheEngine` 在此彻底消失！】
+        v0.6 时 `GPUWorker` 会在这里创建 `self.cache_engine = CacheEngine(...)` 分配 `[2, num_blocks, ...]` 张量并管 `swap_in/out`；
+        v0.30 中 `CacheEngine` 被完全拆解替代为以下两步：
+          1. `ensure_kv_transfer_initialized`：若配置了 CPU Offloading 或 PD 分离，先初始化 Worker 侧异步 `KVConnector`。
+          2. `self.model_runner.initialize_kv_cache(...)`：在 `CuMemAllocator(tag="kv_cache")` 虚拟显存池上下文中（支持 Sleep Mode
+             0.1 秒一键卸载释放物理显存），由 `GPUModelRunner` 直接一次性分配 `int8` 显存大池并绑定到各层 `layer.kv_cache`！
+        Allocate GPU KV cache with the specified kv_cache_config."""
 
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.

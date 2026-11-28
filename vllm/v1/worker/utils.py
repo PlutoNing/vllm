@@ -661,7 +661,10 @@ def bind_kv_cache_to_layers(
     num_attn_module: int = 1,
     kv_cache_groups: Sequence[KVCacheGroupSpec] | None = None,
 ) -> None:
-    """Bind layer caches and share ReplaySSM trackers in model-layer order."""
+    """【把切好的每层 4D KV Cache 视图正式挂载到模型各层的 `layer.kv_cache` 属性上】
+    绑定完成后，前向执行时 `torch.ops.vllm.unified_kv_cache_update` 和 `unified_attention_with_output`
+    即可通过 `get_forward_context()` 按 `layer_name` 直接拿到对应层的物理缓存视图进行原地写与分页读。
+    Bind layer caches and share ReplaySSM trackers in model-layer order."""
     # Bind kv_caches to forward context. Each layer's bind_kv_cache unpacks
     # its raw allocation into the per-layer view(s) it needs (e.g. Mamba
     # splits conv/ssm), so the kv_caches dict can hold a single tensor per
@@ -701,6 +704,11 @@ def copy_kv_cache_blocks_inplace(
     num_blocks: int,
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
 ) -> None:
+    """【细粒度前缀命中时的写时复制（Copy-on-Write, CoW）物理块克隆】
+    注意：v0.6 的 CoW 主要用于 Beam Search 分叉；v0.30 中当 `prefix_match_unit < block_size`
+    发生“块内半截命中（Partial Block Hit）”且原块仍被其他请求引用时，调度器下发 `kv_cache_block_copies`，
+    在 GPU 内把共享源块原地拷贝一份到新私有块，供新请求继续往后半截写 Token！
+    """
     if not kv_cache_block_copies:
         return
 

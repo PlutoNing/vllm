@@ -579,6 +579,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        """【v0.30 NVIDIA GPU 默认执行器：GPUModelRunner V2 初始化 KV Cache 全流程】
+        核心完成 4 件事：
+          1. `init_attn_backend`：按层分组实例化 `AttentionMetadataBuilder`，决议 `kernel_block_sizes` 与 CUDA Graph 等级。
+          2. 构造 `self.block_tables = BlockTables(...)`：预分配持久化页表缓冲区（`StagedWriteTensor` + `UvaBackedTensor`）与 `slot_mappings`。
+          3. `init_kv_cache` -> `allocate_kv_cache` + `bind_kv_cache_to_layers`：分配唯一整块 `int8` 显存，按层切出 4D 视图挂到 `layer.kv_cache`。
+          4. 若启用了 `KVConnector`（CPU Offloading / NIXL / Mooncake），把 `kv_caches_dict` 注册给 `ActiveKVConnector` 做异步 DMA/RDMA 传输。
+        """
         # GPUWorker finalizes the PD interleave before KV cache initialization.
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
@@ -1118,6 +1125,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.postprocess_sampled(**outputs)
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        """【增量状态同步 ①：新请求（Prefill 首步）入场】
+        v0.30 不再每步重传全量 `block_table`！只有新请求首步才会通过 `scheduled_new_reqs` 传完整初始 `block_ids`，
+        这里以 `overwrite=True` 暂存写入该请求槽位对应的 `self.block_tables` 行。
+        """
         for new_req_data in scheduler_output.scheduled_new_reqs:
             assert new_req_data.prefill_token_ids is not None
             req_id = new_req_data.req_id
@@ -1175,6 +1186,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.sampler.apply_staged_writes()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        """【增量状态同步 ②：在跑老请求（Decode / 续算 Chunked Prefill）增量追加块号】
+        Decode 大多数步老块未满，`req_new_block_ids` 为 `None`（零页表拷贝！）；
+        只有当老块恰好填满、跨越 `block_size` 边界新分了块时，才以 `overwrite=False` 把新 `block_id` 追加到该请求页表行末尾！
+        """
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         table_updates = scheduler_output.block_table_updates or {}
@@ -1472,6 +1487,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def prepare_attn(
         self, input_batch: InputBatch
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        """【每步前向算 Attention 前：用两个 Triton 小核函数准备“读页表”与“写槽位”】
+        1. `gather_block_tables`   : 按本步活跃请求的 `idx_mapping`，从全局持久化页表中收集出紧凑的 `input_block_tables`（供读历史 KV）。
+        2. `compute_slot_mappings` : 根据每个输入词的句内位置 `positions` 算出 `slot_id = block_id * block_size + offset`（供写新算出的 KV）。
+        """
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
 

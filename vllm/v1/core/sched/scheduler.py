@@ -292,6 +292,8 @@ class Scheduler(SchedulerInterface):
                     "acceptance rates."
                 )
 
+        # 【控制面核心组件初始化】：实例化 KVCacheManager（内含 KVCacheCoordinator + BlockPool），
+        # 若开启了 CPU Offloading 或 PD 分离（self.connector 非空），将 kv_cache_manager 绑定给 Connector 协同管块。
         # Create the KV cache manager.
         if hash_block_size is None:
             hash_block_size = block_size
@@ -559,6 +561,14 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        # 【V1 统一调度循环（消除 V0 Prefill/Decode 阶段硬隔离）】
+        # 无论请求处于 Prefill、Chunked Prefill 还是 Decode，统一简化为追赶公式：
+        #   本步需算词数 = 目标总词数 `num_tokens_with_spec` - 已算词数 `num_computed_tokens`
+        # 执行顺序：
+        #   1. 先遍历 `self.running`（含正在 Decode 的老请求 & 续算 Chunked Prefill 的请求），
+        #      调用 `kv_cache_manager.allocate_slots` 分块；若空闲块不足，从队尾循环 `_preempt_request` 抢占腾块。
+        #   2. 若本步未发生抢占且还有 token 预算，再遍历 `self.waiting` 接纳新请求：
+        #      先查本地 GPU `BlockPool` 前缀命中 -> 再查 `KVConnector`（CPU Offload / 远端 PD）命中 -> `allocate_slots` 分块。
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -1477,7 +1487,15 @@ class Scheduler(SchedulerInterface):
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
     ) -> None:
-        """Preempt a request and put it back to the waiting queue.
+        """【v0.30 抢占机制 —— 彻底废除 V0 的同步 `swap_out` 整序列换出】
+        V0 抢占时会把整条序列阻塞拷贝到 CPU `swap_space`；v0.30 的做法轻快得多：
+          1. 直接调 `_free_request_blocks(request)` 把它的块引用计数归零放回 `BlockPool` 队尾（保留块上 Prefix Hash！）。
+          2. 将 `request.num_computed_tokens` 重置为 0，放回 `waiting` 队列头部（`prepend_request`）。
+          3. 恢复调度时的三级兜底：
+             - 若部分老块还没被别的请求覆写 -> 本地 GPU Prefix Cache 直接 O(1) 零拷贝命中找回！
+             - 若开启了 `kv_offloading_size` -> 从异步备份在 CPU 内存里的二级缓存（`OffloadingConnector`）拉回！
+             - 最坏都被挤掉了 -> 走 Chunked Prefill 极速重算（GPU Tensor Core 重算往往比 PCIe 同步换入更快）。
+        Preempt a request and put it back to the waiting queue.
 
         NOTE: The request should be popped from the running queue outside of this
         method.

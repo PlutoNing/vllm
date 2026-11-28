@@ -15,6 +15,14 @@ from vllm.v1.worker.gpu.buffer_utils import (
 
 
 class BlockTables:
+    """【GPUModelRunner V2 的 GPU 原生多组页表管理器（`vllm/v1/worker/gpu/block_table.py`）】
+    相比 MRV1 在 CPU NumPy 拼整张表再整行 H2D 拷贝，MRV2 采用极低开销的分阶段异步写入：
+      1. `append_block_ids`   : CPU 侧把本步新增/覆盖的少量 `block_id` 暂存进 `StagedWriteTensor` 缓冲。
+      2. `apply_staged_writes`: 发射单个融合内核把暂存差量直接刷入 GPU 侧常驻 `self.block_tables`，同步更新 UVA 共享内存 `num_blocks`。
+      3. `gather_block_tables`: 按本步调度顺序并行收集出传给 Attention 内核的紧凑页表 `input_block_tables`（自动清零 CUDA Graph Padding 行）。
+      4. `compute_slot_mappings`: Triton 并行算出每个新词写入物理 KV Cache 的一维绝对槽位号 `slot_mappings`（Padding 填 `-1` 跳过写入）。
+    """
+
     def __init__(
         self,
         block_sizes: list[int],

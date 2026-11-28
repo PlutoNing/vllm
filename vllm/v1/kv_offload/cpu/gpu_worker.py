@@ -39,7 +39,11 @@ def _select_swap_blocks_fn(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     gpu_to_cpu: bool,
 ):
-    """Resolve the swap_blocks function for a handler at init time."""
+    """【v0.30 CPU <-> GPU 物理块搬运双引擎选择策略】
+    - GPU -> CPU 换出（`gpu_to_cpu=True`）或大块数据（>= 28KB）：走 C++ `ops.swap_blocks_batch`（底层调 `cuMemcpyBatchAsync` 硬件 DMA 拷贝引擎）。
+    - CPU -> GPU 换入且单页较小（< 28KB、块数 >= 16）：启动轻量级 Triton 内核 `_swap_blocks_kernel`（仅占 12 个 SM），
+      利用 CUDA UVA 统一虚拟寻址直接 `tl.load` Pinned CPU 指针写回 GPU 块，绕开细碎 DMA 描述符开销！
+    Resolve the swap_blocks function for a handler at init time."""
     # GPU->CPU is bandwidth-bound; the dedicated copy engine beats Triton.
     if gpu_to_cpu:
         return ops.swap_blocks_batch

@@ -13,7 +13,13 @@ _DIM_L, _DIM_B, _DIM_H, _DIM_N, _DIM_C = 0, 1, 2, 3, 4
 
 
 class KVCacheLayout(Enum):
-    """Physical layout descriptor for a KV cache group.
+    """【KV Cache 5D 物理显存步长排列描述符（RFC #42082）】
+    逻辑上每组缓存始终抽象为 5 维 `[L(层), B(块), H(KV头), N(块内词槽), C(K+V向量字节)]`，
+    但不同硬件后端偏好不同的物理内存连续顺序（由 `EngineCore` 启动前全局决议一次）：
+      - `LBNHC` (旧称 `NHD`)：层最外、块内词槽在头外，`FlashAttention` 默认首选。
+      - `LBHNC` (旧称 `HND`)：层最外、头在块内词槽外，Blackwell `FlashInfer` / `CPU_ATTN` 首选。
+      - `BLHNC` / `BLNHC`   ：块最外层（同一个 `block_id` 的所有层紧挨在一起），适合混合页大小打包与整块 RDMA/DMA 传输！
+    Physical layout descriptor for a KV cache group.
 
     The logical shape is always [L, B, H, N, <content>] (RFC #42082).
     Each member's value is a stride permutation that maps logical axes

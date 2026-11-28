@@ -132,6 +132,16 @@ class KVCacheBlocks:
 
 
 class KVCacheManager:
+    """【vLLM v0.30 控制面总管 —— 彻底取代 v0.6 的 BlockSpaceManagerV1 / V2】
+    只运行在 EngineCore 调度器进程（纯 CPU Python 逻辑，不持有任何 GPU 张量）：
+      - 向上对 `Scheduler` 暴露极简三接口：`get_computed_blocks`（查前缀命中）、
+        `allocate_slots`（Prefill/Decode 统一按需分块）、`free`（释放/抢占回收）。
+      - 向下委托给三层架构：
+        `KVCacheManager` -> `KVCacheCoordinator`（单组/混合多组协调）
+                         -> `SingleTypeKVCacheManager`（FullAttn / SWA / Mamba 各管各的页表规则）
+                         -> 共享同一个底层 `BlockPool`（O(1) 双向链表 + 零开销引用计数前缀缓存）。
+    """
+
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
@@ -263,7 +273,10 @@ class KVCacheManager:
         )
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int]:
-        """Get the computed (cached) blocks for the request.
+        """【Prefill 入场第 1 步：查本地 GPU Prefix Cache 命中了多少个已算好的块】
+        注意 `max_cache_hit_length = request.num_tokens - 1`：哪怕整个 Prompt 100% 命中缓存，
+        也至少留最后 1 个词给本次前向去算 logits 采样首个新词！
+        Get the computed (cached) blocks for the request.
         Note that the computed blocks must be full.
 
         Args:
@@ -381,7 +394,16 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
     ) -> KVCacheBlocks | None:
-        """Add slots for a request with new tokens to append.
+        """【Prefill 与每步 Decode 通用的唯一分块入口（消除 V0 的 allocate/append_slots 拆分）】
+        例子（`block_size=4`）：
+          - Prefill（6 个词，0 命中）：`ceil(6/4)=2` 块 -> 从 `BlockPool` 拿 2 个新块（如 `[1, 2]`），
+            前 4 个词已满一整块，立即调用 `cache_blocks` 登记进前缀哈希表！
+          - Decode 第 1 步（第 7 个词）：老块 2 还剩 2 个空槽（`7 <= 2*4`）-> 无需新块，返回空 `([])`！
+          - Decode 第 3 步（第 9 个词）：老块 2 刚好在第 8 词填满（登记哈希），第 9 词溢出（`9 > 2*4`）
+            -> 从 `BlockPool` 新拿 1 块（如 `[3]`）追加到该请求页表末尾！
+          - 空间不足时直接返回 `None`，由 `Scheduler` 触发抢占（Preempt）。
+
+        Add slots for a request with new tokens to append.
 
         Args:
             request: The request to allocate slots.
@@ -601,7 +623,10 @@ class KVCacheManager:
         return self.create_kv_cache_blocks(new_blocks)
 
     def free(self, request: Request) -> None:
-        """Free the blocks allocated for the request.
+        """【请求结束或被抢占（Preempt）时释放块 —— 逆序归还保留前缀缓存】
+        将请求的块按【从尾到头】逆序归还给 `BlockPool`（`ref_cnt -= 1`）：
+        未满尾块无哈希直接回队头优先复用；已满块保留哈希挂入队尾，按“先淘汰序列尾部、尽量保留公共前缀”做 LRU！
+        Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
         first when caching is enabled.
 

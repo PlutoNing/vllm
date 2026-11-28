@@ -428,6 +428,16 @@ class ComputeSlotMappingKernel(
         PAD_ID: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
+        """【第 1 站核心核函数：算出本次每个新词在 KV Cache 里的“一维绝对座位号” `slot_mapping`】
+        大白话 + 数字例子（假设常规不开启 CP，即 `TOTAL_CP_WORLD_SIZE=1`, `block_size=4`）：
+        假设请求 0 的页表行是 `block_table[0] = [3, 7]`，它本次新来 1 个词，在句中位置 `pos = 5`：
+          1. 算逻辑上它是第几个块：`block_indices = pos // 4 = 5 // 4 = 1`；
+          2. 查页表找到真实的物理房间号：`block_numbers = block_table[0, 1] = 7`（即 7 号物理块）；
+          3. 算它在房间里坐第几个座位：`slot_offsets = pos % 4 = 5 % 4 = 1`；
+          4. 合成一维绝对座位号：`slot_ids = 7 * 4 + 1 = 29`，写入 `slot_mapping[token_idx] = 29`！
+        同时注意最上面的 `if req_idx == tl.num_programs(0) - 1`：专门派最后一个线程块把超出真实词数 `num_tokens`
+        的 CUDA Graph 补齐尾部全部填成 `PAD_ID (-1)`，确保后续写缓存算子遇到 `-1` 直接跳过不写！
+        """
         req_idx = tl.program_id(0)
 
         if req_idx == tl.num_programs(0) - 1:

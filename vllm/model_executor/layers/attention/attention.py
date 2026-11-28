@@ -534,6 +534,9 @@ class Attention(nn.Module, AttentionLayerBase):
             # 3D [num_tokens, heads, head_dim] query
             num_tokens = query.shape[0]
             output_shape = torch.Size((num_tokens, self.num_heads * self.head_size_v))
+        # 【预分配当前层的注意力输出空画布 `output`】
+        # 例如 4 个新词、8 个 Q 头、head_dim=128 -> 先建 `[4, 1024]`，下面立刻 `.view` 成 3D `[4, 8, 128]`，
+        # 同時に把刚算出来的 `query` 变成 `[4, 8, 128]`，`key` 和 `value` 变成 `[4, 2, 128]`。
         output = torch.empty(output_shape, dtype=output_dtype, device=query.device)
         hidden_size = output_shape[-1]
         # Reshape the query, key, and value tensors.

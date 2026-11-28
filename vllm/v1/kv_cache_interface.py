@@ -352,7 +352,18 @@ def create_kv_cache_views(
     kv_cache_tensor: KVCacheTensor,
     kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
-    """View a flat int8 buffer as one 4D ``[B, H, N, C]`` view per layer.
+    """【把一维字节大仓库 `raw` 切成每一层的 4D 格子视图 `[B, H, N, C]`】
+    具象数字例子（假设模型 2 层，`num_blocks=10` 个物理块，`num_kv_heads=2`，每块装 `block_size=4` 个词，`head_dim=128`，bf16）：
+      - 每一层拿到的 `cache_logical` 逻辑形状都是 `[10, 2, 4, 256]`：
+        * 维度 0 (`B=10`) : 物理块编号（Block 0 ~ Block 9，好比 10 个房间）
+        * 维度 1 (`H=2`)  : KV 头编号
+        * 维度 2 (`N=4`)  : 每个房间里的 4 个词座位（offset 0 ~ 3）
+        * 维度 3 (`C=256`): 前 128 个数存 Key 向量，后 128 个数存 Value 向量！
+      - 注意：虽然逻辑形状固定写成 `[B, H, N, C]`，但 `compute_layout_strides` 会根据决议出的 `layout`
+        （例如 FlashAttention 默认选 `LBNHC` 即 `NHD`）设置底层物理步长，使得后续 `.transpose(1, 2)` 变成
+        `[10, 4, 2, 256]` 时在物理显存上恰好是完全连续的！
+
+    View a flat int8 buffer as one 4D ``[B, H, N, C]`` view per layer.
 
     Block ``b`` of layer ``l`` starts at the tensor offset plus its layer and
     block stride contributions.

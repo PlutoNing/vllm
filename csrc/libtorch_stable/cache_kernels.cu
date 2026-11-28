@@ -321,6 +321,16 @@ __global__ void reshape_and_cache_kernel(
   }
 }
 
+/*
+ * 【第 4 站最底层 CUDA 核函数：把本次新词的 K 和 V 对号入座写进分页物理块】
+ * Grid 大小 = `num_tokens`（即每个新词启动 1 个 CUDA Thread Block，`token_idx = blockIdx.x`）。
+ * 执行过程极其直观（假设 block_size = 4，第 0 个词的 slot_mapping[0] = 29）：
+ *   1. 查座位号：`slot_idx = slot_mapping[0] = 29`（如果是 CUDA Graph 补齐假词，`slot_idx == -1 < 0` 直接 return 退出！）
+ *   2. 算房间号：`block_idx = 29 / 4 = 7`（第 7 号物理块）
+ *   3. 算块内格：`block_offset = 29 % 4 = 1`（块内第 1 号位置）
+ *   4. 算源地址与目标地址，用 128-bit 向量化指令（FP16/BF16 一次搬 8 个数 `VEC_SIZE=8`）把 `key[token_idx]` 和 `value[token_idx]`
+ *      拷贝（若开启 FP8 KV Cache 则在 `CopyWithScaleOp` 中顺手除以 scale 量化成 FP8）写入 `key_cache` 和 `value_cache`！
+ */
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
 __global__ void reshape_and_cache_flash_kernel(
     const scalar_t* __restrict__ key,    // [num_tokens, num_heads, head_size]

@@ -400,7 +400,16 @@ def allocate_kv_cache(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Allocate the KV cache and view it as ``[B, H, N, C]`` per layer.
+    """【第 0 幕（启动期）：一次性分配整块物理 KV Cache 大仓库，并按层切出零拷贝视图】
+    大白话解释（到底怎么分配显存的？）：
+      1. vLLM 不会在每个请求到来时动态 `malloc` 显存，也不会每层单独申请零碎张量。
+      2. 看下方 `buf = torch.zeros(buf_size, dtype=torch.int8, device=device)`：
+         它在启动阶段直接向 GPU 申请了**一整条巨大的连续字节数组 `buf`**（比如把剩余的 40GB 显存一口气全包下来）！
+      3. 接着循环调用 `create_kv_cache_views(...)`：利用指针偏移（`as_strided`），不拷贝任何数据，
+         为模型的每一层（如 `"model.layers.0.self_attn.attn"`）切出一个 4D 张量视图 `[num_blocks, num_kv_heads, block_size, 2 * head_size]`，
+         最后通过 `bind_kv_cache_to_layers` 挂载到每一层的 `layer.kv_cache` 属性上供推理全程读写。
+
+    Allocate the KV cache and view it as ``[B, H, N, C]`` per layer.
 
     Every KVCacheTensor places its layers in the same backing allocation: layer ``l`` of
     block ``b`` starts at ``offset + l * layer_stride + b * block_stride``. Cache

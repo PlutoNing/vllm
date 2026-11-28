@@ -348,3 +348,91 @@ GPUModelRunner.execute_model(scheduler_output)  (CPUModelRunner 同理)
 5. **未初始化 KV 尾部的 `0 * NaN = NaN` 陷阱**：物理块的最后几个未写满槽位可能残留 `NaN` 垃圾值；不能只对 `QK^T` 分数掩盖 `-inf`，在加载最后一个非满 Tile 的 `K` 和 `V` 时就必须加 `mask = token_idx < seq_len, other = 0.0`（参考 `chunked_prefill_paged_decode.py` 第 188 行）。
 6. **跨卡 DCP 合并时的对数底数一致性 (`lse_base_on_e`)**：若你的内核为加速使用了 `exp2` 并返回以 $2$ 为底的 `LSE`（如 FlashInfer `trtllm-gen`），务必在 `Impl` 上设 `lse_base_on_e = False`，否则跨卡归约分母会静默算错！
 
+---
+
+## 八、白话全流程沙盘推演：用具体数字走完一次 `FlashAttention` 推理（分配 $\rightarrow$ 寻址 $\rightarrow$ 写 $\rightarrow$ 读与算）
+
+为了彻底消除抽象概念带来的陌生感，我们用一个极简的**具体数字例子**，顺着真实源码行号从头走到尾：
+
+### 0. 设定具体场景
+- **微缩模型**：共 `2` 层 Llama，Query 头数 `num_heads = 8`，KV 头数 `num_kv_heads = 2`（即每 4 个 Q 头共享 1 个 KV 头），每个头向量长度 `head_dim = 128`（`bf16`）。
+- **物理块（房间）配置**：每块可装 `block_size = 4` 个词的 KV，显存总共划出 `num_blocks = 10` 个房间（`Block 0 ~ 9`，其中 `Block 0` 保留给空填充）。
+- **当前这一步同时进来的 2 个请求**：
+  - **请求 0（老用户 Decode）**：之前已经聊了 **5 个老词**（前 4 个词装在 `Block 3` 的 0~3 号位，第 5 个词装在 `Block 7` 的 0 号位），本次刚输入 **1 个新词**（句中位置 `pos = 5`）。
+  - **请求 1（新用户 Prefill）**：之前 **0 个词**，本次一次性输入 **3 个新词**（句中位置 `pos = 0, 1, 2`），调度器刚分给它空房间 `Block 2`。
+
+---
+
+### 第 0 幕（启动期只做一次）：显存是怎么分给每一层的？
+- **代码路径**：`vllm/v1/worker/utils.py:allocate_kv_cache` $\rightarrow$ `vllm/v1/kv_cache_interface.py:create_kv_cache_views` $\rightarrow$ `bind_kv_cache_to_layers`。
+- **实际动作**：
+  1. `buf = torch.zeros(buf_size, dtype=torch.int8, device="cuda")`：一口气把整块空闲显存申请成一条连续的 `int8` 大字节数组。
+  2. `torch.as_strided` 不拷贝数据，给第 0 层和第 1 层各切出一个 4D 张量视图挂载到 `layer.kv_cache`，形状为 **`[10(块), 2(KV头), 4(每块词数), 256(128个K + 128个V)]`**。
+
+---
+
+### 第 1 站（进模型前）：把新词拍扁成一排，算好 4 张“寻址小抄”
+- **代码路径**：`vllm/v1/worker/block_table.py:ComputeSlotMappingKernel` $\rightarrow$ `vllm/v1/worker/gpu_model_runner.py:_prepare_inputs`。
+- **实际动作**：
+  把请求 0 的 `1` 个新词和请求 1 的 `3` 个新词首尾相接排成一列，共 **`4` 个新词**（`input_ids` 长度 4，`positions = [5, 0, 1, 2]`），同时生成 `CommonAttentionMetadata` 里的 4 张小抄：
+  1. **`query_start_loc = [0, 1, 4]`**：切分新词——下标 `[0:1)` 归请求 0，下标 `[1:4)` 归请求 1。
+  2. **`seq_lens = [6, 3]`**：总共要看几个词——请求 0 看 `5老 + 1新 = 6` 个词；请求 1 看 `3` 个词。
+  3. **`block_table = [[3, 7], [2, 0]]`**：去哪几个房间找词——请求 0 去 `Block 3` 和 `Block 7`；请求 1 去 `Block 2`。
+  4. **`slot_mapping = [29, 8, 9, 10]`**：本次这 4 个新词写到哪个一维绝对座位（公式：`物理块号 * 4 + 块内偏移`）：
+     - 请求 0 的新词（`pos=5`）：落在页表第 `5//4=1` 格即 `Block 7` 的第 `5%4=1` 号位 $\rightarrow$ `7 * 4 + 1 = 29`；
+     - 请求 1 的 3 个新词（`pos=0,1,2`）：落在 `Block 2` 的第 `0,1,2` 号位 $\rightarrow$ `2*4+0 = 8, 9, 10`。
+
+---
+
+### 第 2 站（进模型前）：构建 `FlashAttentionMetadata` 并挂上全局公告栏
+- **代码路径**：`vllm/v1/attention/backends/flash_attn.py:FlashAttentionMetadataBuilder.build` $\rightarrow$ `set_forward_context`。
+- **实际动作**：全模型不管有多少层，这一步只跑 **1 次**。把上面 4 张小抄打包成 `FlashAttentionMetadata`（在 H100 FA3 上顺手调用 C++ `get_scheduler_metadata` 为 GPU SM 分好工），然后放进全局线程上下文 `ForwardContext` 公告栏里。
+
+---
+
+### 第 3 站（进入第 0 层 Transformer）：只算这 4 个新词的 Q、K、V
+- **代码路径**：`vllm/model_executor/models/llama.py:LlamaAttention.forward` $\rightarrow$ `vllm/model_executor/layers/attention/attention.py:Attention.forward`。
+- **实际动作**：
+  1. `[4, hidden_size]` 乘上 `qkv_proj` 权重矩阵并加上 RoPE 旋转编码，得到这 **4 个新词** 的：
+     - `query`: `[4, 8, 128]`
+     - `key`  : `[4, 2, 128]`（注意：请求 0 那 5 个老词的 K/V 绝不重算！）
+     - `value`: `[4, 2, 128]`
+  2. 申请空输出画布 `output = torch.empty([4, 8, 128])`，接着按顺序调用两个自定义算子：**先写缓存（第 4 站），再算注意力（第 5 站）**。
+
+---
+
+### 第 4 站（【写】KV Cache）：按座位号 `slot_mapping` 把新 K/V 对号入座
+- **代码路径**：`attention.py:unified_kv_cache_update` $\rightarrow$ `flash_attn.py:do_kv_cache_update` $\rightarrow$ `csrc/libtorch_stable/cache_kernels.cu:reshape_and_cache_flash_kernel`。
+- **实际动作**：
+  1. 把本层的 `kv_cache` `[10, 2, 4, 256]` 零拷贝转置拆成 `key_cache` `[10, 4, 2, 128]` 和 `value_cache` `[10, 4, 2, 128]`。
+  2. 启动 4 个 CUDA 线程块跑 `reshape_and_cache_flash_kernel`：
+     - 0 号线程块读 `slot_mapping[0] = 29` $\rightarrow$ 算出 `29 / 4 = 7` 号房、`29 % 4 = 1` 号位 $\rightarrow$ 把 `key[0]`、`value[0]` 写进 `key_cache[7, 1]` 和 `value_cache[7, 1]`！
+     - 1、2、3 号线程块同理，把请求 1 的 3 个词写进 `Block 2` 的 `0, 1, 2` 号位！
+  3. **关键效果**：写完这一刻，物理仓库里已经装齐了**历史老词 + 本次新词**的全部 K 和 V！
+
+---
+
+### 第 5 站（【读 + 算】FlashAttention）：看着页表分块流式算出输出
+- **代码路径**：`attention.py:unified_attention_with_output` $\rightarrow$ `flash_attn.py:FlashAttentionImpl.forward` $\rightarrow$ `vllm/vllm_flash_attn/flash_attn_interface.py:flash_attn_varlen_func` $\rightarrow$ C++ `_vllm_fa2_C.varlen_fwd` / `_vllm_fa3_C.fwd`。
+- **实际动作**：
+  把 `q` (`[4, 8, 128]`)、整座仓库 `key_cache`/`value_cache` (`[10, 4, 2, 128]`)、`cu_seqlens_q=[0,1,4]`、`seqused_k=[6,3]`、`block_table=[[3,7],[2,0]]` 一次性交给 GPU：
+  - **算请求 0（`q[0]`，1 个词看 6 个词）**：
+    Q 的 0~3 头配对 KV 的 0 头，4~7 头配对 KV 的 1 头。GPU 查 `block_table[0]=[3, 7]`，先从 `Block 3` 搬 4 个老词进片上高速 SRAM 算点积，再从 `Block 7` 搬前 2 个词（第 4 号老词 + 刚写入的第 5 号新词，后 2 个空位超出了 `seqused_k=6` 自动屏蔽），用 **Online Softmax** 边搬边修正最大值和加权和，直接把结果写进 `output[0]`！
+  - **算请求 1（`q[1:4]`，3 个词看 3 个词）**：
+    另一组 SM 同时查 `block_table[1]=[2, 0]` 从 `Block 2` 搬出 3 个词，按右下对齐下三角因果掩码（第 0 词只看 0，第 1 词看 0~1，第 2 词看 0~2）算出结果写进 `output[1:4]`！
+
+---
+
+### 第 6 站（出站循环）：投影、进 MLP、跑下一层、采样吐词
+- `output` 变回 `[4, 1024]` 返回给 `LlamaAttention.forward`，乘 `o_proj` 后过残差与 MLP，再进入第 1 层重复第 3~5 站（直接复用同一份 `FlashAttentionMetadata`，只是读写第 1 层自己的 `kv_cache`）。
+- 所有层跑完后，取出请求 0 的新词输出（第 `0` 行）和请求 1 最后一个词的输出（第 `3` 行）乘词表矩阵算出概率，各自吐出下一个生成的 Token！
+
+
+flowchart TD
+    S0["第0幕(启动): allocate_kv_cache<br/>包下整块显存，每层切出视图 [10房, 2头, 4床, 256]"] --> S1
+    S1["第1站: GPUModelRunner._prepare_inputs<br/>4个新词拍扁成一排，算好4张小抄:<br/>cu_seqlens_q=[0,1,4], seqused_k=[6,3]<br/>block_table=[[3,7],[2,0]], slot_mapping=[29,8,9,10]"] --> S2
+    S2["第2站: FlashAttentionMetadataBuilder.build<br/>全模型只打包1次 Metadata，挂上 ForwardContext 公告栏"] --> S3
+    S3["第3站: LlamaAttention.forward<br/>只对本次 4 个新词算 qkv_proj + RoPE<br/>得到新 q[4,8,128], 新 k[4,2,128], 新 v[4,2,128]"] --> S4
+    S4["第4站【写】: do_kv_cache_update -> reshape_and_cache_flash_kernel<br/>按 slot_mapping=[29,8,9,10] 把4个新词的 k,v<br/>分别塞进 7号房1号床 和 2号房0,1,2号床"] --> S5
+    S5["第5站【读+算】: FlashAttentionImpl.forward -> flash_attn_varlen_func<br/>拿新 q[4,8,128]，按 block_table 去 3号/7号/2号房搬齐老+新 KV<br/>在片上 SRAM 流式做 Online Softmax 写入 output[4,8,128]"] --> S6
+    S6["第6站: o_proj -> MLP -> 进入第1层重复第3~5站<br/>最后取第0行(请求0)和第3行(请求1)预测出下一个词!"]

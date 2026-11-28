@@ -226,6 +226,16 @@ class LlamaAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        """【第 3 站：模型某一层内部怎么准备 Q、K、V 并交给 Attention 后端（以 Llama 为例）】
+        延续 4 个新词拍扁的例子 (`hidden_states` shape = `[4, hidden_size]`)：
+          1. `self.qkv_proj(hidden_states)`: 一次大矩阵乘法，同时算出这 **4 个新词** 的 Q、K、V 拼接向量。
+             注意：这里**只算本次新来的 4 个词**！请求 0 之前聊过的那 5 个老词的 K/V 早就躺在 `kv_cache` 里了，绝不重算！
+          2. `qkv.split(...)`: 切分成 `q` (`[4, num_heads*head_dim]`)、`k` (`[4, num_kv_heads*head_dim]`)、`v` (同 k)。
+          3. `self.rotary_emb(positions, q, k)`: 按每个词在各自句子里的真实位置 `positions = [5, 0, 1, 2]` 加上 RoPE 旋转位置编码。
+          4. `self.attn(q, k, v)`: 进入 `vllm/model_executor/layers/attention/attention.py:Attention.forward`，
+             在里面完成【先把新 k, v 写进物理块】+【再拿新 q 和物理块里所有历史+当前 k, v 算 FlashAttention】！
+          5. `self.o_proj(attn_output)`: 把算出的注意力结果做输出线性投影，返回给残差连接与 MLP 层。
+        """
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)

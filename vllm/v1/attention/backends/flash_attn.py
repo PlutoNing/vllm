@@ -1512,6 +1512,17 @@ class FlashAttentionImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        """【第 4 站（写缓存）：把当前步新算出的 `key` 和 `value` 按座位号 `slot_mapping` 塞进物理块】
+        具象数据流（延续 4 个新词、10 个物理块、每块 4 词、2 个 KV 头、head_dim=128 的例子）：
+          - 输入 `key`, `value`   : `[4, 2, 128]`（仅包含本次新来的 4 个词）
+          - 输入 `kv_cache`       : `[10, 2, 4, 256]`（本层的整块物理显存仓库）
+          - 输入 `slot_mapping`   : `[29, 8, 9, 10]`（第0个词去29号座=Block7第1格；后3个词去8,9,10号座=Block2第0,1,2格）
+          - 第 1 步视图拆分       : `kv_cache.transpose(1, 2).split(128, dim=-1)` 零拷贝变成两张 4D 表：
+                                    `key_cache` `[10, 4, 2, 128]` 和 `value_cache` `[10, 4, 2, 128]`。
+          - 第 2 步调 CUDA 核函数 : `reshape_and_cache_flash`（见 `csrc/libtorch_stable/cache_kernels.cu:325`），
+                                    每个新词派一个 GPU 线程块，把自己的 K 和 V 对号入座写进对应的物理格子！
+          * 写完这一步后，请求 0 的全部 6 个词（5老+1新）和请求 1 的全部 3 个词就都已经完整躺在 `key_cache`/`value_cache` 里了！
+        """
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
             # For encoder attention,
             # we use direct Q, K, V tensors without caching

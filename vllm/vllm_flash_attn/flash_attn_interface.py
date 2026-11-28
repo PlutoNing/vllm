@@ -215,7 +215,30 @@ def flash_attn_varlen_func(
     aux_tensor_leading_dims=None,
     dynamic_causal: "torch.Tensor | None" = None,
 ):
-    """dropout_p should be set to 0.0 during evaluation
+    """【第 5 站（读缓存 + 核心计算）：FlashAttention 变长分页注意力总入口】
+    大白话拆解 GPU 在底层 C++ 内核（`_vllm_fa2_C.varlen_fwd` / `_vllm_fa3_C.fwd` / `_flash_attn_fwd`）里到底怎么算的：
+      假设传入：
+        - `q`: `[4, 8, 128]`（4 个新词的 Query，8 个头）
+        - `k`, `v`: 即整座物理仓库 `key_cache`, `value_cache` `[10, 4, 2, 128]`（10 个块，每块 4 词，2 个 KV 头）
+        - `cu_seqlens_q = [0, 1, 4]`（请求 0 有 1 个新 Q：`q[0:1]`；请求 1 有 3 个新 Q：`q[1:4]`）
+        - `seqused_k = [6, 3]`（请求 0 总共要看前 6 个 KV 词；请求 1 总共要看前 3 个 KV 词）
+        - `block_table = [[3, 7], [2, 0]]`（请求 0 的词依次在 Block 3 和 Block 7；请求 1 的词在 Block 2）
+        - `causal = True`
+
+      GPU 内核同时做成了四件关键大事：
+        1. **GQA 头自动配对**：8 个 Q 头除以 2 个 KV 头 = 每 4 个 Q 头（如 head 0~3）共享读取同 1 个 KV 头（head 0），省去 4 倍显存读取。
+        2. **按页表跨块拼图（Paged Load）**：对请求 0，内核看着 `block_table[0]` 先去 `Block 3` 搬出第 0~3 号老词到片上高速 SRAM，
+           再去 `Block 7` 搬出第 4 号老词和刚才刚写入的第 5 号新词（第 6、7 号空位因超出 `seqused_k[0]=6` 被屏蔽为 `-inf`）。
+        3. **右下角对齐的因果掩码（Bottom-Right Causal Mask）**：
+           - 请求 0 只有 1 行 Q 对应 6 列 K（`seqlen_q=1, seqlen_k=6`），掩码为 `[1, 1, 1, 1, 1, 1]`（第 5 号新词能看齐全部 0~5 号词）；
+           - 请求 1 有 3 行 Q 对应 3 列 K（`seqlen_q=3, seqlen_k=3`），掩码为下三角 `[[1,0,0], [1,1,0], [1,1,1]]`（前面的词看不见后面的词）；
+           - 若是 Chunked Prefill 续算（如历史已有 3 个词，本次续算 2 个词，`seqlen_q=2, seqlen_k=5`），掩码自动右下对齐为 `[[1,1,1,1,0], [1,1,1,1,1]]`！
+        4. **Online Softmax 分块流式计算（为什么叫 FlashAttention？）**：
+           绝不在显存中生成完整的 `[seqlen_q, seqlen_k]` 注意力分数矩阵！每从显存搬进一小块 K 和 V 到高速 SRAM，
+           就在寄存器里边算点积、边动态更新最大值 `m` 和指数分母 `l` 并修正累加器 `acc = acc * exp(m_old - m_new) + exp(S - m_new) @ V`，
+           所有物理块扫完后做一次除法 `acc / l`，直接把最终 `[4, 8, 128]` 结果写进 `out`！
+
+    dropout_p should be set to 0.0 during evaluation
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.
     For example, if Q has 6 heads and K, V have 2 heads, head 0, 1, 2 of Q will attention to head

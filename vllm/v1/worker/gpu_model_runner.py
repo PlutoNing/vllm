@@ -2455,6 +2455,15 @@ class GPUModelRunner(
                 self.input_batch.replayssm_decode_base_cpu_tensor[:num_reqs_padded]
             )
 
+        # 【第 1 站汇总：打包本次 Step 全模型共享的 4 张寻址小抄 (`CommonAttentionMetadata`)】
+        # 用 2 个并发请求的例子看懂这几个张量里到底装的什么数（假设 block_size=4）：
+        #   - 请求 0 (老用户 Decode) : 历史已有 5 个词，本次新输入 1 个词 -> 总长 6，占用物理块 [3, 7]
+        #   - 请求 1 (新用户 Prefill): 历史已有 0 个词，本次新输入 3 个词 -> 总长 3，占用物理块 [2, 0]
+        # 所有新词拍扁拼成一排，共 `num_actual_tokens = 1 + 3 = 4` 个词：
+        #   * `query_start_loc`   = `[0, 1, 4]`       -> 新词切分点：请求0占 `[0:1)`，请求1占 `[1:4)`
+        #   * `seq_lens`          = `[6, 3]`          -> 每个请求算上新词后的总 KV 词数（读缓存终止边界）
+        #   * `block_table_tensor`= `[[3, 7], [2, 0]]`-> 每个请求去哪几个物理块读全部 KV（读缓存地址表）
+        #   * `slot_mapping`      = `[29, 8, 9, 10]`  -> 本次这 4 个新词分别写到哪个绝对座位（写缓存地址表）
         cm_base = CommonAttentionMetadata(
             query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],

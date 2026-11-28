@@ -118,36 +118,75 @@ class EPLBConfig:
 @config
 class ParallelConfig:
     """Configuration for the distributed execution."""
+    # =========================================================================
+    # ParallelConfig 核心职责概述：
+    # 统一管理 vLLM 的多维分布式并行拓扑、MoE 专家并行（EP）与动态负载均衡（EPLB）、
+    # 双微批次计算通信重叠（DBO）、分布式进程执行后端（uni/mp/ray/external_launcher）、
+    # 多节点通信寻址、宿主机 NUMA 亲和性绑定以及故障容错。
+    #
+    # 核心进程规模关系：
+    # - 单个 DP 引擎实例内的 Worker 进程数：`world_size = PP * TP * PCP`
+    #   （注：Decode Context Parallel `DCP` 直接复用 TP/PCP 进程组，不额外扩增进程数）。
+    # - 全集群总 Worker 进程数：`world_size_across_dp = PP * TP * PCP * DP`。
+    # - MoE 专家并行（EP）组规模：横跨 `TP * PCP * DP`，实现经典的“Attention 走 DP/TP，
+    #   MoE 专家层通过 All-to-All 跨全卡共享分片”架构。
+    # =========================================================================
 
+    # -------------------- 1. 基础多维并行度 --------------------
+    # [pipeline_parallel_size] 流水线并行度（PP，默认 1）。
+    # 将模型各 Transformer 层按顺序纵向切分到 PP 个 Stage 上串行接力，适合跨节点或低带宽互联切分超大模型。
     pipeline_parallel_size: int = Field(default=1, ge=1)
     """Number of pipeline parallel groups."""
+    # [tensor_parallel_size] 张量并行度（TP，默认 1）。
+    # 将单层内的线性投影权重按列/行切分到 TP 张卡上协同计算，每层需执行 All-Reduce / Reduce-Scatter，
+    # 对卡间互联延迟和带宽（NVLink 或同机 PCIe）敏感。
     tensor_parallel_size: int = Field(default=1, ge=1)
     """Number of tensor parallel groups."""
+    # [prefill_context_parallel_size] Prefill 阶段上下文并行度（PCP，默认 1）。
+    # 将超长输入序列在 Prefill 阶段沿序列维度切分给 PCP 个 Rank 并行计算；会乘入进程 world_size，但不增加持久化 KV Cache 分片数。
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
+    # [data_parallel_size] 数据并行度（DP，默认 1）。
+    # 启动 DP 个拥有独立调度器和独立 Attention KV Cache 的引擎组并行处理不同请求；
+    # 对 MoE 模型而言，MoE 专家权重会按 `TP * PCP * DP` 的乘积在全局做分片。
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
+
+    # -------------------- 2. 数据并行（DP）拓扑、通信与负载均衡模式 --------------------
+    # [data_parallel_size_local] 当前物理节点上运行的本地 DP Rank 数量（默认 1）。
+    # 多机 DP 下表示每台节点承载几个 DP 实例；设为 0 是 EngineArgs 层的内部哨兵值，代表外部显式指定了 DP。
     data_parallel_size_local: int = Field(default=1, ge=0)
     """Number of local data parallel groups. A value of 0 is a sentinel used by
     the engine-args layer to signal that data parallelism was specified
     externally (see `ParallelConfig.__post_init__`)."""
+    # [data_parallel_rank] 当前引擎实例在全局 DP 组中的序号，有效范围 [0, data_parallel_size)。
     data_parallel_rank: int = Field(default=0, ge=0)
     """Rank of the data parallel group. The runtime check at
     ``__post_init__`` further bounds this by ``data_parallel_size``."""
+    # [data_parallel_rank_local] 当前实例在本机内的局部 DP 序号（仅在外部 SPMD 启动模式下设置）。
     data_parallel_rank_local: int | None = None
     """Local rank of the data parallel group, set only in SPMD mode."""
+    # [data_parallel_master_ip] DP 主节点 IP 地址，用于各 DP 实例握手建组与状态同步。
     data_parallel_master_ip: str = "127.0.0.1"
     """IP of the data parallel master."""
+    # [data_parallel_rpc_port] DP 控制面消息传递使用的固定 RPC 端口（默认 29550，所有节点共享）。
     data_parallel_rpc_port: int = Field(default=29550, ge=1, le=65535)
     """Fixed port for data parallel messaging, shared by all nodes."""
+    # [dp_sync_interval] 各 DP Rank 之间执行“是否还有未完成工作（finish-sync）”全局 All-Reduce 同步的步数间隔（默认 16）。
+    # 避免每跑一步都做跨进程同步以降低控制面延迟，所有 DP Rank 必须保持相同配置。
     dp_sync_interval: int = Field(default=16, ge=1)
     """Steps between DP finish-sync all-reduces; must match across DP ranks."""
+    # [data_parallel_master_port] DP 进程组初始化握手的默认起始主端口（默认 29500）。
     data_parallel_master_port: int = 29500
     """Port of the data parallel master."""
+    # [data_parallel_backend] 拉起与管理数据并行进程的后端："mp"（多进程，默认）或 "ray"。
     data_parallel_backend: DataParallelBackend = "mp"
     """Backend to use for data parallel, either "mp" or "ray"."""
+    # [data_parallel_external_lb] 外部负载均衡 DP 模式（External LB，默认 False）。
+    # 面向 K8s 大规模宽专家并行（Wide-EP，“一 Pod 一 DP Rank”）在线部署：每个 DP Rank 独立运行自己的 API Server，
+    # 由外部网关直接分发请求，vLLM 内部仅协调跨 Pod 的 MoE EP 通信与步调同步（仅用于 MoE 模型）。
     data_parallel_external_lb: bool = False
     """Whether to use "external" DP LB mode. Applies only to online serving
     and when data_parallel_size > 0. This is useful for a "one-pod-per-rank"
@@ -155,6 +194,8 @@ class ParallelConfig:
     models should use independent vLLM instances without --data-parallel-*
     arguments. Set implicitly when --data-parallel-rank is provided explicitly
     to vllm serve."""
+    # [data_parallel_hybrid_lb] 混合负载均衡 DP 模式（Hybrid LB，默认 False）。
+    # “一物理节点一 API Server”：外部网关在多台节点间做一级负载均衡，单节点内的 API Server 在本机的多个本地 DP Rank 间做二级负载均衡。
     data_parallel_hybrid_lb: bool = False
     """Whether to use "hybrid" DP LB mode. Applies only to online serving
     and when data_parallel_size > 0. Enables running an AsyncLLM
@@ -162,10 +203,17 @@ class ParallelConfig:
     between local data parallel ranks, but an external LB balances
     between vLLM nodes/replicas. Set explicitly in conjunction with
     --data-parallel-start-rank."""
+
+    # -------------------- 3. MoE 专家并行（EP）、EPLB 与采样分片 --------------------
+    # [is_moe_model] 标记当前部署模型是否为混合专家（MoE）架构（用于在配置校验阶段拦截非法组合）。
     is_moe_model: bool | None = None
     """Whether the deployed model is MoE (if known)."""
+    # [enable_expert_parallel] 是否为 MoE 层启用专家并行（EP，默认 False）。
+    # 开启后不再对每个专家的权重矩阵做 TP 细切分，而是让每个 Rank 持有完整的一部分专家，前向通过 All-to-All 分发与汇总 Token。
     enable_expert_parallel: bool = False
     """Use expert parallelism instead of tensor parallelism for MoE layers."""
+    # [enable_batch_sharded_sampling] 是否启用跨 TP Rank 的批次分片采样（Batch-Sharded Sampling）。
+    # 开启后每个 TP Rank 仅计算 1/TP 批次请求的词表 Logits 并采样，避免所有 TP 卡重复对全量 Batch 算大词表采样。
     enable_batch_sharded_sampling: bool | None = None
     """Use sharded sampling across tensor parallel ranks. Each rank samples
     a slice of the batch instead of every rank sampling all of it. Currently
@@ -173,6 +221,8 @@ class ParallelConfig:
     cannot support it (`tensor_parallel_size` must be > 1, `max_num_seqs` at
     least `tensor_parallel_size`, and `max_logprobs` non-negative). Models opt in
     by implementing `compute_logits_local`."""
+    # [enable_ep_weight_filter] 开启专家并行（EP）时，模型加载阶段直接跳过非本 Rank 负责的专家权重张量（默认 False）。
+    # 每个 Rank 只从磁盘读取属于自己的专家分片，大幅减少 DeepSeek/Mixtral 等大 MoE 模型的磁盘 I/O 与冷启动加载时间。
     enable_ep_weight_filter: bool = False
     """Skip non-local expert weights during model loading when expert
     parallelism is active.  Each rank only reads its own expert shard from
@@ -180,10 +230,16 @@ class ParallelConfig:
     per-expert weight tensors (e.g. DeepSeek, Mixtral, Kimi-K2.5).  Has no
     effect on 3D fused-expert checkpoints (e.g. GPT-OSS) or non-MoE
     models."""
+    # [enable_eplb] 是否启用专家并行动态负载均衡（Expert Parallel Load Balancing，默认 False）。
+    # 运行时统计各专家命中热度，周期性利用冗余专家槽位动态复制热门专家、重排专家分布，缓解冷热专家负载倾斜。
     enable_eplb: bool = False
     """Enable expert parallelism load balancing for MoE layers."""
+    # [eplb_config] EPLB 动态负载均衡详细子配置（统计窗口大小、重排步间隔、冗余专家数、异步迁移通信器等）。
     eplb_config: EPLBConfig = Field(default_factory=EPLBConfig)
     """Expert parallelism configuration."""
+    # [expert_placement_strategy] MoE 专家在各 EP Rank 上的初始放置策略：
+    # - "linear"（默认）：连续分块放置（如 4 专家 2 卡 -> 卡0:[0,1], 卡1:[2,3]）；
+    # - "round_robin"：轮询交错放置（卡0:[0,2], 卡1:[1,3]），对分组专家路由且无冗余专家时有助于天然均摊负载。
     expert_placement_strategy: ExpertPlacementStrategy = "linear"
     """The expert placement strategy for MoE layers:
 
@@ -194,6 +250,9 @@ class ParallelConfig:
       with 4 experts and 2 ranks, rank 0 will have experts [0, 2] and rank 1
       will have experts [1, 3]. This strategy can help improve load balancing
       for grouped expert models with no redundant experts."""
+    # [all2all_backend] MoE 专家并行中 Token 分发（Dispatch）与合并（Combine）的底层通信后端：
+    # 默认 "allgather_reducescatter" 通用性最好；多机/RDMA/NVLink 场景可选 "deepep_high_throughput"（Prefill 高吞吐）、
+    # "deepep_low_latency"（Decode 超低延迟）、AMD "mori_*"、"nixl_ep" 或 "flashinfer_nvlink_*"。
     all2all_backend: All2AllBackend = "allgather_reducescatter"
     """All2All backend for MoE expert parallel communication. Available options:
 
@@ -206,35 +265,49 @@ class ParallelConfig:
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl"""
 
+    # -------------------- 4. 通信优化、弹性扩缩容与双批重叠（DBO） --------------------
+    # [max_parallel_loading_workers] 分批加载大模型权重时的最大并发加载线程/进程数（当前版本暂未生效，会被忽略）。
     max_parallel_loading_workers: int | None = Field(default=None, ge=1)
     """Maximum number of parallel loading workers when loading model
     sequentially in multiple batches. To avoid RAM OOM when using tensor
     parallel and large models."""
 
+    # [disable_custom_all_reduce] 是否禁用 vLLM 自研的基于 CUDA IPC 显存直连 Custom All-Reduce 算子（默认 False）。
+    # 设为 True 时强制回退到标准 NCCL（在不支持 P2P 的 PCIe 拓扑、旧架构显卡或开启严格 Batch Invariance 时使用）。
     disable_custom_all_reduce: bool = False
     """Disable the custom all-reduce kernel and fall back to NCCL."""
 
+    # [enable_elastic_ep] 是否启用弹性专家并行（Elastic EP，默认 False），借助无状态 NCCL 通信组支持在线动态扩缩容 DP/EP 节点。
     enable_elastic_ep: bool = False
     """Enable elastic expert parallelism with stateless NCCL groups for DP/EP."""
+    # [elastic_ep_max_dp_size] 启用弹性专家并行时预留支持的最大 DP 规模上限（须 >= 初始 data_parallel_size）。
     elastic_ep_max_dp_size: int = Field(default=None, ge=1)  # type: ignore[assignment]
     """Maximum data parallel size supported by elastic expert parallelism."""
 
+    # [enable_dbo] 是否启用双微批次重叠（Dual Batch Overlap, DBO，默认 False）。
+    # 将单步前向拆成 2 个微批次（Micro-batch）交替流水执行，用微批次 B 的计算掩盖微批次 A 的 All-to-All 通信耗时。
     enable_dbo: bool = False
     """Enable dual batch overlap for the model executor."""
+    # [ubatch_size] 手动指定的微批次切分数量（默认 0 关闭；若开启 enable_dbo 则固定使用 2 个微批次）。
     ubatch_size: int = Field(default=0, ge=0)
     """Number of ubatch size."""
 
+    # [dbo_decode_token_threshold] 纯 Decode 批次触发 DBO 微批次切分的最小总 Token 数阈值（默认 32）。
+    # 批次太小时切分开销大于重叠收益，低于该阈值将直接单批次跑完。
     dbo_decode_token_threshold: int = Field(default=32, ge=0)
     """The threshold for dual batch overlap for batches only containing decodes.
     If the number of tokens in the request is greater than this threshold,
     microbatching will be used. Otherwise, the request will be processed in a
     single batch."""
+    # [dbo_prefill_token_threshold] 包含 Prefill 请求的批次触发 DBO 微批次切分的最小总 Token 数阈值（默认 512）。
     dbo_prefill_token_threshold: int = Field(default=512, ge=0)  # TODO(lucas): tune
     """The threshold for dual batch overlap for batches that contain one or more
     prefills. If the number of tokens in the request is greater than this
     threshold, microbatching will be used. Otherwise, the request will be
     processed in a single batch."""
 
+    # [disable_nccl_for_dp_synchronization] 强制 DP 状态同步改用 CPU Gloo 后端而非 GPU NCCL 执行 All-Reduce。
+    # 开启异步调度（async_scheduling）时默认为 True，以免控制面同步阻塞或干扰 GPU 异步计算流。
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
     to use Gloo instead of NCCL for its all reduce.
@@ -242,15 +315,23 @@ class ParallelConfig:
     Defaults to True when async scheduling is enabled, False otherwise.
     """
 
+    # -------------------- 5. 执行器后端（Executor）、Worker 类与多节点配置 --------------------
+    # [ray_workers_use_nsight] 使用 Ray 后端时是否为 Ray Worker 挂载 Nsight Systems 性能采集（默认 False）。
     ray_workers_use_nsight: bool = False
     """Whether to profile Ray workers with nsight, see https://docs.ray.io/en/latest/ray-observability/user-guides/profiling.html#profiling-nsight-profiler."""
 
+    # [ray_runtime_env] 传递给 Ray 分布式 Worker 的运行时环境配置（依赖、环境变量等）。
     ray_runtime_env: RuntimeEnv | None = None
     """Ray runtime environment to pass to distributed workers."""
 
+    # [placement_group] 外部预先创建并传入的 Ray PlacementGroup，用于精细控制多机多卡资源亲和放置。
     placement_group: PlacementGroup | None = None
     """ray distributed model workers placement group."""
 
+    # [distributed_executor_backend] 模型执行器后端选择（决定 Executor.get_class 的具体实现类）：
+    # - None（默认自动推导）：world_size == 1 时自动选 "uni"（UniProcExecutor，单进程直跑，如单卡或 CPU 后端）；
+    #   world_size > 1 时若在 Ray PlacementGroup 中则选 "ray"，否则默认选 "mp"（MultiprocExecutor 多进程）；
+    # - 也可显式指定 "uni"、"mp"、"ray"、"external_launcher"（由 torchrun/slurm 外部拉起）或自定义 Executor 子类。
     distributed_executor_backend: (
         str | DistributedExecutorBackend | type[Executor] | None
     ) = None
@@ -267,29 +348,41 @@ class ParallelConfig:
         for distributed inference.
     """
 
+    # [worker_cls] Worker 实现类的全限定名；默认 "auto" 时由当前硬件平台自动匹配（如 GPUWorker / CPUWorker）。
     worker_cls: str = "auto"
     """The full name of the worker class to use. If "auto", the worker class
     will be determined based on the platform."""
+    # [sd_worker_cls] 投机解码（Speculative Decoding）草稿模型使用的 Worker 类全限定名，默认 "auto"。
     sd_worker_cls: str = "auto"
     """The full name of the worker class to use for speculative decoding.
     If "auto", the worker class will be determined based on the platform."""
+    # [worker_extension_cls] 动态混入（Mixin 动态继承）到 Worker 类上的扩展类全限定名。
+    # 常用于 RLHF 训练框架（如 verl / OpenRLHF）无侵入地向 Worker 注入权重热更新等自定义方法，供 collective_rpc 调用。
     worker_extension_cls: str = ""
     """The full name of the worker extension class to use. The worker extension
     class is dynamically inherited by the worker class. This is used to inject
     new attributes and methods to the worker class for use in collective_rpc
     calls."""
+    # [master_addr] 使用 "mp" 后端进行多节点（Multi-node）分布式推理时的主节点地址。
     master_addr: str = "127.0.0.1"
     """distributed master address for multi-node distributed 
     inference when distributed_executor_backend is mp."""
+    # [master_port] 使用 "mp" 后端进行多节点分布式推理时的主节点通信端口（默认 29501）。
     master_port: int = 29501
     """distributed master port for multi-node distributed 
     inference when distributed_executor_backend is mp."""
+    # [node_rank] 使用 "mp" 后端多节点推理时，当前物理机节点的序号（从 0 开始）。
     node_rank: int = Field(default=0, ge=0)
     """distributed node rank for multi-node distributed
     inference when distributed_executor_backend is mp."""
+    # [nnodes] 使用 "mp" 后端多节点推理时参与协作的物理机总节点数（默认 1）。
     nnodes: int = Field(default=1, ge=1)
     """num of nodes for multi-node distributed
     inference when distributed_executor_backend is mp."""
+
+    # -------------------- 6. 宿主机 NUMA 亲和性绑定、物理 GPU 映射与超时控制 --------------------
+    # [numa_bind] 是否为每个 GPU Worker 子进程启用宿主机 NUMA 亲和性绑定（默认 False）。
+    # 开启后默认自动探测每张 GPU 所属的 PCIe 本地 NUMA 节点，将 Worker 绑定到本地 CPU 核与内存，避免跨 Socket 访存退化。
     numa_bind: bool = False
     """Enable NUMA binding for GPU worker subprocesses.
 
@@ -297,6 +390,8 @@ class ParallelConfig:
     memory; on PCT-capable Xeons they also auto-bind to the SKU's
     PCT priority cores.
     """
+    # [numa_bind_nodes] 显式指定每张可见 GPU 绑定的 NUMA 节点编号列表（如 4 卡双路设为 [0, 0, 1, 1]）。
+    # 底层传给 `numactl --membind` 与 `--cpunodebind`；不设但开启 numa_bind=True 时会自动按拓扑探测。
     numa_bind_nodes: list[int] | None = None
     """NUMA node to bind each GPU worker to.
 
@@ -306,6 +401,8 @@ class ParallelConfig:
     GPU-to-NUMA topology. The values are passed to `numactl --membind`
     and `--cpunodebind`, so they must be valid `numactl` NUMA node indices.
     """
+    # [numa_bind_cpus] 显式指定每个 GPU Worker 绑定的物理 CPU 核列表（如 ["0-3", "4-7"]）。
+    # 设置后底层改用 `numactl --physcpubind` 精确绑核，适合隔离核或高频核调优实验。
     numa_bind_cpus: list[str] | None = None
     """Optional CPU lists to bind each GPU worker to.
 
@@ -316,6 +413,8 @@ class ParallelConfig:
     Each entry must use `numactl --physcpubind` CPU-list syntax, for example
     `"0-3"` or `"0,2,4-7"`.
     """
+    # [assigned_physical_gpu_ids] vLLM 局部逻辑 GPU ID 到机器物理 GPU ID 的显式映射（如 [2, 3]）。
+    # 仅在 NVML 拓扑探测、RDMA 网卡亲和、P2P 检查与最终 CUDA 设备绑定边界处使用；None 表示按可见设备顺序一一对应。
     assigned_physical_gpu_ids: list[int] | None = None
     """Mapping from vLLM-local logical GPU IDs to physical GPU IDs.
 
@@ -325,36 +424,48 @@ class ParallelConfig:
     checks, and final CUDA device selection when needed. When None,
     logical IDs map to visible device IDs in order."""
 
+    # [distributed_timeout_seconds] 设备端分布式通信组（如 NCCL init_process_group）超时秒数。
+    # 默认 None 使用 PyTorch 默认值（NCCL 为 600 秒）；多机慢速网络下载权重时可调大防超时。
     distributed_timeout_seconds: int | None = None
     """Timeout in seconds for distributed operations (e.g., init_process_group).
     If set, this value is passed to torch.distributed.init_process_group as the
     timeout parameter. If None, PyTorch's default timeout is used (600s for NCCL).
     Increase this for multi-node setups where model downloads may be slow."""
 
+    # [cpu_distributed_timeout_seconds] CPU 通信组（Gloo）超时秒数；默认 None 使用 PyTorch 默认值（1800 秒）。
     cpu_distributed_timeout_seconds: int | None = None
     """Timeout (in seconds) for cpu communication groups. If None, PyTorch's
     default timeout is used (1800s for gloo)."""
 
+    # [world_size] 在 __post_init__ 中自动计算的进程组总大小：`PP * TP * PCP`（external_launcher 下还会乘上 DP）。
     world_size: int = Field(init=False)
     """world_size is TPxPP, it affects the number of workers we create."""
 
+    # [rank] 当前进程在分布式环境中的全局 Rank 编号（默认 0）。
     rank: int = 0
     """Global rank in distributed setup."""
 
+    # [_data_parallel_master_port_list] 内部私有字段：自动探测预留的一组空闲端口列表，防止多处初始化 DP 进程组时端口冲突。
     _data_parallel_master_port_list: list[int] = Field(default_factory=list)
     """List of open port auto-queried for data parallel messaging.
     Set to be private as it's not intended to be configured by users.
     """
 
+    # [_coord_store_port] 协调 TCPStore 的端口号（由 API Server 设置，供各 Worker 在运行时动态交换自选通信端口）。
     _coord_store_port: int = 0
     """Port of the coordination TCPStore. Can be set by the API server; workers
     connect as clients to exchange self-picked group ports at runtime."""
 
+    # -------------------- 7. Decode 上下文并行（DCP）配置 --------------------
+    # [decode_context_parallel_size] Decode 阶段上下文并行度（DCP，默认 1）。
+    # 在超长上下文 Decode 时将 KV Cache 沿序列维度切分到多个 Rank 上并行算 Attention，分摊显存与访存带宽；
+    # DCP 直接复用已有 TP（或 PCP）进程组，不会额外增加进程 world_size。
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
     either spans the PCP axis or the full TP x PCP block."""
 
+    # [dcp_kv_cache_interleave_size] 旧版 DCP KV Cache 交错存储粒度参数（已被 cp_kv_cache_interleave_size 取代，过渡期保留）。
     dcp_kv_cache_interleave_size: int = 1
     """
     Interleave size of kv_cache storage while using DCP.
@@ -362,6 +473,9 @@ class ParallelConfig:
     and will be deprecated when PCP is fully supported.
 
     """
+    # [dcp_comm_backend] DCP 跨卡部分注意力输出归约通信后端：
+    # - "ag_rs"（模型默认）：AllGather + ReduceScatter；
+    # - "a2a"：通过 All-to-All 交换局部输出与 LSE（对数和指数）再用 Triton 算子合并，MLA 模型每层可将 NCCL 调用从 3 次减至 2 次。
     dcp_comm_backend: DCPCommBackend | None = None
     """Communication backend for Decode Context Parallel (DCP).
     - "ag_rs": AllGather + ReduceScatter (existing behavior)
@@ -373,6 +487,8 @@ class ParallelConfig:
     overrides it via [`set_dcp_defaults`][vllm.config.ParallelConfig.set_dcp_defaults].
     """
 
+    # [dcp_q_replicate] 在 MLA + DCP 场景下，是否在每个 DCP 组内复制一份小体积的 Query 投影权重：
+    # 用各卡少量冗余投影计算换取省掉每步 Decode 的 Query All-Gather 集合通信开销。
     dcp_q_replicate: bool | None = None
     """Replicate the MLA query projection within each DCP group so decode can skip the
     query all-gather.
@@ -384,6 +500,9 @@ class ParallelConfig:
     in the group.
     """
 
+    # [cp_kv_cache_interleave_size] 开启上下文并行（DCP）时 KV Cache 跨 Rank 交错存放的 Token 粒度（默认 1）：
+    # - 1：Token 级轮询交错（第 i 个 Token 存在 rank `i % dcp_size`）；
+    # - block_size：Block 级对齐（写满前一个 Rank 的整块后再写下一个 Rank）；必须能整除 block_size。
     cp_kv_cache_interleave_size: int = 1
     """Interleave size of kv_cache storage while using DCP.
     Store interleave_size tokens on dcp_rank i, then store next
@@ -401,13 +520,17 @@ class ParallelConfig:
     Explicit settings take priority.
     """
 
+    # [_allow_auto_resolve_cp_interleave_size] 内部标志：当用户未显式传参时，是否允许 NIXL 传输层自动推导最优交错粒度。
     _allow_auto_resolve_cp_interleave_size: bool = True
     """Whether NIXL may select the interleave size automatically."""
 
+    # -------------------- 8. 内部进程索引与故障容错（Fault Tolerance） --------------------
+    # [data_parallel_index] 内部派生字段：值等于 data_parallel_rank，但不参与通信组构建（稠密模型下不被重置）。
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
     and not overridden for dense models."""
 
+    # [_api_process_count] 在线服务多 API Server 进程水平扩展（--api-server-count）内部字段：API 进程总数。
     _api_process_count: int = Field(default=1, gt=0)
     """
     The number of API processes initialized.
@@ -417,6 +540,7 @@ class ParallelConfig:
         should only be set by API server scale-out.
     """
 
+    # [_api_process_rank] 内部字段：当前 API Server 进程的序号（在后端 EngineCore 子进程中设为 -1）。
     _api_process_rank: int = Field(default=0, ge=-1)
     """
     The rank of this API process, or `-1` for engine core processes
@@ -427,11 +551,13 @@ class ParallelConfig:
         should only be set by API server scale-out.
     """
 
+    # [enable_fault_tolerance] 是否启用故障容错恢复（默认 False），如某个 DP EngineCore 异常崩溃时自动缩容隔离故障副本。
     enable_fault_tolerance: bool = False
     """Enable fault tolerance for detailed error recovery,
     such as scaling down fault DPEngineCore.
     """
 
+    # [fault_tolerance_config] 故障检测与恢复的详细子配置对象。
     fault_tolerance_config: FaultToleranceConfig = Field(
         default_factory=FaultToleranceConfig
     )

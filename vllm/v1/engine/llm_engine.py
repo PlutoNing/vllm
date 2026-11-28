@@ -47,7 +47,7 @@ _R = TypeVar("_R", default=Any)
 
 class LLMEngine:
     """Legacy LLMEngine for backwards compatibility."""
-
+    # 创建完 config 后，进入这里开始正式创建 engine
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -173,14 +173,14 @@ class LLMEngine:
         """Creates an LLM engine from the engine arguments."""
 
         # Create the engine configs.
-        vllm_config = engine_args.create_engine_config(usage_context)
+        vllm_config = engine_args.create_engine_config(usage_context) #cpu后端时是vllm.v1.executor.uniproc_executor.UniProcExecutor
         executor_class = Executor.get_class(vllm_config)
 
         if envs.VLLM_ENABLE_V1_MULTIPROCESSING:
             logger.debug("Enabling multiprocessing for LLMEngine.")
             enable_multiprocessing = True
 
-        # Create the LLMEngine.
+        # Create the LLMEngine. 正式开始初始化LLMEngine
         return cls(
             vllm_config=vllm_config,
             executor_class=executor_class,

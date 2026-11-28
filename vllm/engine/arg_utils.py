@@ -2547,7 +2547,42 @@ class EngineArgs:
             )
         mamba_config.validate_ssu_algorithm()
 
-        # Kernel config overrides
+        # =====================================================================
+        # Kernel config overrides（底层算子选择与预热配置：KernelConfig，定义于 vllm/config/kernel.py）
+        #
+        # 1. kernel_config 是什么：
+        #    它是 vLLM 统一管理“底层计算算子（Kernel）实现后端选择、自定义 IR 算子分派优先级、
+        #    以及引擎启动阶段算子编译预热 / 自动调优（Warmup / Autotune）”的配置对象。
+        #    运行时作用链路：
+        #    - Worker 初始化时：调用 `kernel_config.ir_op_priority.set_default()` 安装融合算子分派顺序；
+        #    - 模型层构建时：Linear 层、MoE 专家层、DSA 稀疏索引层读取各自的 backend 选择底层算子库；
+        #    - 启动预热时：`vllm/model_executor/warmup/kernel_warmup.py` 根据 warmup/autotune 开关提前编译或寻优；
+        #    - 图编译缓存：影响计算图结构的字段参与 `VllmConfig.compute_hash()`，防止混用 torch.compile 缓存。
+        #
+        # 2. KernelConfig 全部参数详解：
+        #    - ir_op_priority (IrOpPriorityConfig)：vLLM 自定义 IR 算子在前向分派时的后端优先级列表，
+        #      当前包含 `rms_norm`、`fused_add_rms_norm`、`gelu_and_mul_sparse` 三个算子（如 ["flashinfer", "native"]），
+        #      平台默认回退链会在 VllmConfig.__post_init__ 中自动追加到末尾。
+        #    - enable_flashinfer_autotune (bool | None)：启动预热时是否运行 FlashInfer 自动调优（实测不同
+        #      Kernel Tile 配置选最快实现）；默认 None 会在后续按 optimization_level (-O 等级) 自动赋值。
+        #    - enable_cutedsl_warmup (bool，默认 True)：兼容保留项，是否运行旧版注册的 CuTeDSL 算子预热。
+        #    - enable_jit_warmup (bool，默认 True)：启动预热阶段是否提前触发各类 JIT 算子（DeepGEMM、
+        #      FlashAttention、MLA 等）编译，避免线上第一条请求遭遇数秒的即时编译冷启动延迟毛刺。
+        #    - moe_backend (MoEBackend，默认 "auto")：MoE 混合专家层计算算子后端（"auto" 自动按硬件与量化
+        #      格式选最优；可选 "triton", "batched_triton", "deep_gemm", "cutlass", "flashinfer_*",
+        #      "marlin", AMD "aiter" 等）。
+        #    - sparse_indexer_topk_backend (SparseIndexerTopkBackend，默认 "auto")：DeepSeek DSA 等稀疏
+        #      注意力在 Decode 阶段执行索引器 Top-K 筛选的算子后端（"auto", "deep_select", "cooperative",
+        #      "persistent", "per_row", "flashinfer", "torch"）。
+        #    - linear_backend (LinearBackend，默认 "auto")：普通线性层（GEMM）算子后端（"auto" 自动选择；
+        #      可选 "cutlass", "flashinfer_*", "marlin", "triton", "deep_gemm", "torch", "fbgemm", "xpu" 等）。
+        #    - linear_backend_per_quant (dict[str, LinearBackend] | None，默认 None)：按具体线性层量化方案名
+        #      （如 {"nvfp4_w4a16": "humming"}）覆盖算子后端，优先级高于全局 linear_backend。
+        #
+        # 3. 下面这段 overrides 代码的作用：
+        #    用户既可通过 `--kernel-config '{...}'` 传聚合配置，也可通过 `--moe-backend` 等顶层快捷参数指定；
+        #    此处深拷贝一份 `self.kernel_config`，再将顶层快捷参数合并进去（重复冲突指定则报错防歧义）。
+        # =====================================================================
         kernel_config = copy.deepcopy(self.kernel_config)
         if self.enable_flashinfer_autotune is not None:
             if kernel_config.enable_flashinfer_autotune is not None:
@@ -2611,7 +2646,47 @@ class EngineArgs:
             compilation_config.max_cudagraph_capture_size = (
                 self.max_cudagraph_capture_size
             )
-
+        # =====================================================================
+        # offload_config（模型权重参数 CPU 卸载配置：OffloadConfig，定义于 vllm/config/offload.py，
+        # 运行期实现位于 vllm/model_executor/offloader/）
+        #
+        # 1. offload_config 是什么（注意与 CacheConfig.kv_offloading_size 区分）：
+        #    - CacheConfig.kv_offloading_size 卸载的是请求运行期动态生成的 KV Cache；
+        #    - offload_config 卸载的是静态的“模型权重参数（Model Weights）”。当单卡 GPU 显存装不下
+        #      完整模型权重，或希望把部分权重挪到宿主机内存（CPU RAM）以腾出显存给 KV Cache 时使用。
+        #    - Worker 的 ModelRunner 初始化时会调用 `set_offloader(create_offloader(offload_config))`，
+        #      在构建模型层（make_layers）时包装目标模块参数。因 Prefetch 模式会在图中插入同步自定义算子，
+        #      全部字段均参与 `VllmConfig.compute_hash()` 编译缓存哈希计算。
+        #
+        # 2. OffloadConfig 全部参数详解：
+        #    - offload_backend ("auto" | "uva" | "prefetch"，默认 "auto")：
+        #      选择权重卸载后端：
+        #      * "auto"：按子配置是否非默认自动选择（若 offload_group_size > 0 选 "prefetch"；
+        #        否则若 cpu_offload_gb > 0 选 "uva"；都没配则用零开销的 NoopOffloader 不做任何卸载）；
+        #      * "uva"：基于 CUDA 统一虚拟寻址（Unified Virtual Addressing）的零拷贝直读卸载；
+        #      * "prefetch"：按层分组 + 异步 H2D 内存拷贝流水线预取卸载。
+        #
+        #    - uva (UVAOffloadConfig) —— UVA 零拷贝卸载模式参数：
+        #      原理：将权重搬到 CPU 锁页内存（Pinned Memory），并在 GPU 侧创建直指该主机内存的虚拟视图，
+        #      前向时 GPU Kernel 直接跨 PCIe / NVLink-C2C 按需读取，无需改写计算图，但受限于互连带宽。
+        #      * cpu_offload_gb (float，默认 0)：每张 GPU 向 CPU 卸载的最大权重容量（GiB）。默认 0 关闭；
+        #        例如 24GB 显卡设 10，相当于虚拟扩容到 34GB 显存以加载原本放不下的大模型。
+        #      * cpu_offload_params (set[str]，默认空集合)：按参数名完整路径段（Segment）精确筛选只卸载哪些权重
+        #        （如传 {"experts"} 或 {"experts.w2_weight"} 可只卸载稀疏激活的 MoE 专家，把高频 Attention 留卡上；
+        #        若为空集合，则按顺序无差别卸载参数直至达到 cpu_offload_gb 上限）。
+        #
+        #    - prefetch (PrefetchOffloadConfig) —— 分组异步预取卸载模式参数：
+        #      原理：对 Decoder 层做周期分组，被卸载层权重驻留 CPU 锁页内存，GPU 上仅预留小块循环复用的静态缓冲槽
+        #      （StaticBufferPool）。前向算前面常驻层时，独立拷贝 CUDA Stream 提前异步 DMA (H2D) 预取后续被卸载层权重，
+        #      通过 CUDA Event 与 torch.compile / CUDA Graph 协同同步，用计算时间掩盖 PCIe 传输延迟。
+        #      * offload_group_size (int，默认 0)：每连续多少个 Decoder 层分为一组（默认 0 表示关闭预取卸载）。
+        #      * offload_num_in_group (int，默认 1)：每组末尾卸载几层到 CPU（须 <= offload_group_size；
+        #        例如 group_size=8, num_in_group=2 会卸载第 6,7, 14,15, 22,23... 层，其余 6/8 层留 GPU 掩盖拷贝）。
+        #      * offload_prefetch_step (int，默认 1)：提前多少层发起异步 H2D 预取。调大可掩盖更多传输延迟，
+        #        但会在 GPU StaticBufferPool 中多占用相应的缓冲槽显存。
+        #      * offload_params (set[str]，默认空集合)：按参数路径段筛选被卸载层内要卸载的特定权重（如只卸载
+        #        "w13_weight" 而保留小体积的 "w13_weight_scale" 在 GPU；为空则卸载该层的全部参数）。
+        # =====================================================================
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,
             uva=UVAOffloadConfig(

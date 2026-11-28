@@ -123,25 +123,50 @@ AttnTypeStr = Literal[
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class ModelConfig:
     """Configuration for the model."""
+    # =========================================================================
+    # ModelConfig 核心职责概述：
+    # 负责解析和保存与“模型本身语义与结构”相关的一切配置，在 __post_init__ 中完成：
+    # 1. 模型路径重定向、远端版本（revision）锁定、拉取并解析 HuggingFace `config.json`；
+    # 2. 在模型注册表（ModelRegistry）中匹配具体架构实现类（vLLM 原生或 Transformers 回退），
+    #    并确定运行器模式（generate 生成 / pooling 嵌入重排 / draft 草稿）；
+    # 3. 推导校验计算精度（dtype）、权重量化（quantization）以及最大上下文长度（max_model_len）；
+    # 4. 控制执行模式（enforce_eager / Sleep Mode / CuMemAllocator）、采样与 Logprobs 行为；
+    # 5. 自动组装池化（PoolerConfig）与多模态（MultiModalConfig）子配置。
+    # =========================================================================
 
+    # -------------------- 1. 模型标识、任务运行器与分词器 --------------------
+    # [model] HuggingFace 模型仓库 ID（如 "Qwen/Qwen3-0.6B"）或本地模型目录路径。
+    # 当未显式指定 served_model_name 时，也作为对外 API 和监控指标 model_name 标签的默认名称。
     model: str = "Qwen/Qwen3-0.6B"
     """Name or path of the Hugging Face model to use. It is also used as the
     content for `model_name` tag in metrics output when `served_model_name` is
     not specified."""
+    # [model_weights] 远端对象存储（如 RunAI S3/GS）的原始模型权重 URI。
+    # 当权重被下载到本地缓存目录后，`model` 指向本地路径，而此处保留原始 URI 供权重加载器识别。
     model_weights: str = ""
     """Original model weights path. Used when the model is pulled from object
     storage (e.g., RunAI) to preserve the original URI while `model` points to
     the local directory."""
+    # [runner] 模型运行器类型：
+    # "auto"（按模型架构自动推导）、"generate"（自回归文本生成）、"pooling"（Embedding/Rerank/分类）、"draft"（投机解码草稿）。
+    # 每个 vLLM 实例只能以单一 runner 类型启动。
     runner: RunnerOption = "auto"
     """The type of model runner to use. Each vLLM instance only supports one
     model runner, even if the same model can be used for multiple types."""
+    # [convert] 模型结构适配器转换选项（"auto" / "none" / "embed" / "classify"）。
+    # 常用于将原本只有 CausalLM 生成头的底座模型改造适配为向量嵌入（embed）或序列分类（classify）模型。
     convert: ConvertOption = "auto"
     """Convert the model using adapters defined in
     [vllm.model_executor.models.adapters][]. The most common use case is to
     adapt a text generation model to be used for pooling tasks."""
+    # [tokenizer] 分词器仓库名或本地路径；默认 None 时在 __post_init__ 中自动沿用 `model` 的值。
     tokenizer: str = None  # type: ignore[assignment]
     """Name or path of the Hugging Face tokenizer to use. If unspecified, model
     name or path will be used."""
+    # [tokenizer_mode] 分词器后端及对话模板编码模式：
+    # - "auto"（默认）：根据模型架构自动选择（如 Mistral 优先用 mistral_common，DeepSeek/Kimi 选专属模式，其余走 "hf"）；
+    # - "hf"：使用 HuggingFace Fast Tokenizer（Rust 实现）；"slow"：强制使用 Python 慢速分词器；
+    # - "mistral" / "deepseek_v32" / "deepseek_v4" / "kimi_k3" / "cohere"：启用各家族定制的分词或非 Jinja 模板渲染器。
     tokenizer_mode: TokenizerMode | str = "auto"
     """Tokenizer mode:
 
@@ -164,9 +189,15 @@ class ModelConfig:
     [fastokens](https://github.com/crusoecloud/fastokens) implementation, set
     `VLLM_USE_FASTOKENS=1` instead — that override applies to any mode that
     loads an HF fast tokenizer (`hf`, `deepseek_v32`, `deepseek_v4`, …)."""
+    # [trust_remote_code] 加载 HuggingFace 模型配置、模型结构代码和分词器时，是否信任并允许执行仓库自带的远程自定义 Python 代码。
     trust_remote_code: bool = False
     """Trust remote code (e.g., from HuggingFace) when downloading the model
     and tokenizer."""
+
+    # -------------------- 2. 精度、随机种子、HF 配置与版本管理 --------------------
+    # [dtype] 模型权重与前向激活值的计算精度：
+    # - "auto"（默认）：读取模型 config.json 的 torch_dtype，FP32/FP16 模型默认用 FP16，BF16 模型用 BF16；
+    # - 也可显式指定 "half"/"float16"、"bfloat16"、"float"/"float32"（__post_init__ 后会统一转为 torch.dtype）。
     dtype: ModelDType | torch.dtype = "auto"
     """Data type for model weights and activations:
 
@@ -177,41 +208,58 @@ class ModelConfig:
     - "bfloat16" for a balance between precision and range.
     - "float" is shorthand for FP32 precision.
     - "float32" for FP32 precision."""
+    # [seed] 全局随机种子（默认 0）。
+    # 在张量并行（TP > 1）下至关重要：所有 TP Worker 必须对齐随机种子，否则同一步采样出不同 Token 会导致分布式状态不一致崩溃。
     seed: int = 0
     """Random seed for reproducibility.
 
     We must set the global seed because otherwise,
     different tensor parallel workers would sample different tokens,
     leading to inconsistent results."""
+    # [hf_config] 内部解析生成：加载并应用 hf_overrides 覆盖后的完整 HuggingFace PretrainedConfig 对象。
     hf_config: PretrainedConfig = field(init=False)
     """The Hugging Face config of the model."""
+    # [hf_text_config] 内部解析生成：语言主干网络（Text Backbone）的 HF 配置（纯文本模型等于 hf_config；多模态模型为其中的 text_config）。
     hf_text_config: PretrainedConfig = field(init=False)
     """The Hugging Face config of the text model (same as hf_config for text models)."""
+    # [word_embeddings_untied_by_checkpoint] 内部标记：当配置声明 tie_word_embeddings=True 但权重文件内实际存有独立 lm_head 时置 True。
     word_embeddings_untied_by_checkpoint: bool = field(default=False, init=False)
     """Whether `tie_word_embeddings` was overridden to `False` because the checkpoint
     contains an `lm_head` of its own. The two may still turn out to be identical, in
     which case they are re-tied once the weights have been loaded."""
+    # [hf_config_path] 单独指定 HuggingFace config.json 的目录或仓库路径；默认 None 时使用 `model` 路径。
     hf_config_path: str | None = None
     """Name or path of the Hugging Face config to use. If unspecified, model
     name or path will be used."""
+    # [allowed_local_media_path] 多模态服务安全控制：允许在线请求读取服务端本地磁盘图片/视频的根目录白名单（默认为空禁止读取，防越权读文件）。
     allowed_local_media_path: str = ""
     """Allowing API requests to read local images or videos from directories
     specified by the server file system. This is a security risk. Should only
     be enabled in trusted environments."""
+    # [allowed_media_domains] 多模态服务安全控制：允许拉取外部媒体 URL 的域名白名单（默认 None 不限制；生产环境建议配置以防 SSRF 攻击）。
     allowed_media_domains: list[str] | None = None
     """If set, only media URLs that belong to this domain can be used for
     multi-modal inputs. """
+    # [revision] 指定 HuggingFace 模型权重的版本（分支名、Tag 或 Commit SHA）。
     revision: str | None = None
     """The specific model version to use. It can be a branch name, a tag name,
     or a commit id. If unspecified, will use the default version."""
+    # [code_revision] 指定 HuggingFace Hub 上远程模型 Python 代码的版本（分支名、Tag 或 Commit SHA）。
     code_revision: str | None = None
     """The specific revision to use for the model code on the Hugging Face Hub.
     It can be a branch name, a tag name, or a commit id. If unspecified, will
     use the default version."""
+    # [tokenizer_revision] 指定 HuggingFace 分词器的版本；未指定时默认跟随 `revision`。
     tokenizer_revision: str | None = None
     """The specific revision to use for the tokenizer on the Hugging Face Hub.
     It can be a branch name, a tag name, or a commit id. If unspecified, will
     use the default version."""
+
+    # -------------------- 3. 上下文长度、权重量化与即时执行模式 --------------------
+    # [max_model_len] 模型支持的最大序列总长度（Prompt Token 数 + 生成 Output Token 数）。
+    # - 默认 None：自动从模型 config.json（如 max_position_embeddings）推导；
+    # - 设为 -1（或 CLI 传 'auto'）：在模型自身上限内，根据当前 GPU 剩余显存自动测算能容纳的最大上下文长度；
+    # - 显存紧张或 CPU 调试时（如设 512/2048），调小该值可大幅降低 KV Cache 最低块需求并加快启动校验。
     max_model_len: int = Field(default=None, ge=-1)  # type: ignore[assignment]
     """Model context length (prompt and output). If unspecified, will be
     automatically derived from the model config.
@@ -225,20 +273,28 @@ class ModelConfig:
     - -1 or 'auto' -> Automatically choose the maximum model length that fits in
       GPU memory. This will use the model's maximum context length if it fits,
       otherwise it will find the largest length that can be accommodated."""
+    # [spec_target_max_model_len] 投机解码（Speculative Decoding）专用：记录主目标模型的最大长度以约束草稿模型。
     spec_target_max_model_len: int | None = None
     """Specify the maximum length for spec decoding draft models."""
+    # [quantization] 权重量化方法名称（如 "awq", "gptq", "fp8", "compressed-tensors", "gguf" 等）。
+    # 默认 None 时会先检查模型 config.json 中是否自带 `quantization_config`，若无则按非量化模型以 `dtype` 加载。
     quantization: QuantizationMethods | str | None = None
     """Method used to quantize the weights. If `None`, we first check the
     `quantization_config` attribute in the model config file. If that is
     `None`, we assume the model weights are not quantized and use `dtype` to
     determine the data type of the weights."""
+    # [quantization_config] 细粒度在线量化配置字典或对象，支持按 linear / moe 层类型及忽略列表定制量化规则。
     quantization_config: dict[str, Any] | QuantizationConfigArgs | None = None
     """User-facing quantization configuration. Carries per-layer-kind specs
     (linear, moe) and ignore patterns; see :class:`QuantizationConfigArgs`.
     Auto-populated from the matching online shorthand when `quantization` is
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
+    # [allow_deprecated_quantization] 是否允许强制使用已被标记为废弃的旧版量化方案。
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
+    # [enforce_eager] 是否强制使用 PyTorch Eager 逐算子即时执行模式（默认 False）。
+    # 设为 True 时会同时禁用 `torch.compile` 图编译和 CUDA Graph 捕获（等价于 `-cc.mode=none -cc.cudagraph_mode=none`）：
+    # 冷启动最快、节省 Graph 显存、最适合源码单步断点调试；但线上服务关闭它会损失可观的 Decode 吞吐与延迟表现。
     enforce_eager: bool = False
     """Whether to always use eager-mode PyTorch. If True, we will disable CUDA
     graph and always execute the model in eager mode. If False, we will use
@@ -247,15 +303,22 @@ class ModelConfig:
 
     NOTE: This disables both `torch.compile` and CUDA graphs, and is
     equivalent to setting `-cc.mode=none -cc.cudagraph_mode=none`."""
+
+    # -------------------- 4. 采样输出、Logprobs、注意力开关与输入扩展 --------------------
+    # [enable_return_routed_experts] MoE 模型下是否在推理结果中返回每个 Token 命中的专家路由 ID（常用于路由分析或 RL 训练对齐）。
     enable_return_routed_experts: bool = False
     """Whether to return routed experts."""
+    # [return_sampling_mask] 是否返回每步采样经过 Top-K/Top-P 等过滤后的候选词支撑集掩码。
     return_sampling_mask: bool = False
     """Whether to return the post-processing token support for each sample."""
+    # [max_logprobs] 单条请求在 SamplingParams.logprobs 中允许索取的最大 Top-K 对数概率个数（默认 20，对齐 OpenAI 标准；-1 表示不限但易 OOM）。
     max_logprobs: int = Field(default=20, ge=-1)
     """Maximum number of log probabilities to return when `logprobs` is
     specified in `SamplingParams`. The default value comes the default for the
     OpenAI Chat Completions API. -1 means no cap, i.e. all (output_length *
     vocab_size) logprobs are allowed to be returned and it may cause OOM."""
+    # [logprobs_mode] 返回的 logprobs / prompt_logprobs 口径：
+    # "raw_logprobs"（默认，未经过温度/Top-K/惩罚项处理的原始模型概率）、"processed_logprobs"（经全部采样处理器变换后的概率）及对应的 logits 模式。
     logprobs_mode: LogprobsMode = "raw_logprobs"
     """Indicates the content returned in the logprobs and prompt_logprobs.
     Supported mode:
@@ -266,21 +329,26 @@ class ModelConfig:
     Note: for prompt_logprobs, processed_* and raw_* yield identical results
     because prompt tokens do not go through sampling processors.
     """
+    # [use_fp64_gumbel] 采样 Gumbel-Max 随机噪声是否改用 FP64 双精度（默认 False 用 FP32）。开启可避免极低概率长尾截断，但显著降低 GPU 采样速度。
     use_fp64_gumbel: bool = False
     """Whether to use FP64 (instead of FP32) random noise for Gumbel-max and
     equivalent exponential-race sampling. FP64 preserves lower-tail sampling
     events that fp32 uniform/exponential draws can truncate, at the cost of
     significantly lower throughput on most GPUs."""
+    # [enable_trace_replay] 调试与 RL Rollout 重放专用：允许请求指定预设的 `trace_decode_token_ids` 强制按给定轨迹解码并输出真实模型 logprobs。
     enable_trace_replay: bool = False
     """Whether to allow requests to set
     `SamplingParams.trace_decode_token_ids`, which forces decoding to follow a
     predetermined token sequence while still computing real logprobs. Reserved
     for debugging and RL workflows: enabling it reserves a per-request trace
     buffer, so it is off by default."""
+    # [disable_sliding_window] 是否强制关闭模型的滑动窗口注意力机制（设为 True 时模型上下文将被截断限制在窗口长度内）。
     disable_sliding_window: bool = False
     """Whether to disable sliding window. If True, we will disable the sliding
     window functionality of the model, capping to sliding window size. If the
     model does not support sliding window, this argument is ignored."""
+    # [disable_cascade_attn] 是否禁用 V1 级联注意力（Cascade Attention，将多请求共享公共长前缀与各自后缀拆算再按 LSE 归并）。
+    # 为防止极端情况下的数值精度细微偏差，默认设为 True（关闭）；显式设为 False 后会在启发式评估有收益时启用。
     disable_cascade_attn: bool = True
     """Disable cascade attention for V1. While cascade attention does not
     change the mathematical correctness, disabling it could be useful for
@@ -288,16 +356,21 @@ class ModelConfig:
     must opt in to cascade attention by setting this to False. Even when this
     is set to False, cascade attention will only be used when the heuristic
     tells that it's beneficial."""
+    # [skip_tokenizer_init] 是否跳过分词器与反分词器初始化（默认 False）。开启后输入只接受 `prompt_token_ids`，输出只返回 Token ID。
     skip_tokenizer_init: bool = False
     """Skip initialization of tokenizer and detokenizer. Expects valid
     `prompt_token_ids` and `None` for prompt from the input. The generated
     output will contain token ids."""
+    # [enable_prompt_embeds] 是否允许直接传入连续向量 `prompt_embeds` 作为模型输入（默认 False；形状错误可能导致引擎崩溃，仅限可信调用方开启）。
     enable_prompt_embeds: bool = False
     """If `True`, enables passing text embeddings as inputs via the
     `prompt_embeds` key.
 
     WARNING: The vLLM engine may crash if incorrect shape of embeddings is passed.
     Only enable this flag for trusted users!"""
+
+    # -------------------- 5. 服务命名、配置覆盖、休眠模式（Sleep Mode）与插件扩展 --------------------
+    # [served_model_name] 在线 API 服务对外响应的模型名（支持传单个字符串或别名列表，未设时默认等于 `model`）。
     served_model_name: str | list[str] | None = None
     """The model name(s) used in the API. If multiple names are provided, the
     server will respond to any of the provided names. The model name in the
@@ -306,6 +379,7 @@ class ModelConfig:
     that this name(s) will also be used in `model_name` tag content of
     prometheus metrics, if multiple names provided, metrics tag will take the
     first one."""
+    # [config_format] 模型配置文件解析格式："auto"（默认自动探测）、标准 HuggingFace "hf" 或 Mistral 原生 "mistral"。
     config_format: str | ConfigFormat = "auto"
     """The format of the model config to load:
 
@@ -313,13 +387,16 @@ class ModelConfig:
       to load in mistral format.
     - "hf" will load the config in hf format.
     - "mistral" will load the config in mistral format."""
+    # [hf_token] 访问 HuggingFace 私有或受限（Gated）模型仓库时的 Bearer Token；设为 True 时读取本地 `hf auth login` 缓存令牌。
     hf_token: bool | str | None = None
     """The token to use as HTTP bearer authorization for remote files . If
     `True`, will use the token generated when running `hf auth login`
     (stored in `~/.cache/huggingface/token`)."""
+    # [hf_overrides] 字典或回调函数，用于在加载 hf_config 时动态覆写其中的配置项（如调整 rope_scaling、num_hidden_layers 等）。
     hf_overrides: HfOverrides = field(default_factory=dict)
     """If a dictionary, contains arguments to be forwarded to the Hugging Face
     config. If a callable, it is called to update the HuggingFace config."""
+    # [model_class_overrides] 调试开发专用：在运行时将指定架构名重定向注册到自定义的 `"模块:类名"` 模型实现。
     model_class_overrides: dict[str, str] = field(default_factory=dict)
     """Override the model class used for one or more architectures, mapping the
     architecture name to a `"module:class"` target (the same format accepted by
@@ -327,6 +404,8 @@ class ModelConfig:
     e.g. `{"GlmMoeDsaForCausalLM":
     "vllm.models.deepseek_v32.nvidia.model:DeepseekV32ForCausalLM"}`. This
     argument is for development and debugging purposes only."""
+    # [generation_config] 默认采样配置文件加载策略："auto"（加载模型目录下的 generation_config.json）、
+    # "vllm"（不加载模型自带配置，纯用 vLLM 默认值）或自定义目录路径。
     generation_config: str = "auto"
     """The folder path to the generation config. Defaults to `"auto"`, the
     generation config will be loaded from model path. If set to `"vllm"`, no
@@ -334,23 +413,29 @@ class ModelConfig:
     path, the generation config will be loaded from the specified folder path.
     If `max_new_tokens` is specified in generation config, then it sets a
     server-wide limit on the number of output tokens for all requests."""
+    # [override_generation_config] 字典形式的全局默认生成参数覆盖（如 `{"temperature": 0.5}`）。
     override_generation_config: dict[str, Any] = field(default_factory=dict)
     """Overrides or sets generation config. e.g. `{"temperature": 0.5}`. If
     used with `--generation-config auto`, the override parameters will be
     merged with the default config from the model. If used with
     `--generation-config vllm`, only the override parameters are used."""
+    # [enable_sleep_mode] 是否启用引擎休眠模式（Sleep Mode，仅支持 CUDA/ROCm，默认 False）。
+    # 常用于 RLHF 训推共卡场景：休眠时利用虚拟内存映射解绑物理显存（释放权重与 KV Cache 显存），唤醒时毫秒/秒级原地恢复。
     enable_sleep_mode: bool = False
     """Enable sleep mode for the engine (only cuda and
     hip platforms are supported)."""
+    # [sleep_mode_backend] 休眠模式的底层显存释放与恢复机制，默认 "cumem"（基于内置 CuMemAllocator）。
     sleep_mode_backend: str = "cumem"
     """Mechanism used to free and restore GPU state for sleep mode. ``"cumem"``
     (default) uses the built-in ``CuMemAllocator`` and is behavior-compatible
     with prior releases. Additional backends (CUDA checkpoint, CRIU, durable
     snapshot) may be registered in-tree or by plugins (RFC #34303)."""
+    # [enable_nccl_comm_suspend] 实验性开关：休眠模式下是否同时挂起并释放 NCCL 通信器占用的显存（ncclCommSuspend/Resume）。
     enable_nccl_comm_suspend: bool = False
     """Enable releasing NCCL communicator memory during sleep mode
     (``ncclCommSuspend``/``ncclCommResume``). Experimental; when disabled
     (the default) sleep still releases weights/KV-cache memory as before."""
+    # [enable_cumem_allocator] 是否启用基于 CUDA Driver cuMem API 的自定义虚拟显存分配器（开启 Sleep Mode 时会自动启用）。
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.
@@ -358,6 +443,8 @@ class ModelConfig:
     Sleep mode automatically enables this allocator. Only cuda and hip
     platforms are supported.
     """
+    # [model_impl] 模型结构代码实现后端：
+    # "auto"（优先用 vLLM 原生高性能模型实现，若无则自动回退到 HuggingFace Transformers 通用实现）、"vllm"、"transformers"、"terratorch"。
     model_impl: str | ModelImpl = "auto"
     """Which implementation of the model to use:
 
@@ -367,11 +454,15 @@ class ModelConfig:
     - "transformers" will use the Transformers model implementation.
     - "terratorch" will use the TerraTorch model implementation.
     """
+    # [logits_processors] 启动时全局注册的自定义 LogitsProcessor 类或导入路径列表，用于在每步采样前定制修改 logits。
     logits_processors: list[str | type[LogitsProcessor]] | None = None
     """One or more logits processors' fully-qualified class names or class
     definitions"""
+    # [io_processor_plugin] 启动时加载的自定义输入/输出处理器插件名。
     io_processor_plugin: str | None = None
     """IOProcessor plugin name to load at model startup"""
+    # [renderer_num_workers] 在线服务（vllm serve）异步 Renderer 线程池的工作线程数（默认 1）。
+    # 用于并发处理多请求的 Chat 模板渲染、分词与多模态预处理（离线同步 LLM 接口不使用该线程池）。
     renderer_num_workers: int = 1
     """Number of worker threads in the renderer thread pool. The pool is
     consumed by the async renderer path (e.g. the OpenAI-compatible API
@@ -383,15 +474,32 @@ class ModelConfig:
     processes prompts (including multimodal preprocessing) serially, so
     this setting has no effect there."""
 
+    # -------------------- 6. 池化（Pooler）与多模态（MultiModal）子配置及初始化参数 --------------------
     # Pooler config
+    # [pooler_config] 池化模型专用子配置（runner="pooling" 时控制序列池化方式、归一化与激活函数等）。
     pooler_config: PoolerConfig | None = None
     """Pooler config which controls the behaviour of output pooling in pooling
     models."""
 
     # Multimodal config and init vars
+    # [multimodal_config] 多模态模型专用子配置对象；当模型支持多模态时，在 __post_init__ 中由下方的一组 InitVar 参数组装生成。
     multimodal_config: MultiModalConfig | None = None
     """Configuration for multimodal model. If `None`, this will be inferred
     from the architecture of `self.model`."""
+    # 以下 InitVar 参数本身不直接挂在 ModelConfig 实例属性上，仅作为构造入参在 __post_init__ 中透传构建 `MultiModalConfig`：
+    # - language_model_only：强制多模态模型只接受纯文本输入（将所有模态上限置 0，跳过视觉模块）；
+    # - limit_mm_per_prompt：限制单条 Prompt 允许携带的各模态媒体数量与分辨率（如 `{"image": 16, "video": 2}`）；
+    # - enable_mm_embeds：允许直接传入预计算好的多模态特征张量（`*_embeds`）；
+    # - media_io_kwargs / mm_processor_kwargs：透传给媒体加载解码器（如视频抽帧数）和 HF AutoProcessor 的额外参数；
+    # - mm_processor_cache_gb / mm_processor_cache_type / mm_hasher_algorithm / mm_shm_cache_max_object_size_mb：
+    #   多模态预处理结果缓存的容量（默认 4 GiB）、存储类型（"lru" 进程内缓存或 "shm" 共享内存）、输入哈希算法及单对象上限；
+    # - mm_encoder_only / mm_encoder_tp_mode：EPD 分离部署中的纯编码器实例开关，以及视觉编码器 TP 策略（"weights" 切权重 / "data" 切批次数据）；
+    # - mm_encoder_attn_backend / mm_encoder_attn_dtype / mm_encoder_fp8_scale_*：ViT 视觉注意力算子后端覆盖与 FP8 量化缩放因子标定配置；
+    # - interleave_mm_strings：string 内容格式下开启图文完全交错支持；
+    # - skip_mm_profiling：启动时跳过多模态视觉峰值显存压测以加快冷启动（需用户自行保证显存余量）；
+    # - video_pruning_rate / video_pruning_method：视频视觉 Token 剪枝比例与算法（"evs" / "vidcom2"）；
+    # - mm_tensor_ipc / mm_ipc_gpu_memory_gb：多模态张量跨进程 IPC 方式（"direct_rpc" / "torch_shm"）及前端 GPU 视频解码预留显存预算；
+    # - mm_device_do_normalize / mm_processor_device：将图像归一化下沉到加速卡执行以省 CPU，以及指定预处理器运行设备（"cpu" 或加速卡）。
     language_model_only: InitVar[bool] = False
     limit_mm_per_prompt: InitVar[dict[str, int | dict[str, int]] | None] = None
     enable_mm_embeds: InitVar[bool | None] = None

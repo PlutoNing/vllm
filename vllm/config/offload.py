@@ -19,7 +19,9 @@ class UVAOffloadConfig:
     Uses zero-copy access from CPU-pinned memory. Simple but requires
     fast CPU-GPU interconnect.
     """
+    # UVA 零拷贝卸载子配置：将权重移至 CPU 锁页内存并映射为 GPU 虚拟视图，前向时 GPU 经 PCIe/C2C 直接按需读取。
 
+    # [cpu_offload_gb] 每张 GPU 向宿主机 CPU 内存卸载的模型权重容量上限（GiB，默认 0 表示关闭）。
     cpu_offload_gb: float = Field(default=0, ge=0)
     """The space in GiB to offload to CPU, per GPU. Default is 0, which means
     no offloading. Intuitively, this argument can be seen as a virtual way to
@@ -31,6 +33,7 @@ class UVAOffloadConfig:
     This uses UVA (Unified Virtual Addressing) for zero-copy access.
     """
 
+    # [cpu_offload_params] 按参数路径段（Segment）精确筛选仅卸载哪些权重（如 {"experts"}）；空集合表示不挑参数顺序卸载至上限。
     cpu_offload_params: set[str] = Field(default_factory=set)
     """The set of parameter name segments to target for CPU offloading.
     Unmatched parameters are not offloaded. If this set is empty, parameters
@@ -50,7 +53,9 @@ class PrefetchOffloadConfig:
 
     Groups layers and uses async H2D prefetch to hide transfer latency.
     """
+    # 分组异步预取卸载子配置：按层分组将末尾若干层放 CPU，利用 GPU 循环静态缓冲池 + 异步拷贝流在计算前向的同时提前预取后续层。
 
+    # [offload_group_size] 每多少个连续 Decoder 层划分为一组（默认 0 表示关闭预取卸载）。
     offload_group_size: int = Field(default=0, ge=0)
     """Group every N layers together. Offload last `offload_num_in_group`
     layers of each group. Default is 0 (disabled).
@@ -59,14 +64,17 @@ class PrefetchOffloadConfig:
     latency.
     """
 
+    # [offload_num_in_group] 每个层组中将末尾几层卸载到 CPU（默认 1，须 <= offload_group_size）。
     offload_num_in_group: int = Field(default=1, ge=1)
     """Number of layers to offload per group.
     Must be <= offload_group_size. Default is 1."""
 
+    # [offload_prefetch_step] 提前多少层发起异步 H2D 权重预取（默认 1；越大越能掩盖传输延迟，但多占 GPU 预取缓冲显存）。
     offload_prefetch_step: int = Field(default=1, ge=0)
     """Number of layers to prefetch ahead.
     Higher values hide more latency but use more GPU memory. Default is 1."""
 
+    # [offload_params] 按参数路径段筛选被卸载层内要卸载的参数子集；为空集合时卸载该被卸载层的全部参数。
     offload_params: set[str] = Field(default_factory=set)
     """The set of parameter name segments to target for prefetch offloading.
     Unmatched parameters are not offloaded. If this set is empty, ALL
@@ -79,7 +87,12 @@ class PrefetchOffloadConfig:
 @config
 class OffloadConfig:
     """Configuration for model weight offloading to reduce GPU memory usage."""
+    # =========================================================================
+    # OffloadConfig：模型静态权重参数（Model Weights）向 CPU 内存卸载的顶层配置对象
+    # （区别于卸载动态 KV Cache 的 CacheConfig.kv_offloading_size）。
+    # =========================================================================
 
+    # [offload_backend] 权重卸载后端选择："auto"（按子配置非默认值自动选 prefetch / uva / noop）、"uva" 或 "prefetch"。
     offload_backend: OffloadBackend = "auto"
     """The backend for weight offloading. Options:
     - "auto": Selects based on which sub-config has non-default values
@@ -88,9 +101,11 @@ class OffloadConfig:
     - "prefetch": Async prefetch with group-based layer offloading.
     """
 
+    # [uva] UVA 统一虚拟寻址零拷贝卸载参数组。
     uva: UVAOffloadConfig = Field(default_factory=UVAOffloadConfig)
     """Parameters for UVA offloading backend."""
 
+    # [prefetch] 按层分组异步 H2D 预取卸载参数组。
     prefetch: PrefetchOffloadConfig = Field(default_factory=PrefetchOffloadConfig)
     """Parameters for prefetch offloading backend."""
 

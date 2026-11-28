@@ -226,25 +226,38 @@ LinearBackend = Literal[
 @config
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
+    # =========================================================================
+    # KernelConfig：统一管理底层计算算子（Kernel）实现后端选择、自定义 IR 算子分派优先级、
+    # 以及引擎启动阶段算子编译预热与自动调优（Warmup / Autotune）行为。
+    # =========================================================================
 
+    # [ir_op_priority] vLLM 自定义中间表示（IR）算子在前向分派/Lowering 时的实现后端优先级列表
+    # （包含 rms_norm、fused_add_rms_norm、gelu_and_mul_sparse），平台默认回退链会在 VllmConfig.__post_init__ 追加。
     ir_op_priority: IrOpPriorityConfig = Field(default_factory=IrOpPriorityConfig)
     """
     vLLM IR op priority for dispatching/lowering during the forward pass.
     Platform defaults appended automatically during VllmConfig.__post_init__.
     """
 
+    # [enable_flashinfer_autotune] 启动预热阶段是否运行 FlashInfer 算子自动调优（实测不同 Tile 配置选最快实现）；
+    # 默认 None 时会在 VllmConfig.__post_init__ 中按 optimization_level (-O 等级) 自动填入默认值。
     enable_flashinfer_autotune: bool = None  # type: ignore[assignment]
     """If True, run FlashInfer autotuning during kernel warmup."""
 
     # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
     # to the shared JIT warmup infrastructure.
     # https://github.com/vllm-project/vllm/pull/47451
+    # [enable_cutedsl_warmup]（过渡期保留项）是否在预热阶段执行旧版注册的 CuTeDSL 算子编译预热。
     enable_cutedsl_warmup: bool = True
     """Deprecated: run legacy CuTeDSL warmup providers."""
 
+    # [enable_jit_warmup] 启动预热阶段是否提前触发各类 JIT 算子（DeepGEMM、FlashAttention、MLA 等）即时编译，
+    # 防止线上第一条真实请求遭遇数秒的编译冷启动延迟毛刺。
     enable_jit_warmup: bool = True
     """If True, run JIT compile warmup during kernel warmup."""
 
+    # [moe_backend] MoE 混合专家层的计算算子后端（默认 "auto" 按模型量化格式与硬件架构自动选最优；
+    # 也可显式指定 "triton"、"deep_gemm"、"cutlass"、"flashinfer_*"、"marlin"、AMD "aiter" 等）。
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Available options:
 
@@ -282,6 +295,7 @@ class KernelConfig:
                    running QDQ on activations.
     """
 
+    # [sparse_indexer_topk_backend] DeepSeek DSA 等稀疏注意力在 Decode 阶段执行索引器 Top-K 筛选的算子后端。
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
     """Backend for the DSA sparse indexer decode top-k kernel. Available options:
 
@@ -297,6 +311,7 @@ class KernelConfig:
     Explicit values raise RuntimeError when their constraints are not met.
     """
 
+    # [linear_backend] 普通线性层（Linear GEMM）的矩阵乘算子后端（默认 "auto" 自动按硬件与量化类型选择）。
     linear_backend: LinearBackend = "auto"
     """Backend for linear layer GEMM kernels. Available options:
 
@@ -326,6 +341,8 @@ class KernelConfig:
     - "xpu_woq": Use XPU kernels for weight-only quantization (e.g. W8A16)
     """
 
+    # [linear_backend_per_quant] 按具体线性量化方案名（如 {"nvfp4_w4a16": "humming"}）覆盖算子后端的字典，
+    # 优先级高于全局 linear_backend。
     linear_backend_per_quant: dict[str, LinearBackend] | None = Field(
         default=None, min_length=1
     )

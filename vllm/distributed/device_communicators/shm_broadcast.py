@@ -44,6 +44,11 @@ from vllm.utils.network_utils import (
 logger = init_logger(__name__)
 
 
+# 基于 POSIX 共享内存无锁环形队列（ShmRingBuffer）与 ZeroMQ（PUB/SUB 跨机及超长溢出旁路 + 双速唤醒通知）的一写多读广播消息队列实现。
+# 核心上游调用方有两个：
+#   1. V1 EngineCore 与多进程 GPU/CPU Worker 之间的控制通道（Executor 每步向全部本地/远端 Worker 广播 SchedulerOutput 调度批次指令）；
+#   2. GroupCoordinator.mq_broadcaster（当 use_message_queue_broadcaster=True 时加速组内 broadcast_object / broadcast_tensor_dict 元数据广播）。
+
 SPINLOOP_EXT_ENABLED = False
 if envs.VLLM_USE_SPINLOOP_EXT:
     try:
@@ -63,6 +68,7 @@ VLLM_RINGBUFFER_WARNING_INTERVAL = envs.VLLM_RINGBUFFER_WARNING_INTERVAL
 # Cap on how long an idle reader parks before re-reading the authoritative SHM
 # written-flag. Bounds lost-notify recovery latency to ~5s while the periodic
 # wakeup stays negligible (one flag check per reader every 5s).
+# 空闲进入 ZMQ poll 睡眠的读端最长每 5000ms 自动醒来重检一次共享内存标志位，为极低概率的 PUB/SUB 通知丢包提供确定性的自愈上界。
 SHM_READER_RECHECK_INTERVAL_MS = 5000
 
 
@@ -90,6 +96,9 @@ def memory_fence():
     - All stores before the barrier are visible to other threads/processes
     - All loads after the barrier see the latest values
     """
+    # 跨进程无锁共享内存全序内存屏障（Full Memory Barrier）：
+    # Python 标准库未直接暴露 CPU mfence / dmb 指令，此处借用获取并立即释放进程私有的 threading.Lock（底层 pthread_mutex_lock/unlock 必含原子指令与全内存屏障），
+    # 强制刷空当前 CPU 核心的 Store Buffer 并使失效队列生效，防止弱内存序 CPU（如 ARM64）将标志位写入重排到实际数据写入之前。
     # Lock acquire/release provides full memory barrier semantics.
     # Using context manager ensures lock release even on exceptions.
     with _memory_fence_lock:
@@ -109,6 +118,9 @@ LONG_WAIT_TIME_LOG_MSG = (
 )
 
 
+# 面向共享内存读端与写端的自适应双速唤醒同步器（热态忙轮询 + 冷态 ZMQ epoll 休眠）。
+# 解决的核心矛盾：若每次读共享内存都先走内核态 ZMQ socket 唤醒，会白白增加十微秒级系统调用延迟；若纯死循环忙等，在无请求空闲期又会烧满 100% CPU。
+# 因此在距离上次读取不超过 busy_loop_s（默认 1 秒）的连续推理热态下直接用户态 sched_yield 快速轮询共享内存；空闲超 1 秒后自动切入 ZMQ Poller 休眠。
 class SpinCondition:
     """
     This class implements an interface similar to a threading.Condition. It
@@ -133,6 +145,7 @@ class SpinCondition:
         notify_address: str,
         busy_loop_s: float = 1,
     ):
+        # 根据角色（读端或写端）初始化 ZMQ 唤醒套接字以及读端进程内优雅退出中断管道。
         self.is_reader = is_reader
 
         if is_reader:
@@ -143,6 +156,8 @@ class SpinCondition:
             self.busy_loop_s = busy_loop_s
 
             # Readers subscribe to write notifications
+            # 读端创建 SUB 套接字连接写端的本地 IPC 通知地址；
+            # 开启 zmq.CONFLATE=1 仅保留最后一条未读通知，防止热态忙轮询期间不消费 socket 导致通知消息在接收缓冲中无限堆积。
             self.local_notify_socket: zmq.Socket = context.socket(SUB)
             # Set zmq.CONFLATE to only keep the last message that the socket
             # receives. This prevents us from piling up notification messages
@@ -153,6 +168,8 @@ class SpinCondition:
             self.local_notify_socket.connect(notify_address)
 
             # Readers require a process-local socket to poll for cancellation
+            # 创建一对进程内（inproc://）PAIR 套接字并同时注册进 Poller：
+            # 允许读端进程内的监控线程调用 cancel() 向 write_cancel_socket 写 1 字节，立即打断正在 poll 阻塞的读线程使其优雅退出。
             cancel_path = get_open_zmq_inproc_path()
             self.write_cancel_socket: zmq.Socket = context.socket(zmq.PAIR)
             self.write_cancel_socket.bind(cancel_path)
@@ -165,6 +182,7 @@ class SpinCondition:
             self.poller.register(self.local_notify_socket, zmq.POLLIN)
         else:
             # Writer side publishes write notifications
+            # 写端创建 PUB 套接字并将发送高水位 SNDHWM 设为 1：一旦队列里已有未发出的唤醒字节，后续高频写入自动静默丢弃多余唤醒信号，绝不阻塞写端。
             self.local_notify_socket: zmq.Socket = context.socket(PUB)  # type: ignore
             # Set high water mark to 1 - we don't need to send a massive amount of
             # pings during busy operation. PUB sockets will silently drop subsequent
@@ -179,9 +197,11 @@ class SpinCondition:
             self.poller = None
 
     def record_read(self):
+        # 每次成功消费共享内存块后刷新最近活跃时间戳，延长热态忙轮询窗口。
         self.last_read = time.monotonic()
 
     def cancel(self):
+        # 由读端同进程内的监控/关闭线程调用，向进程内管道发送 1 字节唤醒阻塞在 wait() 中的读线程。
         # Sends cancellation ping that will cause the reader to wake up.
         # This is done from a monitor thread in the same process as the reader.
         if self.is_reader:
@@ -197,6 +217,9 @@ class SpinCondition:
         Otherwise, enters idle mode and awaits a socket ping for at most
         `timeout_ms` milliseconds, or indefinitely if timeout_ms is None.
         """
+        # 读端发现当前槽位尚未就绪时的等待入口：
+        #   - 热态（距上次读取 <= busy_loop_s）：调用 sched_yield() 让出一次 CPU 调度片后立即返回重检共享内存标志；
+        #   - 冷态（空闲超时）：调用 poller.poll 进入内核态阻塞等待写端 notify() 通知、本地 cancel() 取消或超时唤醒。
         assert self.is_reader, "Only readers can wait"
 
         current_time = time.monotonic()
@@ -217,6 +240,7 @@ class SpinCondition:
 
     def notify(self):
         """Notifies all readers to wake up"""
+        # 写端每写完一个数据块后广播 1 字节唤醒所有可能处于冷态休眠的本地读端。
         assert not self.is_reader, "Only writers can notify"
         self.local_notify_socket.send(b"\x00")
 
@@ -234,6 +258,7 @@ def check_shm_free_space(required_bytes: int, shm_path: str = SHM_PATH) -> None:
     Raises:
         RuntimeError: If ``required_bytes`` exceeds the free space.
     """
+    # 创建大型共享内存前预检 /dev/shm 可用空间（例如 Docker 容器默认仅挂载 64MB /dev/shm），不足时给出明确的 --shm-size / --ipc=host 扩容提示。
     if not os.path.isdir(shm_path):
         return
     free_bytes = shutil.disk_usage(shm_path).free
@@ -247,6 +272,10 @@ def check_shm_free_space(required_bytes: int, shm_path: str = SHM_PATH) -> None:
     )
 
 
+# 底层基于 Python multiprocessing.shared_memory（POSIX /dev/shm）的无锁定长槽位环形广播缓冲区。
+# 内存物理布局（以 n_reader=2, max_chunk_bytes=24MiB, max_chunks=10 为例）：
+#   - 前半部分 [0, 240MiB)：连续排列 10 个 24MiB 的数据槽位（chunk0 .. chunk9）；
+#   - 后半部分 [240MiB, 240MiB + 30B)：连续排列 10 组状态字节，每组占 1 + n_reader = 3 字节 [written_flag, reader0_flag, reader1_flag]。
 class ShmRingBuffer:
     def __init__(
         self,
@@ -316,14 +345,7 @@ class ShmRingBuffer:
 
         if name is None:
             # we are creating a buffer
-            # [ROCM-TP2-QWEN2: STEP07-SHM-RINGBUFFER-LOCKFREE-IPC]
-            # 【OS `/dev/shm` 零系统调用无锁环形广播队列底层拆解】
-            # 1. 内核态本质：`shared_memory.SharedMemory(create=True)` 底层调用 POSIX `shm_open` 在内存文件系统 `/dev/shm`（tmpfs）
-            #    创建匿名文件并 `ftruncate` + `mmap(MAP_SHARED)` 到 `EngineCoreProc` 虚拟地址空间；子进程拿到 `name` 后同样 `mmap` 同一块物理内存页！
-            # 2. 代入 TP=2 算清内存布局（`n_reader=2, max_chunk_bytes=24MiB, max_chunks=10`）：
-            #    - 前半段数据区：`10 * 24MiB = 240 MiB`；
-            #    - 后半段状态位元数据区（紧挨在 `metadata_offset = 240MiB` 之后）：`10 * (1 + 2) = 30` 字节！
-            #      每个槽位占 3 个字节：`[written_flag, reader0_flag(TP0), reader1_flag(TP1)]`，初始全填 `0`。
+            # 写端创建路径（name 为 None）：检查可用空间后调用 SharedMemory(create=True) 创建共享内存，并将尾部全部元数据标志字节清零（初始均为未写入态 0）。
             self.is_creator = True
             check_shm_free_space(self.total_bytes_of_buffer)
             self.shared_memory = shared_memory.SharedMemory(
@@ -335,6 +357,9 @@ class ShmRingBuffer:
                 torch.frombuffer(metadata_buffer, dtype=torch.uint8).fill_(0)
         else:
             # we are opening an existing buffer
+            # 读端挂载路径（传入写端生成的共享内存名 name）：
+            # 临时屏蔽 Python resource_tracker.register——因为 Python 标准库存在缺陷，非创建方读进程退出时若触发了 resource_tracker，
+            # 会越权把仍在被其他进程使用的共享内存文件直接 unlink 删掉并刷出警告。
             self.is_creator = False
             # fix to https://stackoverflow.com/q/62748654/9191338
             # Python incorrectly tracks shared memory even if it is not
@@ -355,9 +380,11 @@ class ShmRingBuffer:
                     # we might deserialize the object in a different node
                     # in this case, this object is not used,
                     # and we should suppress the error
+                    # 跨机广播 Handle 时，远端节点没有写端所在的本地 /dev/shm 文件（远端实际走 TCP ZMQ 通道），因此静默忽略 FileNotFoundError。
                     pass
 
     def handle(self):
+        # 导出供跨进程重建 ShmRingBuffer 所需的四元组句柄参数。
         return (
             self.n_reader,
             self.max_chunk_bytes,
@@ -372,6 +399,7 @@ class ShmRingBuffer:
         )
 
     def __del__(self):
+        # 析构时所有进程均调用 close() 解除本地 mmap 映射；仅创建方（写端）调用 unlink() 删除 /dev/shm 下的共享内存文件。
         if hasattr(self, "shared_memory"):
             self.shared_memory.close()
             if self.is_creator:
@@ -379,6 +407,7 @@ class ShmRingBuffer:
 
     @contextmanager
     def get_data(self, current_idx: int):
+        # 切出并返回第 current_idx 号槽位的 max_chunk_bytes 字节数据区 memoryview 视图。
         start = self.data_offset + current_idx * self.max_chunk_bytes
         end = start + self.max_chunk_bytes
         assert self.shared_memory.buf is not None, "Buffer has been closed"
@@ -387,6 +416,7 @@ class ShmRingBuffer:
 
     @contextmanager
     def get_metadata(self, current_idx: int):
+        # 切出并返回第 current_idx 号槽位的 1 + n_reader 字节状态标志区 memoryview 视图。
         start = self.metadata_offset + current_idx * self.metadata_size
         end = start + self.metadata_size
         assert self.shared_memory.buf is not None, "Buffer has been closed"
@@ -403,6 +433,11 @@ def _rebuild_tensor(buf: Any, shape: tuple[int, ...], dtype_str: str) -> torch.T
     a `zmq.Frame`, a `memoryview` of a shared-memory ring chunk, or `bytes`
     if the buffer was serialized in-band.
     """
+    # 接收端配合下方 _reduce_tensor 从 Pickle Protocol 5 带外缓冲区还原 CPU 张量的重构函数。
+    # 区分两种底层缓冲区生命周期：
+    #   - 若来自 ZMQ 多帧套接字（buf 为 zmq.Frame）：该 Frame 独立拥有接收内存块所有权，直接 torch.frombuffer 零拷贝别名引用即可；
+    #   - 若来自共享内存环形槽位（buf 为槽位切片 memoryview）：一旦读端退出 acquire_read 将标志置为已读，写端后续轮次就会复用覆盖该槽位，
+    #     因此必须通过 bytearray(buf) 拷贝一份独立可写内存再构造张量，防止后续推理步数据被写端异步踩坏。
     dtype = getattr(torch, dtype_str)
     assert isinstance(dtype, torch.dtype)
     if isinstance(buf, zmq.Frame):
@@ -436,6 +471,9 @@ def _reduce_tensor(tensor: torch.Tensor):
     tensors (e.g. `prompt_embeds` in `SchedulerOutput`) traverse the queue
     without being copied into and back out of the pickled message.
     """
+    # 发送端针对普通连续/跨步无梯度 CPU 张量的自定义序列化器（注入到 Pickler.dispatch_table[torch.Tensor]）：
+    # PyTorch 默认的 Tensor 序列化会把全部字节先拷贝进 BytesIO 主流；此处将其转为 uint8 numpy 视图包装进 PickleBuffer 走带外回调，
+    # 对于 >=1MiB 的大张量（如多模态嵌入 prompt_embeds 或语法掩码）可直接零中间拷贝写入共享内存槽位或 ZMQ 发送帧。
     if (
         tensor.device.type == "cpu"
         and tensor.layout == torch.strided
@@ -458,6 +496,7 @@ def _reduce_tensor(tensor: torch.Tensor):
     return tensor.__reduce_ex__(pickle.HIGHEST_PROTOCOL)
 
 
+# 写端导出并广播给所有本地/远端读端用于连接同一广播队列的元数据句柄。
 @dataclass
 class Handle:
     local_reader_ranks: list[int] = field(default_factory=list)
@@ -469,6 +508,7 @@ class Handle:
     remote_addr_ipv6: bool = False
 
 
+# 统一封装“同机共享内存环形队列 + 同机超长消息 IPC ZMQ 旁路 + 跨机 TCP ZMQ 通道”的一写多读广播队列。
 class MessageQueue:
     def __init__(
         self,
@@ -481,6 +521,7 @@ class MessageQueue:
         max_chunks: int = 10,
         connect_ip: str | None = None,
     ):
+        # 写端（Writer）构造函数：按本地读端数与远端读端数分别建立共享内存环、IPC XPUB 溢出套接字、SpinCondition 唤醒器及 TCP XPUB 远端套接字。
         if local_reader_ranks is None:
             local_reader_ranks = list(range(n_local_reader))
         else:
@@ -495,6 +536,10 @@ class MessageQueue:
             # for local readers, we will:
             # 1. create a shared memory ring buffer to communicate small data
             # 2. create a publish-subscribe socket to communicate large data
+            # 存在同机读端时：
+            # 1) 创建默认 10 * 24MiB 的共享内存环处理绝大多数常规控制消息；
+            # 2) 创建开启了 XPUB_VERBOSE 的本地 IPC XPUB 套接字（一方面用于在 wait_until_ready 中确认全部订阅者就绪，另一方面作为 >=24MiB 超大对象的溢出旁路）；
+            # 3) 创建写端 SpinCondition 用于唤醒空闲休眠的读端。
             self.buffer = ShmRingBuffer(n_local_reader, max_chunk_bytes, max_chunks)
 
             # XPUB is very similar to PUB,
@@ -525,6 +570,7 @@ class MessageQueue:
             self._spin_condition = None  # type: ignore
 
         remote_addr_ipv6 = False
+        # 存在跨机远端读端时：绑定随机空闲端口（:0）创建 TCP XPUB 套接字并读回实际绑定的端口号存入 Handle。
         if n_remote_reader > 0:
             # for remote readers, we will:
             # create a publish-subscribe socket to communicate large data
@@ -566,6 +612,7 @@ class MessageQueue:
 
     @staticmethod
     def create_from_handle(handle: Handle, rank) -> "MessageQueue":
+        # 读端（Reader）工厂方法：根据写端广播过来的 Handle 以及自身在组内的 rank，判断自己是同机本地读端还是跨机远端读端并挂载对应资源。
         self = MessageQueue.__new__(MessageQueue)
         self.handle = handle
         self._is_writer = False
@@ -573,6 +620,8 @@ class MessageQueue:
         context = Context()
 
         if rank in handle.local_reader_ranks:
+            # 同机读端：打开写端创建的 ShmRingBuffer，记录自己在本地读端列表中的紧凑下标 local_reader_rank（对应元数据区的第 local_reader_rank + 1 字节），
+            # 并连接本地 IPC SUB 溢出套接字与 SpinCondition 唤醒器。
             assert handle.buffer_handle is not None
             self.buffer = ShmRingBuffer(*handle.buffer_handle)
             self.current_idx = 0
@@ -592,6 +641,7 @@ class MessageQueue:
                 is_reader=True, context=context, notify_address=handle.local_notify_addr
             )
         else:
+            # 跨机读端：不访问共享内存，直接通过 TCP SUB 套接字连接写端的 remote_subscribe_addr 接收所有广播消息。
             self.buffer = None  # type: ignore
             self.current_idx = -1
             self.local_reader_rank = -1
@@ -616,6 +666,9 @@ class MessageQueue:
         """This is a collective operation. All processes (including the
         readers and the writer) should call this function.
         """
+        # 解决 ZeroMQ PUB/SUB 经典“慢连接丢包（Slow Joiner）”问题的集体握手屏障：
+        # ZMQ SUB connect 是后台异步建连的，若写端不等所有读端连上就直接发第一条业务消息，未完成握手的读端会静默丢失消息。
+        # 因此写端在 XPUB 套接字上精确收齐全部 n_local_reader / n_remote_reader 条订阅帧后再下发 b"READY"，所有读端阻塞等到 b"READY" 后才退出建链阶段。
         if self._is_writer:
             # wait for all readers to connect
 
@@ -648,12 +701,14 @@ class MessageQueue:
     def shutdown(self):
         """If this is an idle reader, wakes it up so it can clean up and shut
         down"""
+        # 标记队列正在关闭并触发 SpinCondition.cancel() 唤醒阻塞在读等待中的本地读端线程。
         self.shutting_down = True
         if self._spin_condition is not None:
             self._spin_condition.cancel()
 
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
+        # 写端获取下一个可写环形槽位（self.current_idx）并在写入完成后发布状态标志的上下文管理器。
         assert self._is_writer, "Only writers can acquire write"
         start_time = time.monotonic()
         n_warning = 1
@@ -661,6 +716,7 @@ class MessageQueue:
             with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
 
                 def check():
+                    # 槽位可写的充要条件：要么尚未写入过（written_flag == 0），要么上一轮写入的数据已被全部 n_reader 个本地读端读完（read_count == n_reader）。
                     memory_fence()
                     read_count = sum(metadata_buffer[1:])
                     written_flag = metadata_buffer[0]
@@ -674,6 +730,7 @@ class MessageQueue:
                     # for writers, `self.current_idx` is the next block to write
                     # if this block is not ready to write,
                     # we need to wait until it is read by all readers
+                    # 当前槽位仍有慢读端尚未消费完毕（队列满背压）：让出 CPU 时间片，检查超时并定期打印慢节点等待日志后重试。
 
                     # Release the processor to other threads
                     sched_yield()
@@ -695,6 +752,12 @@ class MessageQueue:
                 # (1) not written
                 # (2) read by all readers
 
+                # 拿到可写槽位后的状态翻转顺序（无锁并发安全关键点）：
+                #   1. 先把 written_flag 置 0（状态从 [1, 1..1] 变为 [0, 1..1]，确保写数据期间任何读端看到 written_flag==0 都不会误读）；
+                #   2. yield buf 交给外层 enqueue 写入真实载荷字节；
+                #   3. 写完载荷后，必须先将所有 reader_flag 清零（变为 [0, 0..0]），插入第一道 memory_fence() 确保数据与清零标志对全核可见，
+                #      最后才把 written_flag 置 1（变为 [1, 0..0]）并插入第二道 memory_fence() 刷出写缓冲，推进槽位指针到下一格。
+                #      若反过来先置 written_flag=1 再清零 reader_flag，中间会出现 [1, 1, 0] 瞬态，导致 0 号读端误以为自己已读过而漏读消息。
                 # mark the block as not written
                 metadata_buffer[0] = 0
                 # let caller write to the buffer
@@ -706,13 +769,6 @@ class MessageQueue:
                 # first set the read flags to 0
                 # then set the written flag to 1
                 # otherwise, the readers may think they already read the block
-                # [ROCM-TP2-QWEN2: STEP07-SHM-RINGBUFFER-LOCKFREE-IPC]（续 1：写端状态翻转顺序与 CPU Store Buffer 内存屏障）
-                # 为什么顺序绝不能反？假设当前槽位上一轮刚被 TP0 和 TP1 读完，状态是 `[1, 1, 1]`：
-                #   1) 进 `yield buf` 前已先把 `metadata_buffer[0] = 0`（变成 `[0, 1, 1]`，TP0/TP1 看到 `written_flag==0` 绝不敢读）；
-                #   2) 写完 `SchedulerOutput` 字节流后，**必须先清零 `reader0_flag=0, reader1_flag=0`**（变成 `[0, 0, 0]`），
-                #      调 `memory_fence()`（利用 `threading.Lock` 触发硬件 `mfence` / 全序屏障，刷空当前 CPU 核的 Store Buffer，保证 24MiB 数据先对其他核可见），
-                #      最后才把 `metadata_buffer[0] = 1`（原子跃迁为 `[1, 0, 0]`）并再打一道 `memory_fence()`！
-                #   反之若先置 `written_flag=1` 再清 `reader_flag`，中间会出现短暂的 `[1, 1, 0]`，TP0 会误以为自己已经读过了直接漏包！
                 for i in range(1, self.buffer.n_reader + 1):
                     # set read flag to 0, meaning it is not read yet
                     metadata_buffer[i] = 0
@@ -731,6 +787,7 @@ class MessageQueue:
                 self.current_idx = (self.current_idx + 1) % self.buffer.max_chunks
                 break
 
+    # 管理读端等待超时截止时间、5s 周期性兜底唤醒间隔与长耗时警告节奏的内部计时器。
     class ReadTimeoutWithWarnings:
         def __init__(self, timeout: float | None, should_warn: bool) -> None:
             self.started = time.monotonic()
@@ -752,6 +809,7 @@ class MessageQueue:
             - recheck interval if the timeout is None and we're not logging warnings
             - raise TimeoutError if we are past the deadline
             """
+            # 计算单次传给 ZMQ poller.poll 的毫秒超时上限（不超过 5000ms 自愈重检周期，超时则抛出 TimeoutError）。
             wait_ms = SHM_READER_RECHECK_INTERVAL_MS
             if self.warning_wait_time_ms is not None:
                 wait_ms = min(wait_ms, self.warning_wait_time_ms)
@@ -778,6 +836,7 @@ class MessageQueue:
         timeout: float | None = None,
         indefinite: bool = False,
     ):
+        # 本地读端等待下一个可读槽位（self.current_idx）并在读取完成后标记已读标志的上下文管理器。
         assert self._is_local_reader, "Only readers can acquire read"
         read_timeout = self.ReadTimeoutWithWarnings(
             timeout=timeout, should_warn=not indefinite
@@ -786,6 +845,7 @@ class MessageQueue:
             while True:
 
                 def check():
+                    # 本读端可读的充要条件：写端已完成写入（written_flag == 1）且本读端对应的标志位尚未置 1（read_flag == 0）。
                     memory_fence()
                     read_flag = metadata_buffer[self.local_reader_rank + 1]
                     written_flag = metadata_buffer[0]
@@ -806,14 +866,7 @@ class MessageQueue:
                     # for readers, `self.current_idx` is the next block to read
                     # if this block is not ready,
                     # we need to wait until it is written
-                    # [ROCM-TP2-QWEN2: STEP07-SHM-RINGBUFFER-LOCKFREE-IPC]（续 2：读端热态自旋 vs 冷态睡眠双速切换 + 24MiB 溢出旁路）
-                    # 对比 `Worker_TP0` / `Worker_TP1` 等待指令时的两种延迟场景：
-                    #   - 热态（距上次读取 `<= 1.0s`，Prefill 紧接 Decode 连续推理期）：`SpinCondition.wait` 直接命中 `sched_yield()` 用户态让出时间片后立刻重检共享内存字节，
-                    #     全程不走 ZMQ socket，跨进程唤醒延迟低至亚微秒级！
-                    #   - 冷态（空闲超过 `1.0s` 无请求）：自动切入 `self.poller.poll`（Linux 内核 `epoll_wait` 睡眠阻塞，CPU 占用降为 0%），
-                    #     等写端下方 `enqueue` 调 `self._spin_condition.notify()` 发 1 字节 `b"\x00"` 敲醒！
-                    #   - 另有大包旁路（见下方 `enqueue`）：若单次序列化体积 `>= 24MiB`，写端在共享内存第 0 字节写溢出标记 `buf[0] = 1`，
-                    #     改走 ZMQ `XPUB -> SUB` Unix Socket 多帧零拷贝传输，既享共享内存极低延迟又不怕超大批次撑爆定长环！
+                    # 槽位尚无新数据：委托 SpinCondition.wait 执行双速等待（热态快速让出时间片，冷态 epoll 睡眠），醒来后检查是否收到退出取消信号。
                     self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
 
                     if self.shutting_down:
@@ -828,6 +881,7 @@ class MessageQueue:
                     continue
                 # found a block that is not read by this reader
                 # let caller read from the buffer
+                # 槽位就绪：将数据区视图交给外层 dequeue 解包；无论解包成功或异常，在 finally 中将本读端的标志位置 1、刷入内存屏障并推进槽位下标。
                 with self.buffer.get_data(self.current_idx) as buf:
                     try:
                         yield buf
@@ -845,11 +899,16 @@ class MessageQueue:
 
     def enqueue(self, obj, timeout: float | None = None):
         """Write to message queue with optional timeout (in seconds)"""
+        # 写端将任意 Python 对象（支持内嵌大 CPU Tensor 带外提取）序列化并广播给全体本地与远端读端。
         assert self._is_writer, "Only writers can enqueue"
+        # all_buffers[0] 预留给 pickle 主结构字节流，all_buffers[1:] 存放体积 >= 1MiB 的带外大缓冲区（如 CPU Tensor 裸内存视图）。
+        # total_bytes 初始记 6 字节头部开销：1B 溢出标记（循环外隐含在 < 比较中）+ 2B 缓冲区总数 + 首帧 4B 长度前缀。
         all_buffers: list[SizedBuffer] = [b""]
         total_bytes = 6  # 2 bytes for oob buffer count, 4 for main buffer size
 
         def oob_callback(buf: PickleBuffer) -> bool:
+            # Pickle Protocol 5 带外缓冲区判定回调：小于 1MiB 的小缓冲返回 True 直接内联进主流减少帧数；
+            # >= 1MiB 的大缓冲返回 False 收集到 all_buffers 列表中单独传递，避免在 BytesIO 中发生额外内存拷贝。
             raw_buf = buf.raw()
             if len(raw_buf) < 1024 * 1024:
                 # In-line buffers smaller than 1MiB.
@@ -877,6 +936,9 @@ class MessageQueue:
             pickler.dump(obj)
             all_buffers[0] = bio.getvalue()
         if self.n_local_reader > 0:
+            # 判断打包后的总体积是否装得下单个 24MiB 共享内存槽位：
+            #   - 超长溢出路径（>= max_chunk_bytes）：在共享内存槽位第 0 字节写溢出标记 1 告知读端切换通道，实际多帧数据经本地 IPC XPUB 套接字零拷贝（copy=False）发出；
+            #   - 常规快路径（< max_chunk_bytes）：按 [1B 溢出标记 0][2B 缓冲帧个数][4B 帧长 + 帧内容]... 的紧凑大端二进制协议直接写入共享内存槽位。
             if total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes:
                 with self.acquire_write(timeout) as buf:
                     buf[0] = 1  # overflow
@@ -897,8 +959,10 @@ class MessageQueue:
                         buf[offset:buf_offset] = to_bytes_big(buf_len, 4)
                         buf[buf_offset : (offset := buf_offset + buf_len)] = buffer
 
+            # 通知唤醒可能处于空闲休眠状态的本地读端。
             self._spin_condition.notify()
 
+        # 若存在跨机远端读端，通过 TCP XPUB 套接字发送相同的多帧列表。
         if self.n_remote_reader > 0:
             self.remote_socket.send_multipart(all_buffers, copy=False)
 
@@ -908,7 +972,11 @@ class MessageQueue:
         indefinite: bool = False,
     ):
         """Read from message queue with optional timeout (in seconds)"""
+        # 读端从广播队列读取并反序列化下一条消息对象（indefinite=True 用于引擎待命等正常无限期阻塞场景，抑制超时慢告警日志）。
         if self._is_local_reader:
+            # 本地读端：先获取共享内存槽位检查首字节溢出标志：
+            #   - 未溢出（buf[0] == 0）：在持有槽位期间按 [2B 帧数][4B 帧长 + 帧切片] 解析并调用 pickle.loads（内部 _rebuild_tensor 会将带外张量拷出共享内存）；
+            #   - 已溢出（buf[0] == 1）：立即退出 with 块释放共享内存槽位，转身从本地 IPC SUB 套接字接收超大对象的多帧消息。
             with self.acquire_read(timeout, indefinite) as buf:
                 overflow = buf[0] == 1
                 if not overflow:
@@ -924,6 +992,7 @@ class MessageQueue:
             if overflow:
                 obj = MessageQueue.recv(self.local_socket, timeout)
         elif self._is_remote_reader:
+            # 远端读端直接从 TCP SUB 套接字阻塞接收多帧消息。
             obj = MessageQueue.recv(self.remote_socket, timeout)
         else:
             raise RuntimeError("Only readers can dequeue")
@@ -931,6 +1000,7 @@ class MessageQueue:
 
     @staticmethod
     def recv(socket: zmq.Socket, timeout: float | None) -> Any:
+        # 从 ZMQ SUB 套接字带超时轮询接收多帧消息（copy=False 返回 zmq.Frame 对象供 _rebuild_tensor 零拷贝包装为 Tensor）。
         # Ensure non-negative timeout passed to zmq poll.
         timeout_ms = None if timeout is None else max(0, int(timeout * 1000))
         if not socket.poll(timeout=timeout_ms):
@@ -939,6 +1009,7 @@ class MessageQueue:
         return pickle.loads(recv, buffers=recv_oob)
 
     def broadcast_object(self, obj=None):
+        # 对齐集体通信习惯的对等广播接口：写端调用 enqueue 广播并原样返回 obj，读端忽略传入参数直接调用 dequeue 返回收到的对象。
         if self._is_writer:
             self.enqueue(obj)
             return obj
@@ -974,6 +1045,8 @@ class MessageQueue:
             The MessageQueue instance for the calling process,
             and a list of handles (only non-empty for the reader process).
         """
+        # 反向收集拓扑工厂方法（多写单读）：每个进程各自创建一个 1 读端的写队列，并通过 gather_object 将所有写队列的 Handle 汇总给唯一的 reader_rank 进程
+        # （例如用于各 Worker 向主控节点上报执行结果或统计指标）。
         from vllm.platforms.interface import get_assigned_physical_gpu_ids
 
         assigned_physical_gpu_ids = get_assigned_physical_gpu_ids()
@@ -1031,6 +1104,10 @@ class MessageQueue:
             MessageQueue: The MessageQueue instance for the calling process.
 
         """
+        # 标准一写多读广播队列工厂方法（由 GroupCoordinator.__init__ 等调用）：
+        #   1. 调用 in_the_same_node_as 探测组内哪些成员与 writer_rank 位于同一物理机（走共享内存），哪些位于远端节点（走 TCP ZMQ）；
+        #   2. writer_rank 创建主写端 MessageQueue（或挂载外部 EngineCore 传入的 external_writer_handle 转为读端）并向全组广播 Handle；
+        #   3. 其余所有读进程收到 Handle 后调用 create_from_handle 挂载队列，最后当 blocking=True 时集体调用 wait_until_ready 完成订阅同步。
         if isinstance(pg, ProcessGroup):
             group_rank = dist.get_rank(pg)
             group_world_size = dist.get_world_size(pg)

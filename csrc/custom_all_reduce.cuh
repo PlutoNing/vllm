@@ -4,26 +4,22 @@
 
 namespace vllm {
 
+/*
+ * 单阶段（1-Stage / Oneshot）跨卡直接归约核函数：
+ *   - 执行流程：入口栅栏对齐 -> 每张卡各自通过 P2P 直接拉取全部 ngpus 张卡的完整输入向量包按固定 rank 0..ngpus-1 顺序在 FP32 寄存器中累加写出 -> 末尾轻量退出栅栏；
+ *   - 带宽与延迟权衡：只需一次跨卡数据往返和两次轻量 volatile 栅栏，延迟最低，且所有卡累加顺序严格一致（输出逐位相同）；
+ *     但每张卡都读取了 (ngpus - 1) 份完整数据，跨卡总流量为 ngpus * (ngpus - 1) * S，因此默认用于 TP=2 全尺寸，或 TP=4 (<512KB) / TP=8 (<256KB) 的小张量。
+ */
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_1stage(RankData* _dp, RankSignals sg, Signal* self_sg,
                                T* __restrict__ result, int rank, int size) {
-  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（1-Stage Oneshot vs 2-Stage Twoshot 硬件跨卡归约流量与延迟细账）
-  // 明确结论：这是 `CustomAllreduce` 最小延迟的 1-Stage 单阶段核函数！
-  //   - 128-bit 向量化打包：`P = array_t<T, 16 / sizeof(T)>`（例如 FP16/BF16 下 1 个 `P` 打包 8 个元素共 16 字节，编译为单条 `ld.global.v4.u32` / `st.global.v4.u32` 128-bit 读写指令），
-  //     累加器 `A = array_t<float, 8>` 全部升格为 FP32 在寄存器内按固定下标 `ptrs[0] + ptrs[1] + ... + ptrs[ngpus-1]` 顺序累加，保证全组所有卡算出的每一个 bit 100% 严格一致！
-  //   - 1-Stage vs 2-Stage 账本对比（设张量字节数为 `S`，卡数为 `N`）：
-  //     * `cross_device_reduce_1stage`：仅需头尾 2 次轻量 volatile 栅栏（延迟最低），但每张卡都要完整拉取其余 `N-1` 张卡的全部 `S` 字节，全系统总跨卡读取流量 = `N * (N - 1) * S`（N=8 时放大 7 倍），
-  //       因此默认仅用于 `N == 2`（全尺寸）或 NVLink 全互联下 `N <= 4 且 S < 512KB` / `N <= 8 且 S < 256KB` 的延迟敏感小张量；
-  //     * 下方 `cross_device_reduce_2stage`：第 1 阶段各卡只负责 `1/N` 分片的跨卡拉取归约写入本地 IPC `tmp_out`（带 `release/acquire` 中间栅栏），
-  //       第 2 阶段同 `tid` 线程从各卡 `tmps[i]` 拉取归约好的 `1/N` 拼成完整 `result`，全系统总跨卡流量骤降至 `2 * (N - 1) * S`（带宽最优，适合 >256KB~8MB 中型张量）！
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
-  // note: we don't reorder the address so the accumulation order is the same
-  // for all ranks, ensuring bitwise identical results
+  /* 先从设备全局显存拷贝一次 16 路指针结构到线程私有寄存器，且保持 ptrs[0..ngpus-1] 原始顺序以确保各卡浮点加法逐位一致。 */
   auto dp = *_dp;
   barrier_at_start<ngpus>(sg, self_sg, rank);
-  // do the actual reduction
+  /* 网格跨步循环（Grid-Stride Loop）：每个 idx 代表一个 16 字节向量包（P）。 */
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
        idx += gridDim.x * blockDim.x) {
     ((P*)result)[idx] = packed_reduce<P, ngpus, A>((const P**)&dp.ptrs[0], idx);
@@ -31,11 +27,19 @@ __global__ void __launch_bounds__(512, 1)
   barrier_at_end<ngpus, true>(sg, self_sg, rank);
 }
 
+/* 跳过 meta_ptrs[target] 头部的 Signal 结构体，定位紧随其后的 2-stage 中间归约结果缓冲区起始地址。 */
 template <typename P>
 DINLINE P* get_tmp_buf(Signal* sg) {
   return (P*)(((Signal*)sg) + 1);
 }
 
+/*
+ * 两阶段（2-Stage / Twoshot：ReduceScatter + AllGather）跨卡带宽优化归约核函数：
+ *   - 阶段 1（ReduceScatter）：将总包数 size 均分为 ngpus 份（余数并入最后一张卡），每张卡仅跨卡拉取并归约属于自己负责的那 1/ngpus 区间写入本地 IPC 共享区 tmp_out；
+ *   - 中间栅栏：调用带 release/acquire 系统内存序的 barrier_at_end<ngpus, false>，确保各卡写完的 tmp_out 对全组可见；
+ *   - 阶段 2（AllGather）：每张卡从其余所有卡的 tmps[i] 拉取已归约好的 1/ngpus 片段拼入本地最终输出 result（全系统总跨卡流量降至 2 * (ngpus - 1) * S，适合中大张量）。
+ *   - 线程号严格配对细节：阶段 1 负责计算偏移 idx 的全局线程 tid，在阶段 2 同样负责跨卡读取各分片内的相同相对偏移 idx，保证同号 CTA 栅栏刚好覆盖对应数据的可见性。
+ */
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_2stage(RankData* _dp, RankSignals sg, Signal* self_sg,
@@ -52,6 +56,7 @@ __global__ void __launch_bounds__(512, 1)
   P* tmps[ngpus];
 #pragma unroll
   for (int i = 0; i < ngpus; i++) {
+    /* 按 (rank + i) % ngpus 错峰重排读取顺序，分散多卡并发拉取时的 NVLink 源端争用；tmps[0] 即本卡自己的中间输出区。 */
     int target = (rank + i) % ngpus;
     ptrs[i] = (const P*)_dp->ptrs[target];
     tmps[i] = get_tmp_buf<P>(sg.signals[target]);
@@ -59,18 +64,13 @@ __global__ void __launch_bounds__(512, 1)
   auto tmp_out = tmps[0];
   barrier_at_start<ngpus>(sg, self_sg, rank);
 
-  // stage 1: reduce scatter
+  /* 第一阶段：仅归约本卡负责的 [start, end) 区间并写入本地 IPC 中间缓冲 tmp_out。 */
   for (int idx = start + tid; idx < end; idx += stride) {
     tmp_out[idx - start] = packed_reduce<P, ngpus, A>(ptrs, idx);
   }
   barrier_at_end<ngpus>(sg, self_sg, rank);
 
-  // stage 2: allgather. Note: it's important to match the tid between
-  // the two stages, because visibility across devices is only guaranteed
-  // between threads that have the same tid. If thread i computes the sum of
-  // start + i in the first stage, then thread i also gathers start + i from
-  // all ranks.
-
+  /* 第二阶段：从全组各卡的中间缓冲 tmps[i] 收集拼齐完整输出（注意本核函数末尾无需再加退出栅栏，因为下一轮入口栅栏会确保旧轮次读取已完成）。 */
   for (int idx = tid; idx < largest_part; idx += stride) {
 #pragma unroll
     for (int i = 0; i < ngpus; i++) {
@@ -87,50 +87,34 @@ using IPC_KEY = std::array<uint8_t, sizeof(cudaIpcMemHandle_t)>;
 static_assert(sizeof(IPC_KEY) == sizeof(cudaIpcMemHandle_t));
 static_assert(alignof(IPC_KEY) == alignof(cudaIpcMemHandle_t));
 
+/*
+ * C++ 端自定义集体通信状态与 CUDA Graph 零拷贝 IPC 地址表管理器。
+ * 该类不拥有静态设备缓冲区的生命周期（meta_ptrs / buffer_ptrs / rank_data 均由外层 Python CustomAllreduce 分配并传入），
+ * 但负责管理动态打开的对端 CUDA Graph 激活内存池 IPC 映射句柄（ipc_handles_）并在析构时调用 cudaIpcCloseMemHandle 关闭。
+ */
 class CustomAllreduce {
  public:
   int rank_;
   int world_size_;
-  // Full NVLink or xGMI connection between GPUs.
   bool fully_connected_;
 
   RankSignals sg_;
-  // Stores a map from a pointer to its peer pointers from all ranks.
+  /* 已注册的本卡设备指针 -> 设备端 RankData 槽位地址的查找表（Eager 模式与 MNNVL 缓冲通过此表查出 16 路对端指针）。 */
   std::unordered_map<void*, RankData*> buffers_;
   Signal* self_sg_;
 
-  // Stores rank data from all ranks. This is mainly for cuda graph purposes.
-  // For cuda graph to work, all kernel arguments must be fixed during graph
-  // capture time. However, the peer pointers are not known during graph
-  // capture time. Therefore, during capture, we increment the rank data
-  // pointer and use that as the argument to the kernel. The kernel arguments
-  // are stored in graph_unreg_buffers_. The actual peer pointers will be
-  // filled in at the memory pointed to by the pointers in
-  // graph_unreg_buffers_ when the IPC handles are exchanged between ranks.
-  //
-  // The overall process looks like this:
-  // 1. Graph capture.
-  // 2. Each rank obtains the IPC handles for each addresses used during cuda
-  // graph capture using get_graph_buffer_ipc_meta.
-  // 3. (In Python) all gather the IPC handles.
-  // 4. Obtain the peer pointers by opening the IPC handles, and store them in
-  // the rank data array at corresponding positions.
+  /*
+   * 支持 CUDA Graph 零拷贝跨卡直读的延迟回填状态：
+   *   - 录制 CUDA Graph 时，激活张量由本卡图私有池现场分配，录制当下尚无法得知其他卡对应张量的地址，而图节点录制的核函数参数指针必须固定；
+   *   - 因此在录制每次 allreduce 时，预先把当前游标 d_rank_data_base_ + offset 作为固定核函数参数录进图中，并将本卡输入指针存入 graph_unreg_buffers_；
+   *   - 待整张图录制结束（尚未重放前），Python 层调用 get_graph_buffer_ipc_meta 导出句柄、跨卡交换后再调 register_graph_buffers，
+   *     一次性将全组真实 P2P 地址拷入 d_rank_data_base_ 预留的那片显存中，后续重放 CUDA Graph 时核函数解引用该槽位即可读到真实对端地址。
+   */
   RankData *d_rank_data_base_, *d_rank_data_end_;
   std::vector<void*> graph_unreg_buffers_;
-  // a map from IPC handles to opened IPC pointers
+  /* 64/128B IPC 句柄字节串 -> 已映射进本卡地址空间的基地址缓存，防止同一个底层大内存池块被成百上千个子张量重复调用 cudaIpcOpenMemHandle。 */
   std::map<IPC_KEY, char*> ipc_handles_;
 
-  /**
-   * Signals are an array of ipc-enabled buffers from all ranks.
-   * For each of the buffer, the layout is as follows:
-   * | -- sizeof(Signal) -- | ------ a few MB ----- |
-   * The first section is for allreduce synchronization, and the second
-   * section is for storing the intermediate results required by some
-   * allreduce algos.
-   *
-   * Note: this class does not own any device memory. Any required buffers
-   * are passed in from the constructor.
-   */
   CustomAllreduce(Signal** signals, void* rank_data, size_t rank_data_sz,
                   int rank, int world_size, bool fully_connected = true)
       : rank_(rank),
@@ -144,6 +128,7 @@ class CustomAllreduce {
     }
   }
 
+  /* 打开对端 IPC 内存句柄并返回映射后的本卡设备基指针（若同一物理段句柄已打开过则直接命中 ipc_handles_ 缓存复用）。 */
   char* open_ipc_handle(const void* ipc_handle) {
     auto [it, new_handle] =
         ipc_handles_.insert({*((IPC_KEY*)ipc_handle), nullptr});
@@ -157,12 +142,13 @@ class CustomAllreduce {
     return it->second;
   }
 
+  /*
+   * 导出最近一次 CUDA Graph 录制期间收集的所有未注册激活张量的底层分配段 IPC 句柄与段内字节偏移：
+   * 驱动层关键约束：PyTorch 缓存分配器将一次大 cudaMalloc（起始地址 base_ptr）切分为许多小张量（ptr = base_ptr + offset），
+   * 而 cudaIpcGetMemHandle 只能针对底层物理分配起点 base_ptr 生成句柄，因此必须先用 cuPointerGetAttribute 反查出 base_ptr，
+   * 导出 base_ptr 的 IPC 句柄并单独记录偏移量 ptr - base_ptr，由对端打开 base_ptr 后再加上该偏移还原精确的张量地址。
+   */
   std::pair<std::string, std::vector<int64_t>> get_graph_buffer_ipc_meta() {
-    // [CUDA-COMM-DEEPDIVE: STEP13-CUDAGRAPH-CAPTURE-AND-IPC-PATCHING]（CUDA Driver 基址反查 `CU_POINTER_ATTRIBUTE_RANGE_START_ADDR` 关键细节）
-    // 明确结论：为什么这里不能直接对捕图记录的张量指针 `ptr` 调 `cudaIpcGetMemHandle(ptr)`，而必须先调 `cuPointerGetAttribute` 查 `base_ptr`？
-    // 驱动层硬限制：PyTorch CUDA Graph Memory Pool 会一次性向驱动 `cudaMalloc` 申请一大块物理连续段（如 256MB，起始地址 `base_ptr`），再在用户态切分成成百上千个小激活张量 `ptr = base_ptr + offset`；
-    // 而 `cudaIpcGetMemHandle` 只认底层 `cudaMalloc` 分配段的起始地址 `base_ptr`（若直接传带偏移的子指针要么报错要么在打开时被悄悄向下对齐丢掉偏移）！
-    // 因此必须导出 `(handle_of_base_ptr, offset = ptr - base_ptr)` 二元组，对端在下方 `register_graph_buffers` 中通过 `ipc_handles_` 字典对同一个 `base_ptr` 句柄去重只 `cudaIpcOpenMemHandle` 映射一次，再加上各自的 `offsets[j][i]` 算出精确的对端张量地址！
     auto num_buffers = graph_unreg_buffers_.size();
     auto handle_sz = sizeof(cudaIpcMemHandle_t);
     std::string handles(handle_sz * num_buffers, static_cast<char>(0));
@@ -170,8 +156,6 @@ class CustomAllreduce {
     for (int i = 0; i < num_buffers; i++) {
       auto ptr = graph_unreg_buffers_[i];
       void* base_ptr;
-      // note: must share the base address of each allocation, or we get wrong
-      // address
       if (cuPointerGetAttribute(&base_ptr, rangeStartAddrAttr,
                                 (CUdeviceptr)ptr) != CUDA_SUCCESS)
         throw std::runtime_error("failed to get pointer attr");
@@ -189,9 +173,7 @@ class CustomAllreduce {
           std::to_string(d_rank_data_base_ + num - d_rank_data_end_));
   }
 
-  /**
-   * Register already-shared IPC pointers.
-   */
+  /* 将构造期已经跨卡共享好的静态缓冲区指针数组写入设备端 d_rank_data_base_ 下一槽位，并登记到主机侧查找表 buffers_。 */
   void register_buffer(void** ptrs) {
     check_rank_data_capacity();
     RankData data;
@@ -204,13 +186,11 @@ class CustomAllreduce {
     buffers_[ptrs[rank_]] = d_data;
   }
 
-  // Note: when registering graph buffers, we intentionally choose to not
-  // deduplicate the addresses. That means if the allocator reuses some
-  // addresses, they will be registered again. This is to account for the
-  // remote possibility of different allocation patterns between ranks. For
-  // example, rank 1 may get the same input address for the second allreduce,
-  // but rank 2 got a different address. IPC handles have internal reference
-  // counting mechanism so overhead should be small.
+  /*
+   * 在 CUDA Graph 录制完毕后，用全组汇总来的 handles 与 offsets 构造完整的 RankData 数组，
+   * 一次性拷入录制期预留的设备端槽位区间 [d_rank_data_base_, d_rank_data_base_ + num_buffers) 并推进基址游标。
+   * 注意此处故意不对相同地址去重合并槽位：以防极少数情况下某张卡复用了上一层内存地址而另一张卡分配了新地址导致配对错位。
+   */
   void register_graph_buffers(
       const std::vector<std::string>& handles,
       const std::vector<std::vector<int64_t>>& offsets) {
@@ -238,14 +218,13 @@ class CustomAllreduce {
     graph_unreg_buffers_.clear();
   }
 
-  /**
-   * Performs allreduce, assuming input has already been registered.
-   *
-   * Block and grid default configs are results after careful grid search.
-   * Using 36 blocks give the best or close to the best runtime on the devices
-   * I tried: A100, A10, A30, T4, V100. You'll notice that NCCL kernels also
-   * only take a small amount of SMs. Not quite sure the underlying reason,
-   * but my guess is that too many SMs will cause contention on NVLink bus.
+  /*
+   * 向指定 CUDA Stream 发射 1-stage 或 2-stage 自定义 AllReduce 核函数：
+   *   1. 校验输入元素个数能凑成完整的 16 字节向量包 P；
+   *   2. 查询当前 stream 是否正在录制 CUDA Graph：若正在录图则预留下一个 d_rank_data_base_ 槽位并将 input 压入待注册队列；
+   *      若非录图（Eager 模式，外层已拷入静态中转区）则直接从 buffers_ 字典查出预注册槽位；
+   *   3. 按组大小与张量字节数选择核函数（支持通过环境变量 VLLM_CUSTOM_ALLREDUCE_ALGO 强制指定）：
+   *      双卡始终走 1-stage；4 卡 <512KB 或 8 卡 <256KB 走低延迟 1-stage，更大尺寸自动切换为省带宽的 2-stage。
    */
   template <typename T>
   void allreduce(cudaStream_t stream, T* input, T* output, int size,
@@ -281,7 +260,6 @@ class CustomAllreduce {
     auto bytes = size * sizeof(typename packed_t<T>::P);
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
-    // Check environment variable once
     const char* env_algo = std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO");
     bool force_1stage = false;
     bool force_2stage = false;
@@ -354,6 +332,7 @@ class CustomAllreduce {
                                     void* local_buffer, uint32_t* epochs,
                                     int size, int stage_size_bytes);
 
+  /* 析构时遍历关闭所有通过 cudaIpcOpenMemHandle 映射进本进程的对端显存段句柄。 */
   ~CustomAllreduce() {
     for (auto [_, ptr] : ipc_handles_) {
       CUDACHECK(cudaIpcCloseMemHandle(ptr));
@@ -361,10 +340,4 @@ class CustomAllreduce {
   }
 };
 
-/**
- * To inspect PTX/SASS, copy paste this header file to compiler explorer and
- * add a template instantiation:
- * template void vllm::CustomAllreduce::allreduce<half>(cudaStream_t, half *,
- *                                                       half *, int, int, int);
- */
 }  // namespace vllm

@@ -25,6 +25,7 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 
 logger = init_logger(__name__)
 
+# 网络字节序打包 3 个 32 位无符号整数端口号（分别给 device_group、cpu_group 与 tcp_store_group 使用）。
 _PORTS_FMT = "!3I"
 
 
@@ -38,6 +39,7 @@ def _allocate_group_ports(
     Called by rank 0 only.  Returns ``(ports, sockets)`` with the
     sockets still open.
     """
+    # 仅由子组局部 rank 0 调用：向内核申请并监听 3 个空闲 TCP 端口（保持 socket 打开防止建链前被其他进程抢占），打包写入外部协调 Store。
     socks: list[socket.socket] = []
     ports: list[int] = []
     for _ in range(3):
@@ -55,29 +57,14 @@ def _fetch_group_ports(key: str, coord_store: Store) -> list[int]:
 
     Blocks until the key is available.
     """
+    # 非 0 号成员阻塞等待并从协调 Store 中读取解包出子组 rank 0 发布的 3 个监听端口号。
     return list(struct.unpack(_PORTS_FMT, coord_store.get(key)))
 
 
-""" 这里的“无状态”，不是指这个类自己内部没有状态（它内部照样持有 Socket、TCPStore 和 NCCL 通信器句柄），
-而是指它“不触碰、不依赖、也不污染 PyTorch torch.distributed 的模块级全局单例状态（即默认的 WORLD 组和
-全局注册表 _world.pg_map）”。
-
-要理解为什么要做这个东西，对比一下标准 PyTorch 分布式的设计局限就一目了然了：
-
-1. 标准 GroupCoordinator（有全局状态）卡在哪里？
-PyTorch 原生的 torch.distributed 是一个强依赖进程级全局单例的设计：
-
-一个进程通常只能调用一次 torch.distributed.init_process_group()，一旦调完，全局 WORLD 组里有哪几张卡（比如 
-GPU 0~7 共 8 个进程）就彻底焊死在 PyTorch 内部的 _world 全局变量里了。
-后续无论是调 new_group 还是 split_group 创建子组，新组的成员都只能是全局 WORLD 组的子集，而且建组时全局所有
-进程都必须同步参与。
-这在动态场景下会直接卡死：
-在线弹性扩缩容 / 容错恢复（Elastic EP）：8 张卡正在跑推理，流量激增想动态新加 8 张卡进来组成 16 卡的 EP 组；
-或者某台机器故障想摘除重连。按标准 PyTorch 的机制，必须把原来正在跑的 8 张卡的全局 WORLD 组彻底销毁重建——一销毁，
-连原本单机内好端端的 TP/PP 组也跟着一起陪葬，推理服务直接中断。
-跨集群临时组网（如 RLHF 训推分离传权重）：训练进程池有自己的 WORLD 组，vLLM 推理进程池也有自己的 WORLD 组。两边
-各自都已经调过 init_process_group 了，想把训练侧的某张卡和推理侧的几张卡临时拉进同一个通信组同步权重，标准 
-PyTorch API 根本做不到。 """
+# 不依赖 PyTorch 全局单例状态（默认 WORLD 组与 _world.pg_map 注册表）的无状态通信组协调器，也是 CudaCommunicator 的第二个上游构造方。
+# 设计背景：标准 PyTorch init_process_group / new_group 一旦初始化就固定了全局 WORLD 成员，在线弹性扩缩容（Elastic EP）或跨集群临时组网时
+# 无法在不中断现有 TP/PP 组的前提下动态增删 GPU 节点。本类直接构造独立的 C++ ProcessGroupNCCL、ProcessGroupGloo 与 StatelessProcessGroup，
+# 并将全局拓扑映射与 tcp_store_group 显式传给 CudaCommunicator，支持在不触碰全局状态的前提下随时后台新建和销毁通信组。
 class StatelessGroupCoordinator(GroupCoordinator):
     """
     A stateless version of the GroupCoordinator class in parallel_state,
@@ -101,6 +88,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
         global_world_size: int = 1,
         use_all2all: bool = False,
     ):
+        # 协商三组独立 TCP 端口，分别初始化无状态设备组、无状态 Gloo CPU 组与纯 TCPStore 控制组，并构造对应的 CudaCommunicator。
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
         _register_group(self)
@@ -121,8 +109,6 @@ class StatelessGroupCoordinator(GroupCoordinator):
         self_cpu_group = None
         self_tcp_store_group = None
 
-        """完全不调 torch.distributed.init_process_group 和 new_group，而是：
-自己做端口协调  """
         from vllm.platforms import current_platform
 
         backend = str(torch_distributed_backend)
@@ -133,6 +119,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
                 self.world_size = len(ranks)
                 self.rank_in_group = ranks.index(self.rank)
 
+                # 子组局部 rank 0 分配并发布 3 个端口，其余成员读取该 3 个端口。
                 key = f"{group_name}_{idx}"
                 if self.rank_in_group == 0:
                     ports, socks = _allocate_group_ports(
@@ -145,9 +132,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
                     socks = []
                 device_port, cpu_port, tcp_store_port = ports
 
-                """ 直接构造 C++ 底层通信对象：stateless_init_torch_distributed_process_group
-                直接实例化 C++ 层的 TCPStore + ProcessGroupNCCL / ProcessGroupGloo，不往 PyTorch 的 
-                _world.pg_map 全局字典里写任何东西。 """
+                # 直接实例化底层 C++ ProcessGroupNCCL 与 ProcessGroupGloo（不写入 PyTorch _world.pg_map 全局注册表）。
                 device_group = stateless_init_torch_distributed_process_group(
                     host=host,
                     port=device_port,
@@ -166,11 +151,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
                     group_name=f"{self.unique_name}_cpu",
                     listen_socket=socks[1] if socks else None,
                 )
-                """ 自带 tcp_store_group 替代高层 torch.distributed.* 调用：因为绕开了 _world.pg_map，PyTorch 很多高层函数
-                （如 dist.broadcast、dist.get_process_group_ranks）内部查不到全局注册表会直接报错（你在 base_device_communicator.py 
-                里看到的 is_stateless = _world.pg_map.get(cpu_group, None) is None 分支就是为此而设）。所以它额外建了一个基于纯 
-                TCPStore 键值读写的 StatelessProcessGroup，把元数据广播、对象收发、barrier 全改走 tcp_store_group，而 GPU 张量
-                直接走不依赖 PyTorch 全局状态的 CudaCommunicator（PyNcclCommunicator） """
+                # 额外构建基于独立 TCPStore 的 StatelessProcessGroup：用于替代依赖全局 pg_map 的 dist.broadcast_object_list 等高层控制面操作。
                 tcp_store_group = StatelessProcessGroup.create(
                     host=host,
                     port=tcp_store_port,
@@ -207,18 +188,9 @@ class StatelessGroupCoordinator(GroupCoordinator):
         else:
             self.device = torch.device("cpu")
 
-        # [CUDA-COMM-DEEPDIVE: STEP03-STATELESS-COORDINATOR-INIT]
-        # 明确结论：这是 `CudaCommunicator` 的第二个上游构造入口——专为 Elastic EP（弹性专家并行在线扩缩容）设计的无状态协调器！
-        # 调用上下文：当开启 `enable_elastic_ep=True` 时，`initialize_model_parallel` 或在线扩缩容引擎通过 `_init_stateless_group`
-        # 创建 `_DP`、`_EP`、`_EPLB` 组。为什么不用普通 `GroupCoordinator`？因为 PyTorch 默认全局 `WORLD` 组一旦初始化就焊死了参与进程集合，
-        # 无法在不销毁整个集群的情况下动态增删 GPU 节点；而 `StatelessGroupCoordinator` 独立绑定了 3 个临时 TCP 监听端口，分别构建：
-        #   1) `self.device_group`：无状态 `ProcessGroupNCCL`；
-        #   2) `self.cpu_group`：无状态 `ProcessGroupGloo`；
-        #   3) `self.tcp_store_group`：纯 Python `TCPStore` 封装的 `StatelessProcessGroup`。
-        # 注意下方调用 `CudaCommunicator` 时比普通 `GroupCoordinator` 多传了三个关键参数：
-        #   - `global_ranks=self.ranks` 与 `global_world_size=global_world_size`：因为无状态 `cpu_group` 不在 PyTorch 全局 `_world.pg_map` 注册表中，
-        #     父类 `DeviceCommunicatorBase.__init__` 无法调 `dist.get_process_group_ranks()` 反查全局 rank，必须显式传入（见 `STEP05`）；
-        #   - `tcp_store_group=self.tcp_store_group`：传给 `PyNcclCommunicator` 和 `All2AllManager` 替代 Gloo 做轻量级 TCP 元数据与 `ncclUniqueId` 交换！
+        # 构造无状态组关联的 CudaCommunicator：
+        # 相比普通 GroupCoordinator，此处必须显式传入 global_ranks、global_world_size（供基类在无 pg_map 时建立局部到全局序号映射）
+        # 以及 tcp_store_group（供 PyNcclCommunicator 与 All2AllManager 交换 128B ncclUniqueId 及 RDMA 建连信息）。
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
         if use_device_communicator and self.world_size > 1:
@@ -245,6 +217,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
         self.use_cpu_custom_send_recv = False
 
     def destroy(self):
+        # 按自上而下的反向依赖顺序销毁：先关闭 CudaCommunicator（释放 PyNCCL 与 All2All 句柄），再销毁底层无状态设备组与 CPU 组。
         if self.device_communicator:
             self.device_communicator.destroy()
         if self.device_group:
@@ -257,6 +230,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
         return self.world_size
 
     def broadcast(self, input_: torch.Tensor, src: int = 0):
+        # 无状态组张量广播：CUDA 张量直接走 CudaCommunicator.broadcast（PyNCCL），CPU 张量走 TCPStore 广播。
         if self.world_size == 1:
             return input_
 
@@ -411,6 +385,8 @@ class StatelessGroupCoordinator(GroupCoordinator):
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
     ) -> torch.Tensor | None:
+        # 无状态组下的张量收集：因无状态组不能调用基类的 torch.distributed.gather，改为非目标节点调用 device_communicator.send 发送，
+        # 目标节点 dst 循环调用 device_communicator.recv 收齐后沿 dim 维拼接返回。
         if self.world_size == 1:
             return input_
 

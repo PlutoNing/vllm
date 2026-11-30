@@ -9,11 +9,18 @@
 
 #include "custom_all_reduce.cuh"
 
-// Fake pointer type, must match fptr_t type in ops.h.
-// We use this type alias to indicate when pointers are passed in as int64_t.
+/*
+ * 自定义 AllReduce 与跨进程 CUDA/HIP IPC 缓冲区管理的 LibTorch Stable ABI 绑定实现。
+ * 供 Python 层 vllm._custom_ops (custom_all_reduce.py) 调用，用 64 位有符号整数 fptr_t 跨语言传递 C++ 对象与设备裸指针。
+ */
 using fptr_t = int64_t;
 static_assert(sizeof(void*) == sizeof(fptr_t));
 
+/*
+ * 创建底层 vllm::CustomAllreduce 实例并返回其堆对象地址句柄：
+ * fake_ipc_ptrs 为全组各卡 meta_ptrs 的设备地址列表（头部为 Signal 栅栏区，后部为 2-stage 临时缓冲区），
+ * rank_data 为本卡私有的 8MB RankData 设备端指针槽位池。
+ */
 fptr_t init_custom_ar(const std::vector<fptr_t>& fake_ipc_ptrs,
                       torch::stable::Tensor& rank_data, int64_t rank,
                       bool fully_connected) {
@@ -34,21 +41,11 @@ fptr_t init_custom_ar(const std::vector<fptr_t>& fake_ipc_ptrs,
       world_size, fully_connected);
 }
 
-/**
- * Make sure tensor t's data lies completely within ((char)t.data_ptr()) +
- * t.numel() * t.element_size(). This is slightly weaker than t.is_contiguous()
- * because it allows transpose of contiguous slice (i.e. slicing the first
- * dimension). Currently, we require this because stride information is not
- * passed into the kernels and we treat input tensors as flat.
- *
- * Examples
- * A = torch.zeros(3, 3, 3)
- * 1. A: OK
- * 2. A[1:]: OK
- * 3. A.permute(2, 0, 1): OK
- * 4. A[1:].permute(2, 0, 1): OK
- * 5. A[None].expand(2, -1, -1, -1): Not OK
- * 6. A[:, 1:, 1:]: Not OK
+/*
+ * 弱连续（Weak Contiguous）校验函数：
+ * 因为底层归约核函数把张量视为没有跨步空洞的一维平坦数组逐元素相加（不关心多维逻辑排列顺序），
+ * 所以除了标准连续张量外，对连续切片再做维度置换（如 A[1:].permute(2, 0, 1)，底层元素依然紧密占满 [data_ptr, data_ptr + nbytes) 区间）同样合法，
+ * 只需校验底层 Storage 剩余字节数恰好等于逻辑元素总字节数（注意调用方所有卡上的置换方式必须一致）。
  */
 bool _is_weak_contiguous(torch::stable::Tensor& t) {
   if (t.is_contiguous()) {
@@ -60,21 +57,15 @@ bool _is_weak_contiguous(torch::stable::Tensor& t) {
          static_cast<int64_t>(t.numel() * t.element_size());
 }
 
-/**
- * Performs an out-of-place allreduce and stores result in out.
- *
- * If _reg_buffer is null, assumes inp.data_ptr() is already IPC-registered.
- * Otherwise, _reg_buffer is assumed to be IPC-registered and inp is first
- * copied into _reg_buffer.
+/*
+ * 执行非原地跨卡自定义 AllReduce 的 C++ 算子入口（由 Python CustomAllreduce.all_reduce 调用）：
+ *   - 当 _reg_buffer != 0（Eager 模式）：输入张量 inp 来自普通分配器尚未跨卡映射，先在当前计算流上发起异步 cudaMemcpyAsync
+ *     将其拷入构造期已注册好 IPC 映射的静态缓冲区 reg_buffer，再对 reg_buffer 启动核函数；
+ *   - 当 _reg_buffer == 0（CUDA Graph 录制期）：跳过拷贝，直接将 inp 自身的设备指针传给 fa->allreduce 记录零拷贝槽位。
  */
 void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                 torch::stable::Tensor& out, fptr_t _reg_buffer,
                 int64_t reg_buffer_sz_bytes) {
-  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（C++ Torch Custom Op 入口与 Eager/Graph 缓冲区路由）
-  // 明确结论：由 `CustomAllreduce.all_reduce()` 调用，根据 `_reg_buffer` 是否为 0 自动切换“Eager 拷贝中转”与“CUDA Graph 原地零拷贝直读”：
-  //   - 当 `_reg_buffer != 0`（Eager 模式）：校验 `input_size <= reg_buffer_sz_bytes` 后，在当前计算流 `stream` 上发一条异步 D2D `cudaMemcpyAsync`
-  //     把未注册的 `inp` 拷入构造期已跨进程映射好 IPC 的 `_reg_buffer`，再把 `_reg_buffer` 传给下方 `fa->allreduce`；
-  //   - 当 `_reg_buffer == 0`（CUDA Graph Capture 模式）：跳过 `cudaMemcpyAsync`，直接把 `inp.mutable_data_ptr()` 原址传给 `fa->allreduce`！
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   const torch::stable::accelerator::DeviceGuard device_guard(
       inp.get_device_index());
@@ -120,12 +111,15 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
   }
 }
 
+/* 销毁 C++ CustomAllreduce 实例（触发其析构函数关闭动态打开的对端 IPC 内存句柄）。 */
 void dispose(fptr_t _fa) {
   delete reinterpret_cast<vllm::CustomAllreduce*>(_fa);
 }
 
+/* 返回单个 Signal 栅栏结构体的字节大小，供 Python 层计算 meta_ptrs 缓冲区总容量。 */
 int64_t meta_size() { return sizeof(vllm::Signal); }
 
+/* 将已跨卡共享的一组设备地址（如 buffer_ptrs 或 MNNVL 单播基址）注册进设备端 RankData 表。 */
 void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   STD_TORCH_CHECK(fake_ipc_ptrs.size() == fa->world_size_);
@@ -136,7 +130,7 @@ void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
   fa->register_buffer(ipc_ptrs);
 }
 
-// Use vector<int64_t> to represent byte data for python binding compatibility.
+/* 导出 CUDA Graph 录制期间收集的 IPC 句柄字节流（转为 int64 数组适配稳定绑定接口）与段内字节偏移列表。 */
 std::tuple<std::vector<int64_t>, std::vector<int64_t>>
 get_graph_buffer_ipc_meta(fptr_t _fa) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
@@ -145,7 +139,7 @@ get_graph_buffer_ipc_meta(fptr_t _fa) {
   return std::make_tuple(bytes, offsets);
 }
 
-// Use vector<int64_t> to represent byte data for python binding compatibility.
+/* 接收全组广播收集齐的 CUDA Graph IPC 句柄与偏移列表，打开对端映射并回填设备端指针表。 */
 void register_graph_buffers(fptr_t _fa,
                             const std::vector<std::vector<int64_t>>& handles,
                             const std::vector<std::vector<int64_t>>& offsets) {
@@ -159,16 +153,15 @@ void register_graph_buffers(fptr_t _fa,
   fa->register_graph_buffers(bytes, offsets);
 }
 
+/*
+ * 在当前 GPU 上分配一块独立物理显存清零后导出其跨进程 IPC 句柄（存入一维 CPU ByteTensor 返回）：
+ *   1. 临时切换线程捕获模式为 cudaStreamCaptureModeRelaxed，允许在外部流处于捕获态时安全执行 cudaMalloc；
+ *   2. 在 AMD ROCm 平台上必须使用 hipExtMallocWithFlags(..., hipDeviceMallocUncached) 分配细粒度非缓存显存，
+ *      否则 MI200/MI300 GPU 轮询 Signal 标志位时会一直读到本地陈旧的二级缓存副本而死锁；
+ *   3. 同步清零整块显存后调用 cudaIpcGetMemHandle 生成可序列化的 IPC 句柄供 Python Gloo 组广播。
+ */
 std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
     int64_t size) {
-  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（CUDA IPC 物理显存分配与 64B 跨进程句柄导出）
-  // 硬件/OS 驱动层交互全流程：
-  //   1) 临时将当前线程的 Stream Capture 模式切换为 `cudaStreamCaptureModeRelaxed`，防止外部正处于捕图状态时拒绝调用 `cudaMalloc`；
-  //   2) CUDA 上调 `cudaMalloc` 向 `nvidia.ko` 申请独立物理 HBM 段；ROCm 上必须调 `hipExtMallocWithFlags(..., hipDeviceMallocUncached)` 分配绕过二级缓存的
-  //      细粒度一致性（Fine-grained Uncached）显存，否则 MI200/MI300 上跨卡自旋轮询 `Signal` 标志位会一直命中陈旧的本地 L2 Cache 死循环卡死！
-  //   3) 清零同步后调 `cudaIpcGetMemHandle` 生成 64 字节 `cudaIpcMemHandle_t` 放入 CPU `ByteTensor` 返回 Python 经 Gloo 广播；
-  //   4) 对端进程收到这 64 字节后调下方 `open_mem_handle -> cudaIpcOpenMemHandle(..., cudaIpcMemLazyEnablePeerAccess)`：
-  //      内核驱动在调用方 GPU 的 MMU 页表中直接插入指向源 GPU HBM 物理页的 NVLink / PCIe BAR1 P2P 页表项（PTE），返回本卡可直接解引用的设备虚拟地址 `ipc_ptr`！
   int device_index;
   STD_CUDA_CHECK(cudaGetDevice(&device_index));
   const torch::stable::accelerator::DeviceGuard device_guard(device_index);
@@ -177,9 +170,7 @@ std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
   const cudaStream_t stream = get_current_cuda_stream(device_index);
   STD_CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
 
-  // Allocate buffer
 #if defined(USE_ROCM)
-  // data buffers need to be "uncached" for signal on MI200
   STD_CUDA_CHECK(
       hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached));
 #else
@@ -189,8 +180,6 @@ std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
   STD_CUDA_CHECK(cudaStreamSynchronize(stream));
   STD_CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
 
-  // Create IPC memhandle for the allocated buffer.
-  // Will use it in open_mem_handle.
   auto handle = torch::stable::empty(
       {static_cast<int64_t>(sizeof(cudaIpcMemHandle_t))},
       torch::headeronly::ScalarType::Byte, std::nullopt,
@@ -201,6 +190,7 @@ std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
   return std::make_tuple(reinterpret_cast<fptr_t>(buffer), handle);
 }
 
+/* 在本卡上打开对端传来的 IPC 内存句柄 ByteTensor，启用 P2P 延迟页表映射并返回映射后的设备虚拟地址。 */
 fptr_t open_mem_handle(torch::stable::Tensor& mem_handle) {
   void* ipc_ptr;
   STD_CUDA_CHECK(cudaIpcOpenMemHandle(
@@ -210,6 +200,7 @@ fptr_t open_mem_handle(torch::stable::Tensor& mem_handle) {
   return reinterpret_cast<fptr_t>(ipc_ptr);
 }
 
+/* 释放由 allocate_shared_buffer_and_handle 分配的本卡物理显存。 */
 void free_shared_buffer(fptr_t buffer) {
   STD_CUDA_CHECK(cudaFree(reinterpret_cast<void*>(buffer)));
 }

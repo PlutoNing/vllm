@@ -8,8 +8,13 @@
 #include "custom_all_reduce.cuh"
 #include "custom_all_gather_reduce_scatter.cuh"
 
+/*
+ * 自定义低延迟 AllGather 与 ReduceScatter 的主机侧核函数发射器及 LibTorch Stable 绑定入口。
+ * 上游调用方为 vllm/distributed/device_communicators/custom_all_reduce.py 中的 custom_all_gather 与 custom_reduce_scatter。
+ */
 namespace vllm {
 
+/* 单机 IPC AllGather 发射器：查表取出静态 IPC 中转缓冲在全组各卡上的地址，按 16B CopyPack 粒度启动 cross_device_all_gather。 */
 void CustomAllreduce::allgather(cudaStream_t stream, void* input, void* output,
                                 int size_bytes, int threads, int block_limit) {
   if (size_bytes % sizeof(CopyPack) != 0)
@@ -41,6 +46,11 @@ void CustomAllreduce::allgather(cudaStream_t stream, void* input, void* output,
 #undef AG_CASE
 }
 
+/*
+ * MNNVL Lamport 多播 AllGather 发射器（支持 2/4/6/8/16 卡）：
+ * 在 CUDA >= 12.0 上通过 cudaLaunchKernelEx 开启 cudaLaunchAttributeProgrammaticStreamSerialization（PDL），
+ * 允许核函数内发出多播写后立即唤醒同一 CUDA Stream 上的后继算子，隐藏清理旧槽位哨兵的尾开销。
+ */
 template <typename T>
 void CustomAllreduce::mnnvl_lamport_allgather(cudaStream_t stream, T* input,
                                               T* output, void* local_buffer,
@@ -100,6 +110,7 @@ void CustomAllreduce::mnnvl_lamport_allgather(cudaStream_t stream, T* input,
 #undef MNNVL_LAMPORT_AG_LAUNCH
 }
 
+/* 单机 IPC ReduceScatter 发射器：校验每份输出分片满足 16B 对齐后启动 cross_device_reduce_scatter。 */
 template <typename T>
 void CustomAllreduce::reduce_scatter(cudaStream_t stream, T* input, T* output,
                                      int size, int threads, int block_limit) {
@@ -131,6 +142,10 @@ void CustomAllreduce::reduce_scatter(cudaStream_t stream, T* input, T* output,
 #undef RS_CASE
 }
 
+/*
+ * MNNVL Lamport ReduceScatter 发射器（支持 2/4/6/8/16 卡）：
+ * 启动总块数 blocks = blocks_per_rank * world_size_（使每个目标 rank 精确分到 blocks_per_rank 个 CTA 并行负责推入或本地求和），同样开启 PDL 重叠。
+ */
 template <typename T>
 void CustomAllreduce::mnnvl_lamport_reduce_scatter(cudaStream_t stream,
                                                    T* input, T* output,
@@ -198,6 +213,7 @@ static_assert(sizeof(void*) == sizeof(fptr_t));
 
 bool _is_weak_contiguous(torch::stable::Tensor& t);
 
+/* 单机 IPC AllGather 算子绑定入口：先将 inp 异步拷入预注册的静态 IPC 缓冲 reg_buffer，再调用 fa->allgather 跨卡拉取拼入 out。 */
 void custom_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
                        torch::stable::Tensor& out, fptr_t _reg_buffer,
                        int64_t reg_buffer_sz_bytes) {
@@ -219,6 +235,7 @@ void custom_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
   fa->allgather(stream, reg_buffer, out.mutable_data_ptr(), input_size);
 }
 
+/* MNNVL Lamport 多播 AllGather 算子绑定入口：无需预拷贝 inp，直接读取 inp 向 multicast_buffer 多播并从 local_buffer 收集写入 out。 */
 void mnnvl_lamport_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
                               torch::stable::Tensor& out, fptr_t _local_buffer,
                               fptr_t _multicast_buffer, fptr_t _epoch_buffer,
@@ -268,6 +285,7 @@ void mnnvl_lamport_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
   }
 }
 
+/* 单机 IPC ReduceScatter 算子绑定入口：将 inp 异步拷入静态 IPC 缓冲 reg_buffer 后按元素精度分派 fa->reduce_scatter。 */
 void custom_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
                            torch::stable::Tensor& out, fptr_t _reg_buffer,
                            int64_t reg_buffer_sz_bytes) {
@@ -313,6 +331,7 @@ void custom_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
   }
 }
 
+/* MNNVL Lamport ReduceScatter 算子绑定入口：直接从 inp 将对应分片单播推入对端对称缓冲并在本卡求和写入 out。 */
 void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
                                   torch::stable::Tensor& out,
                                   fptr_t _local_buffer, fptr_t _epoch_buffer,

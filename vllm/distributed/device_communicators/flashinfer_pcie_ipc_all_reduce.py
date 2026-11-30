@@ -38,20 +38,22 @@ except ImportError:
     _pcie_ipc_available = False
 
 
+# 面向无 NVLink 的单机 2/4/8 卡纯 PCIe CUDA 服务器的低延迟小批次 AllReduce 包装器（需设置 VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1）。
+# 存在背景：vLLM 内置 CustomAllreduce 在单机超过 2 卡（如 TP=4/8）且无 NVLink 全互联时会直接禁用；本类填补了纯 PCIe 多卡 Decode 小张量的加速空白。
+# 两阶段生命周期：
+#   1. CudaCommunicator.__init__ 阶段仅完成拓扑静态检查，self.workspace 保持为 None（模型加载与 KV Cache 探测期自动落回 PyNCCL）；
+#   2. GPUWorker 在录制 CUDA Graph 前夕调用文件底部的 warmup_flashinfer_pcie_ipc_allreduce -> setup()，按精确捕图批次列表完成显存分配与实测调优后正式启用。
 class FlashInferPcieIpcAllReduce:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce."""
 
-    # [CUDA-COMM-DEEPDIVE: STEP12-TORCH-SYMM-MEM-AND-FLASHINFER-AR-INIT]（续：无 NVLink 单机 4/8 卡救星 `FlashInferPcieIpcAllReduce`）
-    # 明确结论：前面 `CustomAllreduce` 在单机 `world_size > 2` 且无 NVLink（纯 PCIe）时会直接禁用（见 `STEP11` 关卡 4）；
-    # 本类正是为填补“单机 2/4/8 卡纯 PCIe 服务器小批次 Decode 低延迟归约”而生的可选后端（需显式开启 `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`）！
-    # 注意其两阶段生命周期：在 `CudaCommunicator.__init__` 构造时 `self.workspace` 保持 `None`（此时 `should_use` 恒返回 `False`，预热跑模型自动落到 PyNCCL），
-    # 直到 `GPUWorker` 在录制 CUDA Graph 前夕调用 `warmup_flashinfer_pcie_ipc_allreduce -> setup()` 针对精确的 `cudagraph_capture_sizes` 实测调优落盘 JSON 缓存并绑定当前 Stream 后才正式激活！
     def __init__(
         self,
         group: ProcessGroup,
         tune_group: ProcessGroup,
         device: int | str | torch.device,
     ) -> None:
+        # 校验 FlashInfer 版本支持、CUDA 平台、组大小（2/4/8）以及全组成员同机条件。
+        # 参数中 group 为 NCCL 数据面组，tune_group 为 Gloo CPU 控制面组（供后续 setup 阶段交换 autotune 耗时结果）。
         self.disabled = True
         self.group = group
         self.tune_group = tune_group
@@ -106,6 +108,8 @@ class FlashInferPcieIpcAllReduce:
         tune_cache: Path,
     ) -> None:
         """Allocate, tune, and prepare the exact graph-capture shapes."""
+        # 由 warmup_flashinfer_pcie_ipc_allreduce 在进入 CUDA Graph 捕图前调用：
+        # 按最大捕图 batch * hidden_dim 分配跨卡 PCIe IPC 工作区，对未命中磁盘缓存的形状执行实测搜索调优，并预生成全部捕图形状的执行计划。
         if self.disabled or self.workspace is not None:
             return
         if dtype not in _SUPPORTED_DTYPES:
@@ -141,6 +145,8 @@ class FlashInferPcieIpcAllReduce:
         # tune() reuses a complete persisted cache and profiles only cache
         # misses. It is deliberately mandatory: FlashInfer's seed policy was
         # substantially slower than NCCL for the target TP4 decode workload.
+        # PcieIpcAllReduceWorkspace 内部实施严格的单 CUDA Stream 访问守卫（防止多流并发写坏同一块静态 IPC 缓冲区），
+        # 因此调优前后均需同步设备并调用 rebind_stream 将守卫绑定到当前活跃流上。
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         workspace.tune(
@@ -161,6 +167,7 @@ class FlashInferPcieIpcAllReduce:
         )
 
     def should_use(self, inp: torch.Tensor) -> bool:
+        # CudaCommunicator.all_reduce 第 3 关准入检查：要求已完成 setup 初始化、连续二维 CUDA 张量、列数等于 hidden_dim 且形状已被 workspace 支持。
         workspace = self.workspace
         return bool(
             not self.disabled
@@ -174,12 +181,16 @@ class FlashInferPcieIpcAllReduce:
         )
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
+        # 调用底层 PCIe IPC 工作区执行跨卡归约并返回新张量。
         assert self.workspace is not None
         return self.workspace.all_reduce(inp)
 
     @contextmanager
     def capture(self):
         """Move the single-stream workspace to and from the capture stream."""
+        # 由 GroupCoordinator.graph_capture() 包裹调用：
+        # 录制 CUDA Graph 时会切换到一个专用的新建 capture stream，进入时同步旧流并将 workspace 的单流守卫重绑到该捕图流（供捕图前的 warmup 使用），
+        # 退出捕图流切回常规计算流时在 finally 中再次同步并重绑回主计算流。
         workspace = self.workspace
         if workspace is None:
             yield
@@ -198,6 +209,7 @@ class FlashInferPcieIpcAllReduce:
             workspace.rebind_stream()
 
     def destroy(self) -> None:
+        # 销毁底层 PCIe IPC 工作区并释放跨卡映射显存（由 CudaCommunicator.destroy 调用）。
         workspace = self.workspace
         if workspace is not None:
             workspace.destroy()
@@ -206,6 +218,7 @@ class FlashInferPcieIpcAllReduce:
 
 def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     """Initialize the TP PCIe IPC backend immediately before graph capture."""
+    # 由 GPUWorker 在模型加载完毕、准备进入编译与 CUDA Graph 捕图前调用的顶层预热钩子。
     from vllm.distributed.device_communicators.cuda_communicator import (
         CudaCommunicator,
     )
@@ -221,6 +234,7 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     pcie_comm = communicator.fi_pcie_ipc_ar_comm
     if pcie_comm is None or pcie_comm.disabled:
         return
+    # 若开启了双微批并发（DBO / multi-ubatch），两个微批会在不同 CUDA Stream 上并发执行，违反本工作区的单流独占约束，因此主动禁用降级。
     if worker.vllm_config.parallel_config.use_ubatching:
         logger.warning_once(
             "FlashInfer PCIe IPC all-reduce does not yet support DBO or "
@@ -233,6 +247,7 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     if not capture_sizes:
         return
 
+    # 按当前 TP 组成员编号拼装专属的 autotune 缓存 JSON 路径（不同物理 PCIe 槽位组合的最优策略可能不同），触发 setup 完成分配与调优。
     base_cache = resolve_flashinfer_autotune_file(worker.model_runner)
     ranks = "-".join(str(rank) for rank in tp_group.ranks)
     tune_cache = base_cache.with_name(f"pcie_ipc_allreduce_tp_{ranks}.json")

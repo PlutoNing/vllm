@@ -22,11 +22,13 @@ except ImportError:
 logger = init_logger(__name__)
 
 
+# 基于 PyTorch 原生 torch.distributed._symmetric_memory 模块的 NVSwitch 多播归约通信器。
+# 上游由 CudaCommunicator.__init__ 在开启 VLLM_ALLREDUCE_USE_SYMM_MEM=1 时构造并挂在 self.symm_mem_comm 上，
+# 在 CudaCommunicator.all_reduce 瀑布流中排在第 7 关（位于 CustomAllreduce 之后、PyNcclCommunicator 之前），
+# 专门承接超过 CustomAllreduce 收窄阈值（如 SM90 8 卡 >256KB）且不超过 SYMM_MEM_ALL_REDUCE_MAX_SIZES（如 64MB）的中大型 BF16 张量。
 class SymmMemCommunicator:
-    # [CUDA-COMM-DEEPDIVE: STEP12-TORCH-SYMM-MEM-AND-FLASHINFER-AR-INIT]（PyTorch 原生对称显存通信器 `SymmMemCommunicator`）
-    # 明确结论：仅在开启 `VLLM_ALLREDUCE_USE_SYMM_MEM=1`、NVIDIA SM90/SM100/SM103/SM107 架构、且具备 NVSwitch 多播支持（`handle.multicast_ptr != 0`）时生效，
-    # 且硬编码 `self.dtype = torch.bfloat16`——**仅服务 BF16 张量（FP16/FP32 张量在 `should_use_symm_mem` 中直接返回 `False` 跳过）**！
-    # 初始化底层动作：调 `torch_symm_mem.empty` + `torch_symm_mem.rendezvous(self.buffer, self.group.group_name)` 通过 `cuMem` VMM 多播接口在全组卡间绑定 `multicast_ptr`。
+    # 各 GPU 架构下启用单跳硬件多播归约（multimem_all_reduce_）的组大小白名单；
+    # 未在此列表但位于 SYMM_MEM_ALL_REDUCE_MAX_SIZES 中的卡数（如 TP=2，或 SM100+ 的 TP=4）则走两阶段对读归约（two_shot_all_reduce_）。
     _WORLD_SIZES_MULTIMEM = {
         "9.0": [4, 6, 8],
         "10.0": [6, 8],
@@ -42,6 +44,7 @@ class SymmMemCommunicator:
         force_multimem: bool | None = None,
         max_size_override: int | None = None,
     ):
+        # 校验硬件架构（SM90/100/103/107）与组大小，预分配对称显存缓冲区并执行全组 cuMem 多播虚拟地址集体握手（rendezvous）。
         self.disabled = True
 
         if not symm_mem_available:
@@ -55,6 +58,7 @@ class SymmMemCommunicator:
         elif isinstance(device, str):
             device = torch.device(device)
         torch.accelerator.set_device_index(device)
+        # 当前底层算子配置固定仅支持 bfloat16 精度（FP16/FP32 张量会在 should_use_symm_mem 中直接跳过）。
         self.dtype = torch.bfloat16
         self.device = device
         self.group = group
@@ -92,6 +96,7 @@ class SymmMemCommunicator:
             self.max_size = SYMM_MEM_ALL_REDUCE_MAX_SIZES[self.device_capability][
                 self.world_size
             ]
+        # 通过 torch_symm_mem.empty 分配支持共享导出的 VMM 物理显存，再调用 rendezvous 完成跨进程句柄交换与 NVSwitch 多播地址绑定。
         try:
             self.buffer = torch_symm_mem.empty(
                 self.max_size // self.dtype.itemsize,
@@ -107,6 +112,7 @@ class SymmMemCommunicator:
                 str(e),
             )
             return
+        # 若底层拓扑不存在 NVSwitch 硬件多播支持（multicast_ptr 为 0），保持 disabled=True 退出。
         if handle.multicast_ptr == 0:
             logger.warning(
                 "SymmMemCommunicator: symmetric memory "
@@ -115,10 +121,12 @@ class SymmMemCommunicator:
             return
         self.force_multimem = force_multimem
         self.disabled = False
+        # 开启严格批次无关确定性模式时禁用硬件多播归约。
         if envs.VLLM_BATCH_INVARIANT:
             self.disabled = True
 
     def should_use_symm_mem(self, inp: torch.Tensor):
+        # 动态检查输入张量是否可使用本通信器：要求已启用、精度为 bfloat16、总字节数 4 字节对齐（至少偶数个 BF16 元素以支持向量化读写）且 <= max_size。
         if self.disabled:
             return False
         if inp.dtype != self.dtype:
@@ -131,12 +139,7 @@ class SymmMemCommunicator:
     def all_reduce(
         self, inp: torch.Tensor, *, out: torch.Tensor | None = None
     ) -> torch.Tensor | None:
-        # [CUDA-COMM-DEEPDIVE: STEP17-OTHER-AR-BACKENDS-RUNTIME]（`SymmMemCommunicator.all_reduce` 双算法硬件执行路径）
-        # 明确结论：先将 `inp` 展平拷入预注册的对称显存 `self.buffer`，随后按卡数二选一发射 PyTorch C++ 对称显存算子，最后拷出到 `out`：
-        #   - 当 `world_size` 在 `_WORLD_SIZES_MULTIMEM` 中（如 SM90 的 4/6/8 卡，SM100+ 的 6/8 卡）时：
-        #     走 `multimem_all_reduce_`——GPU SM 发射 PTX `multimem.ld_reduce.relaxed.sys.global.add` 由 NVSwitch 芯片在交换机内部直接读取全组 HBM 求和，
-        #     再用 `multimem.st` 一条指令多播写回所有卡 HBM，单卡进出带宽消耗恒为 `1x Read + 1x Write`（与卡数无关）！
-        #   - 其余受支持卡数（如 TP=2，或 SM100+ 的 TP=4）：走 `two_shot_all_reduce_`（各卡对读完成 ReduceScatter 后写回）。
+        # 执行非原地对称显存归约：将输入展平拷入预绑定的对称缓冲区 self.buffer 前段，发射归约算子后再拷回新分配的 out 张量。
         if not self.should_use_symm_mem(inp):
             return None
         if out is None:
@@ -154,6 +157,9 @@ class SymmMemCommunicator:
                 self.world_size in self._WORLD_SIZES_MULTIMEM[self.device_capability]
             )
 
+        # 按卡数分派底层 C++ 对称显存算子：
+        #   - multimem_all_reduce_：使用 PTX multimem.ld_reduce 指令由 NVSwitch 芯片在交换机内拉取全组数据求和，再用 multimem.st 多播写回各卡；
+        #   - two_shot_all_reduce_：不经多播交换机内归约，由各卡对读完成两阶段归约写回。
         if use_multimem:
             torch.ops.symm_mem.multimem_all_reduce_(
                 self.buffer[: inp.numel()], "sum", self.group.group_name

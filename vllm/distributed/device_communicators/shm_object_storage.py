@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+# 基于 POSIX 共享内存变长环形分配器与跨进程引用计数的单写多读键值对象存储系统。
+# 典型上游调用方为多模态输入跨进程缓存（ShmObjectStoreSenderCache / ShmObjectStoreReceiverCache）：
+# 前端/EngineCore 进程作为唯一写端（Writer），将体积较大的图像/视频特征张量或多模态条目 put 进共享内存，仅把轻量的 (key, address, monotonic_id)
+# 通过控制消息发给多个同机 TP Worker 读端（Readers）；各 Worker 读端凭地址直接从共享内存反序列化对象并在头部原子累加已读计数，
+# 写端在空间不足时按先进先出（FIFO）顺序回收所有已被全部读端消费完毕的旧对象。
+
 import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
@@ -19,6 +25,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
+# 支持变长连续内存块分配、尾部回绕与按回调惰性垃圾回收的底层单写多读共享内存环形缓冲区。
 class SingleWriterShmRingBuffer:
     """
     A single-writer, multiple-reader ring buffer implementation using shared
@@ -112,6 +119,8 @@ class SingleWriterShmRingBuffer:
         name: str | None = None,
         create: bool = False,
     ):
+        # 初始化或挂载容量为 data_buffer_size 字节的 POSIX 共享内存段。
+        # create=True 为写端（创建底层共享内存并在本地维护活跃块索引 self.metadata）；create=False 为读端（按名字挂载并屏蔽 resource_tracker 误删）。
         self.data_buffer_size = data_buffer_size
         self.is_writer = create
 
@@ -119,9 +128,12 @@ class SingleWriterShmRingBuffer:
         self.ID_MAX = 2**31  # exclusive, so 2**31 - 1 is the max value
         self.SIZE_NBYTES = 4
         # 4 bytes for id, 4 bytes for buffer size
+        # 每个分配块固定前置 8 字节块头：[4字节小端有符号单调递增 ID][4字节含本块头在内的块总字节数]。
         self.MD_SIZE = self.ID_NBYTES + self.SIZE_NBYTES
         self.monotonic_id_end = 0
         self.monotonic_id_start = 0
+        # 注意 data_buffer_start 与 data_buffer_end 采用单调增长的“虚拟偏移坐标”（仅在两者均越过整圈后同时减去 data_buffer_size 归一化），
+        # 这样无论是否发生环尾回绕，当前已占用的区间总跨度始终可以用线性减法 data_buffer_end - data_buffer_start 直接算出。
         self.data_buffer_start = 0
         self.data_buffer_end = 0
 
@@ -163,6 +175,7 @@ class SingleWriterShmRingBuffer:
 
     def clear(self) -> None:
         """Clear the ring buffer."""
+        # 清空写端维护的所有分配记录并将起止游标重置回 0。
         assert self.is_writer, "Only the writer can clear the buffer."
         self.metadata.clear()
         self.monotonic_id_end = 0
@@ -172,6 +185,7 @@ class SingleWriterShmRingBuffer:
 
     def close(self) -> None:
         """Close the shared memory."""
+        # 关闭本地共享内存映射；写端额外执行 unlink 清理 /dev/shm 文件。
         if hasattr(self, "shared_memory"):
             self.shared_memory.close()
             if self.is_writer:
@@ -195,11 +209,17 @@ class SingleWriterShmRingBuffer:
         Memory layout:
         `[4-byte monotonic_id][4-byte size][buffer data...]`
         """
+        # 在环形共享内存中切出一块物理连续的空间（业务载荷 size + 8B 头部），返回 (逻辑起始偏移 address, 单调递增块 ID)。
+        # 若空间不足则抛出 MemoryError，提示上层调用 free_buf 触发垃圾回收后重试。
         assert self.is_writer, "Only the writer can allocate buffers."
         assert size > 0, "Size must be greater than 0"
         assert self.shared_memory.buf is not None, "Buffer has been closed"
         size += self.MD_SIZE  # add metadata size to the buffer size
         # reset to beginning if the buffer does have enough contiguous space
+        # 环尾连续性检查与回绕算账（以环总长 100、当前 start=66、end=66、新申请含头共 size=48 为例）：
+        #   - 当前环内物理偏移 buffer_end_reset = 66 % 100 = 66，尾部只剩 34 字节装不下连续的 48 字节（不能把单个对象劈成两段）；
+        #   - 因此直接把新分配起点向上跳到下一圈开头：(66 // 100 + 1) * 100 = 100（物理偏移回到 0），尾部 34 字节留白跳过；
+        #   - 随后用线性跨度检查是否撞上队首尚未释放的最老块：occupied_size_new = 100 + 48 - 66 = 82 <= 100，说明环首 [0, 48) 未覆盖到 66，分配安全！
         buffer_end_reset = self.data_buffer_end % self.data_buffer_size
         if buffer_end_reset + size > self.data_buffer_size:
             buffer_end_reset = (
@@ -219,6 +239,7 @@ class SingleWriterShmRingBuffer:
             )
         self.data_buffer_end = buffer_end_reset
 
+        # 在物理偏移 buf_idx 处依次写入 4B 块 ID 与 4B 含头总长度，供读端在 access_buf 时做越界切片与防 ABA 覆盖校验。
         # first 4 bytes as the monotonic id
         buf_idx = self.data_buffer_end % self.data_buffer_size
         self.shared_memory.buf[buf_idx : buf_idx + self.ID_NBYTES] = self.int2byte(
@@ -240,6 +261,7 @@ class SingleWriterShmRingBuffer:
 
     @contextmanager
     def access_buf(self, address: int):
+        # 凭逻辑地址 address 访问对应的共享内存块：先解析前 8 字节拿到 (id, size)，再切出跳过 8B 块头后的纯业务载荷视图返回给调用方。
         assert self.shared_memory.buf is not None, "Buffer has been closed"
         buf_idx = address % self.data_buffer_size
 
@@ -272,7 +294,8 @@ class SingleWriterShmRingBuffer:
             nbytes (int, optional): The size of the buffer to free. If None,
                 frees the maximum size of the ring buffer.
         """
-
+        # 从队首最老的分配块（monotonic_id_start）开始按严格 FIFO 顺序扫描，调用回调 is_free_fn 判断读端是否已全部消费完毕：
+        # 只要队首可释放就推进 data_buffer_start，直到累计释放够 nbytes 或遇到第一个仍被读端占用的块为止，并返回本次被回收的所有 monotonic_id 区间。
         assert self.is_writer, "Only the writer can free buffers."
         logger.debug(
             "Freeing up space in the ring buffer, "
@@ -294,6 +317,7 @@ class SingleWriterShmRingBuffer:
                     self.monotonic_id_start = (
                         self.monotonic_id_start + 1
                     ) % self.ID_MAX
+                    # 将队首游标 data_buffer_start 推进到下一个存活块的起始地址（这样顺带把中间因环尾回绕跳过的尾部留白一并回收）；若已全空则归零。
                     if self.monotonic_id_start in self.metadata:
                         # pointing to the start addr of next allocation
                         self.data_buffer_start += (
@@ -306,6 +330,7 @@ class SingleWriterShmRingBuffer:
                     freed_bytes += metadata[1]
                 else:
                     # there are still readers, we cannot free the buffer
+                    # 环形缓冲区只能顺序推进队首，一旦队首最老块仍有读端未读完，后续块即使读完也不能提前回收，直接跳出循环。
                     break
 
         logger.debug(
@@ -317,6 +342,7 @@ class SingleWriterShmRingBuffer:
         )
 
         # buffer wrap around
+        # 当队首游标也已经跨过一整圈（>= data_buffer_size）时，将 start 和 end 同时减去一圈长度，防止长时间运行后虚拟偏移无限增大。
         if self.data_buffer_start >= self.data_buffer_size:
             self.data_buffer_start -= self.data_buffer_size
             self.data_buffer_end -= self.data_buffer_size
@@ -331,6 +357,7 @@ class SingleWriterShmRingBuffer:
             )
 
 
+# 共享内存对象序列化/反序列化策略的抽象接口。
 class ObjectSerde(ABC):
     @abstractmethod
     def serialize(self, value: Any) -> tuple[Any, int, bytes, int]:
@@ -343,6 +370,7 @@ class ObjectSerde(ABC):
         raise NotImplementedError
 
 
+# 默认的对象序列化器：对 torch.Tensor 与多模态条目 MultiModalKwargsItem 使用高性能分段零拷贝 Msgpack 编码，其余通用对象回退使用 Pickle。
 class MsgpackSerde(ObjectSerde):
     def __init__(self):
         # Delayed import to avoid circular dependency
@@ -355,6 +383,7 @@ class MsgpackSerde(ObjectSerde):
         self._mm_kwargs_item_cls = MultiModalKwargsItem
 
     def serialize(self, value: Any) -> tuple[bytes | list[bytes], int, bytes, int]:
+        # 将输入对象编码为 (数据段或分段列表 value, 数据总字节数 nbytes, 序列化后的头部元数据, 元数据字节数)。
         len_arr = None
         if isinstance(value, (torch.Tensor, self._mm_kwargs_item_cls)):
             type_name = type(value).__name__
@@ -373,6 +402,8 @@ class MsgpackSerde(ObjectSerde):
         return value, nbytes, serialized_metadata, len(serialized_metadata)
 
     def deserialize(self, data_view: memoryview) -> Any:
+        # 从共享内存视图中反序列化还原对象：
+        # 利用 pickle.loads 只读取首个完整对象即停止的特性直接从开头读出 (type_name, nbytes, len_arr)，再从尾部 [-nbytes:] 切出真实数据段解码。
         # pickle.loads do not read past the end of a pickled object
         # within a large buffer, so we can skip storing the metadata size
         type_name, nbytes, len_arr = pickle.loads(data_view)
@@ -402,6 +433,7 @@ class MsgpackSerde(ObjectSerde):
         return obj
 
 
+# 用于从写端向多个读端进程传递共享对象存储配置及跨进程互斥锁的句柄结构。
 @dataclass
 class ShmObjectStorageHandle:
     max_object_size: int
@@ -411,6 +443,12 @@ class ShmObjectStorageHandle:
     reader_lock: LockType | None
 
 
+# 构建在 SingleWriterShmRingBuffer 之上的单写多读共享内存键值缓存存储。
+# 每个对象在底层环形块业务载荷区内的布局为：[4字节跨进程已读总次数 reader_count][序列化对象元数据][序列化对象真实数据]。
+# 引用计数安全回收算账：
+#   - 写端每向全体 n_readers 个读端广播引用一次某对象（put 或 get_cached / touch），就在写端本地字典将该对象的 writer_flag[id] 加 1；
+#   - 每个读端每次调用 get() 读完该对象后，在跨进程锁 _reader_lock 保护下将共享内存块开头的 4 字节 reader_count 加 1；
+#   - 当且仅当 reader_count >= writer_flag[id] * n_readers 时（即写端发出的每一轮广播都已经被全部 n_readers 个读端完整读取），该块才允许被 FIFO 淘汰。
 class SingleWriterShmObjectStorage:
     """
     A single-writer, multiple-reader object storage system built on top of a
@@ -470,7 +508,7 @@ class SingleWriterShmObjectStorage:
         Raises:
             ValueError: If reader_lock is None for readers.
         """
-
+        # 初始化共享对象存储：写端初始化键值双向索引表与发送次数计数表；读端强制要求传入跨进程互斥锁 reader_lock 以保护头部已读计数的读-改-写原子性。
         self.max_object_size = max_object_size
         self.n_readers = n_readers
         self.serde_class = serde_class
@@ -510,6 +548,7 @@ class SingleWriterShmObjectStorage:
         md_bytes: int,
         data_view: memoryview,
     ) -> None:
+        # 跳过前 4 字节已读计数器，依次将序列化后的对象元数据与真实载荷段拷入共享内存视图 data_view。
         data_view[self.flag_bytes : self.flag_bytes + md_bytes] = metadata
         if isinstance(data, bytes):
             data_view[-data_bytes:] = data
@@ -524,16 +563,20 @@ class SingleWriterShmObjectStorage:
 
     def increment_writer_flag(self, id: int) -> None:
         """Set the in-use flag for the writer."""
+        # 写端引用轮次加 1（意味着全体 n_readers 个读端接下来还需要各多完成 1 次读取才能释放该块）。
         self.writer_flag[id] = self.writer_flag.get(id, 0) + 1
 
     def increment_reader_flag(self, data_view: memoryview) -> None:
         """Set the in-use flag for the reader."""
+        # 读端在持有 _reader_lock 的前提下，将共享内存开头的 4 字节累计已读次数加 1。
         # >0 for in-use flag
         reader_count = self.ring_buffer.byte2int(data_view)
         data_view[:] = self.ring_buffer.int2byte(reader_count + 1)
 
     def free_unused(self) -> None:
         """Free unused buffers in the ring buffer."""
+        # 触发 FIFO 垃圾回收：请求底层环形缓冲区尝试腾出 2 * max_object_size 字节（留出两倍余量应对环尾回绕跨段碎片），
+        # 并同步清理所有被成功回收块的键值双向索引与写计数条目。
         # try to free up 2*max_object_size bytes of space in the ring buffer,
         # since the buffer might be fragmented
         freed_ids = self.ring_buffer.free_buf(
@@ -556,6 +599,7 @@ class SingleWriterShmObjectStorage:
         """
         Get the cached object by key if it exists.
         """
+        # 写端命中已有缓存键时直接取出 (address, monotonic_id)，并将 writer_flag 加 1 保护该块在新一轮读者消费前不被回收。
         address, monotonic_id = self.key_index[key]
         self.increment_writer_flag(monotonic_id)
         return address, monotonic_id
@@ -575,6 +619,7 @@ class SingleWriterShmObjectStorage:
             ValueError: If the serialized object is too large
             ValueError: If the key already exists in the storage
         """
+        # 写端存入新对象的主入口：序列化对象 -> 分配环形块（若满则调用 free_unused 淘汰旧块后重试一次）-> 初始化已读计数为 0 并写入数据 -> 登记索引返回地址与 ID。
         if key in self.key_index:
             raise ValueError(f"Key '{key}' already exists in the storage.")
 
@@ -611,6 +656,9 @@ class SingleWriterShmObjectStorage:
         return address, monotonic_id
 
     def get(self, address: int, monotonic_id: int) -> Any:
+        # 读端（或写端自读）凭 (address, monotonic_id) 读取并反序列化对象：
+        # 首先核对共享内存块头部的实际 ID 是否等于期望的 monotonic_id（防止非法地址或过期悬空引用读到新覆盖的其他对象），
+        # 反序列化完成后，读端在跨进程锁保护下将头部已读计数加 1（注意源码旧注释写的是 decrease，实际代码执行的是累加 increment_reader_flag 以追赶 writer_count * n_readers）。
         # Read data from buffer
         with self.ring_buffer.access_buf(address) as (data_view, buf_metadata):
             # check id from metadata
@@ -651,6 +699,9 @@ class SingleWriterShmObjectStorage:
             monotonic_id: Monotonic ID of the object (only for readers)
 
         """
+        # 当读端进程已经在自己本地内存缓存了反序列化后的对象、本轮命中本地缓存无需再调用 get() 重新解析共享内存时，用于双端同步续期计数：
+        #   - 写端调用 touch：将 writer_flag 加 1，防止本轮传输途中该共享内存块被提前淘汰；
+        #   - 读端调用 touch：若该对象并非本轮刚刚新 put 的条目（reader_count >= n_readers，说明已完成过首轮 get），直接将 reader_count 加 1 抵消写端本轮新增的引用计数。
         if self._reader_lock is None:
             if key not in self.key_index:
                 return None
@@ -689,6 +740,7 @@ class SingleWriterShmObjectStorage:
     def create_from_handle(
         handle: ShmObjectStorageHandle,
     ) -> "SingleWriterShmObjectStorage":
+        # 读端进程根据写端传来的 ShmObjectStorageHandle 挂载底层共享内存环并构造读端对象存储实例。
         logger.debug("Creating storage from handle: %s", handle)
         ring_buffer = SingleWriterShmRingBuffer(*handle.ring_buffer_handle)
         return SingleWriterShmObjectStorage(
@@ -704,6 +756,8 @@ class SingleWriterShmObjectStorage:
         Default is_free function that checks if the first 4 bytes are zero.
         This indicates that the buffer is free.
         """
+        # 传给 ring_buffer.free_buf 的回收判定回调（注意上方旧英文 docstring 残留了初版“检查是否为 0”的过时描述）：
+        # 真实代码逻辑是读取块前 4 字节的累计已读次数 reader_count，当其达到写端累计发送轮次 writer_count 乘以读者总数 n_readers 时，判定所有读者均已消费完毕可安全回收。
         reader_count = int.from_bytes(buf[0:4], "little", signed=True)
         writer_count = self.writer_flag[id]
         return reader_count >= writer_count * self.n_readers

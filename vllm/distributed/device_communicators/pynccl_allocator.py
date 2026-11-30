@@ -18,6 +18,10 @@ from vllm.utils.nccl import find_nccl_include_paths, find_nccl_library_paths
 
 logger = init_logger(__name__)
 
+# 供 PyTorch CUDAPluggableAllocator 动态加载的最小 C 桥接源码：
+# 将 PyTorch 可插拔分配器要求的 (size, device, stream) 签名适配到底层 NCCL 的 ncclMemAlloc / ncclMemFree。
+# 底层驱动原理：普通 cudaMalloc 分配的显存不支持跨进程多播地址映射；而 ncclMemAlloc 内部使用 CUDA Driver VMM API（cuMemCreate）
+# 申请带跨进程共享句柄（单机 POSIX fd 或跨机 GB200 MNNVL Fabric 句柄）的物理页，这是后续调用 ncclCommWindowRegister 启用 NVLS 多播的硬件前提。
 nccl_allocator_source = """
 #include <nccl.h>
 extern "C" {
@@ -39,20 +43,26 @@ void nccl_free_plug(void* ptr, size_t size, int device, void* stream) {
 _allocator = None
 _allocator_wrapper = None
 _mem_pool = None
+# 记录每个通信器（以 128B unique_id 字节串为键）已完成 ncclCommWindowRegister 注册的底层物理内存段（segment）起始基地址集合，避免重复集体注册。
 _registered_base_addrs: dict[bytes, set] = {}
+# 当前正在录制 CUDA Graph 时使用的图私有内存池 ID（由 GPU 模型执行器在捕图前通过 set_graph_pool_id 注入）。
 _graph_pool_id = None
 _nccl_allocator_failed_to_compile = False
+# 最近一次退出 nccl_symm_mem_context 时保存的对称显存池快照，用于快速判断任意张量是否分配自对称显存池。
 _cached_pool_snapshot = None
 
 
 def is_symmetric_memory_enabled():
+    # 判断全局是否启用了 NCCL 对称显存且底层可插拔分配器未发生编译失败。
     global _nccl_allocator_failed_to_compile
     return envs.VLLM_USE_NCCL_SYMM_MEM and not _nccl_allocator_failed_to_compile
 
 
 def is_symmetric_memory_tensor(tensor: torch.Tensor):
+    # 检查给定张量的底层存储起始地址是否位于对称显存池已分配的内存块中（由 CudaCommunicator._reduce_scatter_symm_mem 调用以决定是否省去输入拷贝）。
     if not is_symmetric_memory_enabled() or _cached_pool_snapshot is None:
         return False
+    # 遍历最近一次缓存的内存池快照：每个 segment 代表一次底层 ncclMemAlloc 大块分配，其下的 blocks 为切分给各个 Tensor Storage 的子块。
     for segment in _cached_pool_snapshot:
         for block in segment["blocks"]:
             if block["address"] == tensor.untyped_storage().data_ptr():
@@ -61,17 +71,14 @@ def is_symmetric_memory_tensor(tensor: torch.Tensor):
 
 
 def set_graph_pool_id(graph_pool_id: Any) -> None:
+    # 记录当前 CUDA Graph 录制所使用的私有内存池 ID，供下方 nccl_symm_mem_context 在捕图期间临时暂停和恢复图内存池。
     global _graph_pool_id
     _graph_pool_id = graph_pool_id
 
 
 def compile_nccl_allocator():
-    # [CUDA-COMM-DEEPDIVE: STEP10-NCCL-SYMM-MEM-ALLOCATOR-AND-NVLS-WINDOW]
-    # 明确结论：首次启用 `VLLM_USE_NCCL_SYMM_MEM=1` 时，在运行期通过 `torch.utils.cpp_extension.load_inline` 即时编译 `nccl_allocator.so`，
-    # 将 C 函数 `ncclMemAlloc` / `ncclMemFree` 包装成 PyTorch 的 `CUDAPluggableAllocator` 并放进专属 `torch.cuda.MemPool`！
-    # 硬件/OS 内核态底层原理：普通 `cudaMalloc` 分配的显存页不可跨进程做多播地址折叠；而 `ncclMemAlloc` 在底层调用 CUDA Driver VMM API `cuMemCreate`
-    # 向 `nvidia.ko` 内核驱动申请支持共享导出的物理 HBM 页（单机导出 POSIX 文件描述符 `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` 经 Unix Domain Socket 传递，
-    # 多机 GB200 MNNVL 经 `nvidia-imex` 守护进程导出 `CU_MEM_HANDLE_TYPE_FABRIC` 句柄），这是后续注册 NVSwitch Sharp 多播窗口的先决条件！
+    # 在首次请求对称显存池时，通过 load_inline 即时编译 nccl_allocator.so 并构造 PyTorch CUDAPluggableAllocator。
+    # 若机器缺少 nccl.h 头文件或非 CUDA 平台导致编译失败，将 _nccl_allocator_failed_to_compile 置 True 自动降级回普通 NCCL 通信，不中断服务启动。
     global _allocator, _allocator_wrapper, _nccl_allocator_failed_to_compile
     if not current_platform.is_cuda():
         _nccl_allocator_failed_to_compile = True
@@ -114,6 +121,7 @@ def compile_nccl_allocator():
 
 
 def get_nccl_mem_pool():
+    # 懒创建并返回基于 ncclMemAlloc 可插拔分配器的全局单例 torch.cuda.MemPool。
     global _mem_pool, _nccl_allocator_failed_to_compile
     if _mem_pool is None and not _nccl_allocator_failed_to_compile:
         compile_nccl_allocator()
@@ -132,16 +140,22 @@ def _cleanup_nccl_allocator_wrapper():
     _allocator_wrapper = None
 
 
+# 注意 atexit 注册为后进先出（LIFO）顺序执行：此处先注册 _cleanup_nccl_mem_pool、后注册 _cleanup_nccl_allocator_wrapper，
+# 退出时会先释放外层 wrapper 引用，紧接着释放 _mem_pool（在 CUDA 驱动卸载前清理池对象）。
 atexit.register(_cleanup_nccl_mem_pool)
 atexit.register(_cleanup_nccl_allocator_wrapper)
 
 
+# 将 with 块内的所有 PyTorch GPU 张量分配路由至 NCCL 对称显存池，并在退出块时自动为新分配的物理段完成跨卡集体窗口注册的上下文管理器。
+# 上游调用方为：register_nccl_symmetric_ops（AllReduce 对称拷贝）、CudaCommunicator._get_symm_scratch 及 _all_gather_batched_symm_mem。
 class nccl_symm_mem_context:
     def __init__(
         self,
         pynccl_comm: PyNcclCommunicator,
         disabled: bool = False,
     ):
+        # 校验对称显存上下文的六项启用前提（显式开关、全局环境变量、多卡组、CUDA 平台、内存池编译成功、PyTorch >= 2.8 支持 MemPool API）；
+        # 任一条件不满足时自动退化为空操作上下文（nullcontext）。
         self.disabled = (
             disabled
             or not is_symmetric_memory_enabled()
@@ -164,10 +178,9 @@ class nccl_symm_mem_context:
             self.device = torch.accelerator.current_device_index()
 
     def __enter__(self):
-        # [CUDA-COMM-DEEPDIVE: STEP10-NCCL-SYMM-MEM-ALLOCATOR-AND-NVLS-WINDOW]（续：`nccl_symm_mem_context` 进出窗口注册与捕图池切换）
-        # 明确结论：进入 `with nccl_symm_mem_context(pynccl_comm):` 时把当前线程的 PyTorch CUDA 显存分配路由切到 `_mem_pool`（底层调 `ncclMemAlloc`）。
-        # ⚠️ 捕图期关键细节：若当前正处于 CUDA Graph Capture 中（`self.is_graph_capture == True`），PyTorch 默认已经把当前线程锁死在 CUDA Graph 私有内存池 `_graph_pool_id` 上，
-        # 此时若直接调 `use_mem_pool` 会触发嵌套池冲突断言崩溃！因此这里必须先调底层 C++ API `_cuda_endAllocateToPool` 暂停 Graph 私有池，分配完后再在 `__exit__` 恢复！
+        # 进入对称显存分配区间：
+        # 校验 NCCL 版本 >= 2.27.3；若当前线程正在录制 CUDA Graph，PyTorch 已经将当前线程绑定到了图私有内存池 _graph_pool_id 上，
+        # 直接叠加 use_mem_pool 会触发嵌套内存池冲突报错，因此必须先调用 _cuda_endAllocateToPool 临时解绑图内存池，再激活对称显存池。
         if self.disabled:
             return self
         assert self.pynccl_comm is not None, (
@@ -186,11 +199,12 @@ class nccl_symm_mem_context:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        # 退出 `with` 块时的集体窗口注册（Collective Window Registration）：
-        # 1) 调 `_pool.snapshot()` 拿到当前对称内存池向 `ncclMemAlloc` 申请过的所有大物理段（segment）；
-        # 2) 查 `_registered_base_addrs[comm_key]` 去重表：凡是新扩容出来的 `segment["address"]`，立即调 `ncclCommWindowRegister`（`winFlags=1` 即 `NCCL_WIN_COLL_SYMMETRIC`）：
-        #    全组所有 Rank 在此集体交换各自该 segment 的 `cuMem` 共享句柄，由 CUDA Driver 在 NVSwitch 与各卡 GPU MMU 中绑定同一个多播虚拟地址区间（Multicast VA），
-        #    此后落在该 segment 内的任何张量执行 `ncclAllReduce`/`ncclAllGather`/`ncclReduceScatter` 均可零句柄拷贝直走硬件 `multimem` 指令！
+        # 退出对称显存分配区间：
+        # 1. 先切回原默认内存池，并对对称显存池拍摄最新快照 _cached_pool_snapshot；
+        # 2. 遍历池中所有大块物理段（segment）：若发现本次分配触发了向底层 ncclMemAlloc 申请新物理段（基地址未在 _registered_base_addrs[comm_key] 中），
+        #    立即对该整段调用 register_comm_window_raw（底层 ncclCommWindowRegister）完成全组跨卡共享句柄交换与 NVSwitch 多播虚拟地址映射，
+        #    并记入已注册集合（后续落在该段内的子块分配直接复用该窗口，无需再次集体注册）；
+        # 3. 若此前暂停了 CUDA Graph 私有内存池，最后调用 _cuda_beginAllocateCurrentThreadToPool 恢复绑定。
         if self.disabled:
             return
         global _cached_pool_snapshot

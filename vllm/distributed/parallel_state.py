@@ -629,28 +629,11 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
-        # [CUDA-COMM-DEEPDIVE: STEP02-GROUP-COORDINATOR-INIT-AND-TOPOLOGY]
-        # 明确结论：`CudaCommunicator` 并不是全局单例，而是与“多卡模型并行 `GroupCoordinator`”严格呈 1:1 绑定关系！
-        # 调用上下文：在 Worker 启动阶段，`init_distributed_environment` 创建 `_WORLD` 组，`initialize_model_parallel` 依次创建
-        # `_TP` (`"tp:0"`), `_ETP` (`"etp:0"`), `_ENGRAM_DP` (`"edp:0"`), `_DCP` (`"dcp:0"`), `_PCP` (`"pcp:0"`),
-        # `_PP` (`"pp:0"`), `_DP` (`"dp:0"`), `_EP` (`"ep:0"`), `_EPLB` (`"eplb:0"`) 等组协调器。
-        # 先把易混淆的对象粒度与创建/跳过账单一次算清：
-        #   - 什么时候**不会**创建 `CudaCommunicator`（`self.device_communicator` 保持 `None`）？
-        #     1) `_WORLD` 组与 `_INNER_DP_WORLD` 组：显式传入 `use_device_communicator=False`，在下方 `if` 直接拦住！
-        #     2) 任何并行度为 1 的组（例如 `PP=1` 时的 `_PP` 组，`DP=1` 时的 `_DP` 组，单卡时的 `_TP` 组）：`self.world_size == 1`，
-        #        在下方 `self.world_size > 1` 直接拦住！不分配任何额外 NCCL 通道显存或 IPC 缓冲区。
-        #   - 什么时候**会**创建 `CudaCommunicator`？
-        #     只要是 `init_model_parallel_group` 创建的模型并行组（默认 `use_device_communicator=True`）且该组跨卡数 `self.world_size > 1`，
-        #     每个进程就会为自己所属的那个子组单独创建一个 `CudaCommunicator` 实例！
-        #   - 传入 `CudaCommunicator` 的 5 个关键契约参数分别是什么？
-        #     1) `cpu_group`：上方刚建好的 `Gloo` 后端进程组（走 Linux 主机 TCP Socket 控制面），专门给 `PyNcclCommunicator` 广播 128B `ncclUniqueId`、
-        #        以及给 `CustomAllreduce` 广播 64B `cudaIpcMemHandle_t` 物理显存句柄用（绝不能用延迟初始化的 NCCL `device_group` 做控制面握手）；
-        #     2) `device`：当前 Worker 绑定的 `torch.device("cuda:<visible_id>")`；
-        #     3) `device_group`：上方刚建好的 PyTorch 原生 `ProcessGroupNCCL` 组，平时在 `CudaCommunicator` 中处于闲置待命状态，
-        #        仅在 `VLLM_DISABLE_PYNCCL=1`、`FlashInferPcieIpcAllReduce`、`DeepEPV2All2AllManager`、ROCm `all_gather` 或继承未重写的 `gather` 时充当底层引擎；
-        #     4) `unique_name`：带递增序号的组标识（如 `"tp:0"`、`"ep:0"`、`"pp:0"`），`CudaCommunicator` 靠精确切分前缀 `unique_name.split(":")[0]`
-        #        来决定开启 TP 专属低延迟 AllReduce 插件（仅 `"tp"`）还是开启 MoE All2All 管理器（仅 `"ep"`）；
-        #     5) `use_all2all`：仅在创建 MoE 模型的 `_EP` 组且 `parallel_config.use_all2all=True` 时为 `True`，其余所有组均为 `False`。
+        # 按并行组类型与卡数按需实例化本组专属的硬件设备通信器（1:1 绑定）：
+        #   - 跳过创建的情况：全局 _WORLD / _INNER_DP_WORLD 组（use_device_communicator=False），以及并行度为 1 的单卡组（self.world_size == 1）；
+        #   - 创建的情况：所有 world_size > 1 的模型并行组（如 tp/pp/dp/ep/pcp/dcp 等），通过平台反射解析出 CudaCommunicator 或 CpuCommunicator 并构造；
+        #   - 参数分工：cpu_group 供控制面广播 128B ncclUniqueId 与 64B CUDA IPC 句柄；device_group 作为原生分布式后端兜底；
+        #     unique_name 供下游按精确前缀启用 TP 低延迟归约插件或 EP All2All 管理器。
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
@@ -785,15 +768,10 @@ class GroupCoordinator:
 
         # only cuda/rocm uses this function,
         # so we don't abstract it into the base class
-        # [CUDA-COMM-DEEPDIVE: STEP13-CUDAGRAPH-CAPTURE-AND-IPC-PATCHING]（上游 GroupCoordinator 捕图协调入口）
-        # 明确结论：为什么 `PyNcclCommunicator` 不需要专门套 `capture()` 上下文，而 `ca_comm` / `fi_pcie_ipc_ar_comm` / `aiter_ar_comm` 必须套？
-        #   - 对于 `PyNcclCommunicator`：NCCL >= 2.9 原生支持 CUDA Stream Capture，调用 `ncclAllReduce(..., stream)` 时 CUDA Driver 自动拦截
-        #     核函数发射并把 NCCL 内部通道指针录进 `cudaGraph_t` 拓扑节点，无需事后修补指针；
-        #   - 对于基于 CUDA IPC 跨卡直读的 `CustomAllreduce` (`ca_comm`) 等：模型在 CUDA Graph Capture Stream 上新分配的中间激活张量 `inp`
-        #     来自本卡私有的 CUDA Graph Memory Pool，捕图那一刻本卡根本不知道对端卡对应张量的虚拟地址！
-        #     因此必须进入 `ca_comm.capture()`：捕图期间先把未注册的本卡 `inp` 记入待办列表并在 `d_rank_data_base_` 预留槽位地址录进图里，
-        #     等 `with` 块退出（图录制刚结束、真正 `replay` 之前）在 `finally` 里调 `register_graph_buffers()` 通过 Gloo 交换全组 IPC 句柄，
-        #     再把打开后的对端 P2P 虚拟地址 `cudaMemcpyHostToDevice` 填回预留槽位，从而实现零拷贝 CUDA Graph 重放！
+        # 协调设备通信器内各 IPC 加速插件进入 CUDA Graph 捕图模式：
+        #   - PyNcclCommunicator 原生支持 CUDA Stream Capture，无需额外包装上下文；
+        #   - 基于跨卡 IPC 直读激活内存的 CustomAllreduce / AiterCustomAllreduce 必须在录图期间记录新分配激活张量并预留指针表槽位，
+        #     待退出 with 块时统一经 Gloo 交换 IPC 句柄回填设备端指针表；FlashInfer PCIe IPC 则需在此进出捕图流时重绑单流守卫。
         maybe_ca_context = nullcontext()
         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
         maybe_aiter_ar_context = nullcontext()
@@ -1543,6 +1521,7 @@ class GroupCoordinator:
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
         """Sends a tensor to the destination rank in a blocking way"""
         """NOTE: `dst` is the local rank of the destination rank."""
+        # 将点对点张量发送委托给本组的设备通信器（dst 为组内局部序号，未指定时默认发往环上下一邻居）。
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         self.device_communicator.send(tensor, dst)
@@ -1552,6 +1531,7 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         """Receives a tensor from the source rank."""
         """NOTE: `src` is the local rank of the source rank."""
+        # 将点对点张量接收委托给本组的设备通信器（src 为组内局部序号，未指定时默认从环上上一邻居接收）。
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.recv(size, dtype, src)
@@ -1560,6 +1540,7 @@ class GroupCoordinator:
         # Device communicators can own collective workspaces whose teardown
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
         # Release them before destroying the groups they depend on.
+        # 严格遵循先销毁上层 device_communicator、再销毁底层 device_group 与 cpu_group 的顺序，因为部分子插件析构时可能仍需借用存活的进程组同步。
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if hasattr(self, "device_group"):
@@ -1581,6 +1562,7 @@ class GroupCoordinator:
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
+        # 转发整体式 MoE 层的路由前跨卡分发请求；单卡组（device_communicator 为 None）直接原样返回输入。
         if self.device_communicator is not None:
             return self.device_communicator.dispatch_router_logits(
                 hidden_states,
@@ -1602,6 +1584,7 @@ class GroupCoordinator:
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
+        # 转发模块化 MoE 层的 Top-K 路由后跨卡分发请求；单卡组原样返回输入。
         if self.device_communicator is not None:
             return self.device_communicator.dispatch(
                 hidden_states,
@@ -1616,6 +1599,7 @@ class GroupCoordinator:
     def combine(
         self, hidden_states, is_sequence_parallel: bool = False
     ) -> torch.Tensor:
+        # 转发 MoE 层专家计算输出的跨卡归约合并请求；单卡组原样返回输入。
         if self.device_communicator is not None:
             return self.device_communicator.combine(hidden_states, is_sequence_parallel)
         else:

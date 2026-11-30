@@ -2,6 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scheduler-side manager for SimpleCPUOffloadConnector."""
 
+# SimpleCPUOffloadConnector 在 EngineCore 调度器进程内的二级缓存管理中心。
+# 核心机制（与 Linux 内核页缓存 / Swap 子系统高度相似）：
+#   1. 镜像 CPU KVCacheCoordinator 与 BlockPool：将 GPU KVCacheConfig 按主机内存容量等比例缩放克隆出一套纯控制面的 CPU BlockPool，
+#      直接复用与 GPU Prefix Cache 完全一致的哈希查找（find_longest_cache_hit）与 LRU 空闲双向链表淘汰算法；
+#   2. 跨进程异步 DMA 引用计数保护协议（Pinning via touch / free_blocks）：
+#      - 换入（Load）：get_num_new_matched_tokens 先 touch 锁定命中的源 CPU 块防中途被淘汰；update_state_after_alloc 同时 touch 锁定源 CPU 块与刚分配的目标 GPU 块，
+#        直到 Worker 在 finished_recving 上报 DMA 完成后才在 _cleanup_load_request 中对双端块调用 free_blocks 解锁；
+#      - 换出（Store）：选中源 GPU 块并分配新目标 CPU 块后，立即 touch 源 GPU 块（使其 ref_cnt + 1，哪怕请求马上结束被 Scheduler 释放也不会进入空闲队列被新请求覆写）；
+#        直到全部 world_size 个 TP/PP Worker 都上报该 store_event 完成后，才在 _process_store_completion 中将块哈希插入 CPU 哈希表并对源 GPU 块与目标 CPU 块调用 free_blocks；
+#   3. 两种换出扫描模式：
+#      - Eager 模式（_prepare_eager_store_specs）：追踪每个运行请求已确认 GPU 计算完成的块游标（扣除投机解码未确认占位符），主动增量备份；
+#      - Lazy 模式（_prepare_lazy_store_specs）：维护指向 GPU free_block_queue 头部的游标 _cursor，仅在接近 LRU 队首即将被分配器驱逐的窗口（_target_free）内把尚未缓存到 CPU 的块按需换出。
+
 import contextlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -58,6 +71,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# 在准备异步换出时（此时 Request 对象仍存活）预先抓取的块事件快照，待数步后 DMA 完成（此时 Request 可能早已销毁）用于发射完整的 BlockStored 事件。
 @dataclass
 class BlockStoreMeta:
     """Per-block metadata snapshot for BlockStored event emission.
@@ -144,6 +158,7 @@ class SimpleCPUOffloadScheduler:
         lazy_offload: bool = False,
         disk_capacity_bytes: int = 0,
     ):
+        # 构造镜像 CPU 缓存配置与 KVCacheCoordinator（内含独立的 CPU BlockPool），并初始化多卡异步完成计数器。
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         # When disk mode is active, the offload pool size is disk-based.
@@ -186,6 +201,7 @@ class SimpleCPUOffloadScheduler:
         use_eagle_block_drop = (
             spec_config is not None and spec_config.use_eagle_block_drop()
         )
+        # 创建管理 CPU 逻辑块表与哈希索引的协调器（注意 Eager 模式允许细粒度哈希部分块命中 allow_partial_hash_hits=True）。
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
@@ -251,6 +267,7 @@ class SimpleCPUOffloadScheduler:
 
         # For TP/PP: track partial store completions across steps.
         # Events must be reported by all world_size workers before considered complete.
+        # 多卡并行（TP/PP）下每个 store_event 必须累计收到全部 world_size 个 Worker 的完成上报，才允许将对应 CPU 块公开为可命中缓存。
         self._expected_worker_count = vllm_config.parallel_config.world_size
         self._store_event_pending_counts: dict[int, int] = {}
 
@@ -260,6 +277,7 @@ class SimpleCPUOffloadScheduler:
     ) -> "KVCacheConfig":
         """Derive a CPU KVCacheConfig from the GPU config.
         Same kv_cache_groups, num_blocks scaled by CPU/GPU memory ratio."""
+        # 根据单卡 CPU 配额字节数与 GPU 总 KV 字节数的比例，精确推算出与 Worker 侧 SimpleCPUOffloadWorker.num_cpu_blocks 一致的 CPU 块总数。
         # Import here to avoid potential circular imports
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
@@ -295,6 +313,7 @@ class SimpleCPUOffloadScheduler:
         cp_world_size: int = 1,
     ) -> int:
         """GPU blocks to keep available (free/offloaded) per step in lazy mode."""
+        # 计算 Lazy 模式下每步需要在 GPU 空闲队列头部提前扫描保护的缓冲块水位（类似 Linux kswapd 的 high watermark，按单步最大批 token 块数的 2 倍预留）。
         WATERMARK_RATIO = 1.0  # Reserve larger space to avoid running out of GPU blocks
         target = 0
         for g in kv_cache_config.kv_cache_groups:
@@ -321,7 +340,8 @@ class SimpleCPUOffloadScheduler:
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         """Return (num_new_tokens, is_async) from consecutive CPU cache hits."""
-
+        # 查询在本地 GPU 已命中前 num_computed_tokens 个 token 之后，CPU 二级缓存还能继续往后命中多少个连续 token。
+        # 步骤 1：若该请求上一轮查询过但因显存不足未能成功分配槽位（残留了旧的临时 pin），先释放旧的临时 CPU 块引用避免泄漏。
         # Pins found CPU blocks so they survive LRU eviction until
         # update_state_after_alloc() consumes them. Any pin from an earlier
         # call on the same request (e.g. retry after a failed allocate_slots)
@@ -332,6 +352,7 @@ class SimpleCPUOffloadScheduler:
         if request.skip_reading_prefix_cache:
             return 0, False
 
+        # 步骤 2：由于底层 DMA 是按整块搬运的，外部后缀加载起点必须对齐在 scheduler_block_size 边界上；若本地命中停在半块中间则跳过外部查找。
         if num_computed_tokens % self.block_size != 0:
             # Transfers are whole-block copies, so an external suffix cannot
             # start in the middle of a destination block. When the GPU-side
@@ -346,6 +367,7 @@ class SimpleCPUOffloadScheduler:
             )
             return 0, False
 
+        # 步骤 3：跳过已在 GPU 命中的前缀哈希，并在上限中减 1 确保至少留出最后 1 个提示词 token 交给 GPU 前向计算采样 logits。
         num_skipped_hashes = num_computed_tokens // self.hash_block_size
         remaining_hashes = request.block_hashes[num_skipped_hashes:]
 
@@ -360,6 +382,8 @@ class SimpleCPUOffloadScheduler:
             remaining_hashes, max_hit_len
         )
 
+        # 步骤 4：若命中 > 0，必须立即调用 cpu_block_pool.touch(pin_blocks) 将命中的 CPU 块从空闲淘汰队列摘下（ref_cnt + 1），
+        # 防止在当前方法返回到稍后 update_state_after_alloc 被调用之间的窗口内被其他操作触发 LRU 淘汰覆盖，并返回 (hit_length, True) 启用跨步异步加载。
         if hit_length > 0:
             pin_blocks = [
                 blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
@@ -381,6 +405,7 @@ class SimpleCPUOffloadScheduler:
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
     ) -> None:
+        # 在 Scheduler 成功为该请求分配了接收用 GPU 物理块后调用：配对源 CPU 块与目标 GPU 块并锁定两侧引用计数。
         req_id = request.request_id
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
@@ -400,6 +425,7 @@ class SimpleCPUOffloadScheduler:
         # between get_num_new_matched_tokens() and this matching call.
         pending = self._pending_cpu_hits.pop(req_id, None)
 
+        # 若本轮实际采纳的外部加载 token 数为 0（如二次调用分配后续生成槽位，或 MultiConnector 未选中本连接器），释放可能残留的临时 pin 后返回。
         if num_external_tokens == 0:
             if pending is not None:
                 logger.warning(
@@ -441,6 +467,7 @@ class SimpleCPUOffloadScheduler:
         # (e.g. due to token budget in test_partial_gpu_prefix_plus_cpu_load).
         # Take only the leading N blocks per group matching num_external_tokens;
         # the rest will be released along with the temp pin below.
+        # 按 Scheduler 实际采纳的 num_external_tokens 截取对应数量的源 CPU 块，并从本地已命中边界 gpu_ext_start 起一一配对目标 GPU 块号。
         cpu_hit_blocks: list[list[KVCacheBlock]] = []
         for g in range(num_groups):
             g_block_size = self.group_block_sizes[g]
@@ -469,6 +496,8 @@ class SimpleCPUOffloadScheduler:
                 cpu_block_ids.append(cpu_blk.block_id)
                 cpu_blocks_to_touch.append(cpu_blk)
 
+        # 引用计数交接：先为实际需要拷贝的 CPU 块正式增加传输期引用（touch），再释放上一步查命中时加的全量临时 pin，
+        # 同时为目标 GPU 块也加一层传输期引用（防止请求在异步加载途中被用户取消 abort 后 GPU 块立即被其他请求拿走，导致在途 H2D DMA 踩坏他人显存）。
         # Touch CPU blocks to prevent eviction during async load.
         self.cpu_block_pool.touch(cpu_blocks_to_touch)
         # Release the temporary pin held since get_num_new_matched_tokens().
@@ -489,6 +518,7 @@ class SimpleCPUOffloadScheduler:
         self,
         scheduler_output: SchedulerOutput,
     ) -> SimpleCPUOffloadMetadata:
+        # 将本步新收集的所有待保存块（含刚结束请求遗留的尾块 _pending_finished_stores）与待加载块分别合并进单调递增的 store_event 和 load_event，构建下发给 Worker 的元数据。
         # --- Stores ---
         store_event = -1
         store_gpu, store_cpu, store_req_ids, store_meta = self.prepare_store_specs(
@@ -577,6 +607,9 @@ class SimpleCPUOffloadScheduler:
         free-or-offloaded (safe for the allocator to evict). Stops when
         target_free blocks are covered or CPU capacity is reached.
         """
+        # Lazy 按需换出算法：
+        # 从上次停下的游标 _cursor（若该块已被重新命中取用导致 ref_cnt > 0 则重置从队首扫起）沿 GPU LRU 空闲队列向后扫描最多 _target_free 个候选淘汰块：
+        # 挑出其中带有有效 block_hash（包含有效前缀缓存）且尚未存在于 CPU 哈希表中的块，批量分配 CPU 槽位并对源 GPU 块 touch 加锁防止在拷完前被驱逐覆写。
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
             return [], [], [], None
@@ -637,6 +670,9 @@ class SimpleCPUOffloadScheduler:
             (gpu_block_ids, cpu_block_ids, req_ids, block_meta) for the store
             event. ``block_meta`` is None when kv cache events are disabled.
         """
+        # Eager 主动增量换出算法：分两部分收集本步可安全启动异步 D2H 拷贝的已确认 GPU 块：
+        #   1. 先处理混合模型（如 Mamba CoW）由调度器显式移交的边界状态块 boundary_state_offloads（跳过本步刚结束或刚被抢占的请求以防块已被挪用）；
+        #   2. 再遍历本步调度的活跃请求，累积其新分配块号并通过 _select_eager_blocks_to_store 筛出前序步已算完落盘、已计算哈希且未在途未缓存的新完整块。
 
         merged_gpu_block_ids: list[int] = []
         merged_cpu_block_ids: list[int] = []
@@ -805,6 +841,8 @@ class SimpleCPUOffloadScheduler:
         list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
     ]:
         """Return confirmed eager blocks, cursor advances, and event metadata."""
+        # 从单请求各组尚未保存的块游标 start 开始扫描到已确认计算边界 ready：
+        # 确认边界计算：confirmed_tokens = num_computed_tokens - num_output_placeholders（必须减去异步/投机解码尚未真正验证确认的占位 token 数，防止保存了稍后被拒绝改写的草稿 KV）。
         assert self._gpu_block_pool is not None
         gpu_block_ids: list[int] = []
         advanced_per_group = [0] * len(self.cpu_kv_cache_config.kv_cache_groups)
@@ -930,6 +968,7 @@ class SimpleCPUOffloadScheduler:
         return gpu_block_ids, advanced_per_group, block_meta
 
     def _classify_store_candidate(self, gpu_block: "KVCacheBlock") -> _StoreAdmission:
+        # 判定单个 GPU 块是否具备换出资格：排除空占位块、尚未满块算哈希的块、已在途拷贝中的块以及 CPU 缓存中已存在的重复块。
         if gpu_block.is_null:
             return _StoreAdmission.NULL_BLOCK
         if gpu_block.block_hash is None:
@@ -956,6 +995,9 @@ class SimpleCPUOffloadScheduler:
         per-event worker counts. We accumulate across steps and process
         a store event only when all workers have reported completion.
         """
+        # 消费每步 Worker 聚合回传的完成结果：
+        #   1. 加载完成（finished_recving 已经过 KVOutputAggregator 全卡对齐）：立即清理请求加载状态并归还 CPU/GPU 块引用；
+        #   2. 保存完成（completed_store_events 携带本步完成卡数）：跨步累加直到总确认卡数达到 _expected_worker_count (world_size)，才触发 _process_store_event。
         # --- Load completions ---
         for req_id in list(connector_output.finished_recving or []):
             self._cleanup_load_request(req_id)
@@ -974,6 +1016,8 @@ class SimpleCPUOffloadScheduler:
 
     def _process_store_event(self, event_idx: int) -> None:
         """Process a fully-completed store event."""
+        # 当全部 Worker 均已完成第 event_idx 批 D2H DMA 时：
+        # 若该事件在拷贝途中遭遇过 reset() 被移入 _abandoned_store_event_to_blocks，则仅释放双端引用而不插入缓存哈希表，防止污染新缓存。
         transfer = self._store_event_to_blocks.pop(event_idx, None)
         if transfer is None:
             transfer = self._abandoned_store_event_to_blocks.pop(event_idx, None)
@@ -1013,6 +1057,8 @@ class SimpleCPUOffloadScheduler:
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None,
     ) -> None:
         """Register copied blocks in the CPU prefix cache and release refs."""
+        # 将已完成 D2H 拷贝的每个 CPU 块以源 GPU 块的主哈希及全部细粒度次级哈希正式注册进 cpu_block_pool 哈希表，
+        # 发出 BlockStored 事件，最后调用 free_blocks 同时扣减目标 CPU 块（放入 CPU LRU 可命中空闲池）与源 GPU 块（解除传输锁）的引用计数。
         assert len(cpu_block_ids) == len(gpu_block_ids)
         assert block_meta is None or len(block_meta) == len(gpu_block_ids)
 
@@ -1131,6 +1177,7 @@ class SimpleCPUOffloadScheduler:
     ) -> tuple[bool, dict[str, Any] | None]:
         """Always returns (False, None). GPU blocks are protected by ref_cnt,
         so the scheduler can free blocks immediately."""
+        # 请求完成清理：若有在途加载或保存尚未返回完成信号，仅标记 state.finished=True 延迟到完成回调时再释放引用。
         req_id = request.request_id
 
         # Release any temp CPU hit pin from get_num_new_matched_tokens()
@@ -1163,6 +1210,7 @@ class SimpleCPUOffloadScheduler:
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
+        # 在 Scheduler 释放已完成请求的物理块前，抢先将该请求最后一轮尚未提交 Eager 换出的已确认块 touch 锁定并排入 _pending_finished_stores。
         self._queue_finished_eager_store(request, block_ids)
         return self.request_finished(request, block_ids=[])
 
@@ -1214,6 +1262,7 @@ class SimpleCPUOffloadScheduler:
         completion along with the block's other hashes, so nothing has to be
         captured here.
         """
+        # 当细粒度哈希块大小 hash_block_size 小于全注意力物理块大小 fa_block_size 时（如混合架构），定位提示词末尾未填满整块但已达细粒度哈希边界的尾块予以换出。
         if not self.cpu_coordinator.enable_partial_hash_hits:
             return None
         assert self._gpu_block_pool is not None
@@ -1270,6 +1319,7 @@ class SimpleCPUOffloadScheduler:
         Removes the request from _reqs_to_load, cleans up event mappings,
         and frees CPU/GPU touch refs.
         """
+        # 异步 H2D 加载完成（或未发出的加载被取消）时释放双端 touch 引用计数。
         state = self._reqs_to_load.pop(req_id, None)
         if state is None:
             state = self._abandoned_reqs_to_load.pop(req_id, None)
@@ -1330,6 +1380,10 @@ class SimpleCPUOffloadScheduler:
         the transfer finished, then release refs without caching abandoned
         store results.
         """
+        # 在线清空 CPU 二级缓存的安全保护逻辑：
+        # Worker 后台线程此刻可能仍有正在读写物理内存的在途 DMA，因此绝不能直接强行释放那些在途块的引用，
+        # 而是将所有在途 store_event / load_req 转移到 _abandoned_* 废弃表继续保持锁定，等后续步自然收齐完成通知时只释放引用而不写入缓存；
+        # 同时保持事件计数器继续单调递增，避免与 Worker 侧的流高水位线发生序号回退冲突。
 
         self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)
         for transfer in self._pending_finished_stores:

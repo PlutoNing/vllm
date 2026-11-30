@@ -2,6 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Low-level CUDA/HIP memory helpers: pinning and batch DMA transfers."""
 
+# 面向 SimpleCPUOffloadConnector 的底层 CUDA Driver / AMD HIP Runtime 内存锁页与批量异步 DMA 原语封装。
+# 核心技术点：
+#   1. pin_tensor：直接调用 cudaHostRegister 锁定普通虚拟内存页（mlock/pin），避免缓存分配器按 2 幂次向上取整浪费数十 GB 主机内存；
+#   2. cuMemcpyBatchAsync（CUDA 12.8+）/ hipMemcpyBatchAsync（ROCm 7.1+）：将 N 个物理块 x L 个注意力层的全部离散页拷贝合并进单次驱动调用，
+#      直接驱动 GPU 硬件 Copy Engine（CE）跑满 PCIe 带宽，完全不占用任何 GPU 计算 SM，同时将数千次单页 cudaMemcpyAsync 的驱动锁开销降为 1 次。
+
 import ctypes
 from typing import Any, NamedTuple
 
@@ -28,11 +34,13 @@ def pin_tensor(tensor: torch.Tensor) -> None:
     every ``pin_memory=True`` allocation up to the next power of 2
     (e.g. 100 GB becomes 128 GB).
     """
+    # 调用 cudart 的 cudaHostRegister(ptr, size, flags=0) 将已分配的主机内存页锁定在物理 RAM 中并映射到 IOMMU / GPU 页表以支持零中转 DMA。
     err = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.nbytes, 0)
     if err.value != 0:
         raise RuntimeError(f"cudaHostRegister failed: {err}")
 
 
+# 对应 CUDA Driver API 结构体 CUmemLocation 与 CUmemcpyAttributes，用于向 cuMemcpyBatchAsync 指定源内存访问顺序与位置提示。
 class _CUmemLocation(ctypes.Structure):
     _fields_ = [("type", ctypes.c_uint), ("id", ctypes.c_int)]
 
@@ -78,6 +86,7 @@ def _resolve_max_batch_descriptors() -> int:
     handles arbitrary counts and is left uncapped. Set
     ``VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS`` (>0) to override on any platform.
     """
+    # 解析单次批量拷贝调用的最大描述符上限：CUDA 无上限（返回 0 一次性提交），ROCm 默认按 8192 条分块循环提交以规避驱动层越界崩溃。
     global _max_batch_descriptors
     if _max_batch_descriptors is None:
         override = envs.VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS
@@ -97,6 +106,9 @@ def _resolve_batch_memcpy() -> tuple[Any, int]:
     Raises ``RuntimeError`` if the symbol is unavailable (old CUDA driver,
     ROCm < 7.1, unusual install).
     """
+    # 首次使用时一次性动态解析底层批量拷贝函数指针与属性数组长度 numAttrs：
+    #   - ROCm 平台：从已加载的 libamdhip64 中提取 hipMemcpyBatchAsync；
+    #   - CUDA 平台：通过 Driver API cuGetProcAddress 按 CUDA 12.8 (12080) ABI 版本精确获取 cuMemcpyBatchAsync C 函数指针。
     if current_platform.is_rocm():
         try:
             lib = _load_hip_runtime()
@@ -164,11 +176,13 @@ def _num_attrs_for_hip_version(version: int) -> int:
     hipamd/src/hip_memory.cpp:2819-2822); 7.13+ accept it. ``version`` 0
     (unknown) yields the conservative 0.
     """
+    # 兼容旧版 ROCm 7.2.x 不接受非零 numAttrs 的驱动限制（低于 7.13 时传 numAttrs=0 自动退回默认流顺序访问）。
     # HIP encodes version as major*10_000_000 + minor*100_000 + patch.
     major, minor = version // 10_000_000, (version // 100_000) % 100
     return 1 if (major, minor) >= (7, 13) else 0
 
 
+# 预计算好的单方向（H2D 或 D2H）各层张量起始基址、每块字节步长与 DMA 属性结构。
 class BatchMemcpyParams(NamedTuple):
     src_bases: np.ndarray  # [num_layers] uint64 — data_ptr per layer
     dst_bases: np.ndarray  # [num_layers] uint64
@@ -192,6 +206,7 @@ def build_params(
     stream: torch.cuda.Stream,
     src_access_order: int = CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
 ) -> BatchMemcpyParams:
+    # 提取源和目标缓存字典中每一层的起始裸指针（uint64）与单块字节大小（bpb），连同目标 CUDA Stream 句柄打包为可反复复用的参数对象。
     global _batch_memcpy
     if _batch_memcpy is None:
         _batch_memcpy = _resolve_batch_memcpy()
@@ -230,6 +245,10 @@ def copy_blocks(
     params: BatchMemcpyParams,
 ) -> None:
     """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync."""
+    # 利用 NumPy 二维广播一次性算出全部 num_layers * n_blocks 个拷贝描述符的源地址、目标地址与字节长度，提交给硬件批量 DMA。
+    # 矩阵广播算账（设 num_layers=32, n=10 个块）：
+    #   src_bases[:, None] (32, 1) + src_ids[None, :] (1, 10) * bpb[:, None] (32, 1) -> (32, 10) 展平为 320 个连续 64 位虚拟地址；
+    #   CUDA 下单次提交全部 320 条描述符，ROCm 下若超过 8192 条则按 8192 步长切片循环提交。
     n = len(src_block_ids)
     if n == 0:
         return

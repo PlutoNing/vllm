@@ -9,6 +9,14 @@ heads, all block_size * dcp * pcp tokens, in the worker's page encoding.
 Uncertifiable layers get an opaque fallback mapping (fail closed).
 """
 
+# 多卡并行（TP / DCP / PCP / MLA / GQA 副本）局部 GPU 页 <-> 拓扑无关规范页（Canonical Page）的字节映射推导器。
+# 核心动机：在默认非规范布局下，每个 TP/CP Worker 把自己残缺的局部页存入各自私有的缓冲区，一旦换一个 TP 度（例如 Prefill TP=4 存入共享存储、Decode TP=8 读取）
+# 或者 GQA/MLA 多卡持有重复 KV 头，要么因字节排布不同无法跨实例复用，要么多张卡重复写入同一份数据浪费数倍内存与 PCIe 带宽。
+# 本模块在注册 KV Cache 时静态算清两件事并输出纯字节跨步描述符 CopyRun：
+#   1. 空间拼图：当前 rank 本地的每一段连续字节（local_offset, local_stride）对应拼到完整全头全序列规范页的哪个字节位置（canonical_offset, canonical_stride）；
+#   2. 冗余写者轮换选举（num_writers & writer_index）：当多张卡持有完全相同的复制分片（如 MLA 8 卡复制或 GQA 2 头配 TP=8 有 4 份复制）时，
+#      令这 num_writers 张卡按 cpu_page_id % num_writers == writer_index 轮流分摊写出不同页，所有选出的写者不重不漏刚好严丝合缝铺满整张规范页（由 _verify_tiling 数学证明校验）。
+
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -38,12 +46,14 @@ def canonical_format_id(kv_cache_layout: str) -> str:
     format version with that family; consumers must match it exactly. The family
     keeps its historical NHD/HND spelling so ids stay stable for KV persisted
     before the layout enum existed."""
+    # 生成写入持久化存储命名空间的格式版本标识（如 "v1-hnd" 或 "v1-nhd"），防止不同物理布局家族的引擎误读彼此持久化的字节块。
     layout = KVCacheLayout[kv_cache_layout]
     legacy = {KVCacheLayout.LBNHC: "nhd", KVCacheLayout.LBHNC: "hnd"}
     family = legacy.get(layout, layout.name.lower())
     return f"v{CANONICAL_FORMAT_VERSION}-{family}"
 
 
+# 单个 Worker 在 TP x PCP 网格中的并行切分坐标上下文。
 @dataclass(frozen=True)
 class _RankContext:
     """Sharding parameters of one worker rank within the offload group."""
@@ -57,6 +67,7 @@ class _RankContext:
 
     @property
     def cp_size(self) -> int:
+        # 总序列切分并行度 = Decode Context Parallel * Prefill Context Parallel。
         return self.dcp_size * self.pcp_size
 
     @property
@@ -65,10 +76,12 @@ class _RankContext:
 
     @property
     def total_cp_rank(self) -> int:
+        # 当前卡在联合 CP（PCP 外层、DCP 内层）维度上的全局序列分片序号 0 .. cp_size-1。
         pcp_rank = self.rank // self.tp_size
         return pcp_rank * self.dcp_size + self.tp_rank % self.dcp_size
 
 
+# 表示页内按每个 token 重复出现的一段连续字节区域模板。
 @dataclass(frozen=True)
 class ByteRegion:
     """A byte region within a page that repeats once per token."""
@@ -83,6 +96,7 @@ def _coalesce_runs(runs: list[CopyRun]) -> tuple[CopyRun, ...]:
     """Collapse contiguous fragments within and across runs to minimize the
     number of copy ops (e.g. a single-rank mapping becomes one whole-page run).
     """
+    # 合并相邻且在本地与规范页两端均首尾物理紧邻的碎片拷贝段，将零碎的小 DMA 描述符折叠为最少数量的大连续块拷贝（例如单卡 HND 会折叠为整页仅 1 条 CopyRun）。
     out: list[CopyRun] = []
     for run in runs:
         if (
@@ -111,6 +125,8 @@ def _coalesce_runs(runs: list[CopyRun]) -> tuple[CopyRun, ...]:
 
 def _local_to_canonical_token(local_idx: int, ctx: _RankContext) -> int:
     """Canonical position of one of this rank's local token indices."""
+    # 将开启了 Context Parallel 轮转交错切分（interleave）后的本卡局部第 local_idx 号 token 还原到全序列规范块中的真实 token 下标。
+    # 代入算账（设 cp_size=2, interleave=4, total_cp_rank=1）：本卡局部 local_idx=0..3（chunk=0）对应规范位置 (0*2 + 1)*4 + 0..3 = 4..7。
     chunk, pos_in_chunk = divmod(local_idx, ctx.interleave)
     return (chunk * ctx.cp_size + ctx.total_cp_rank) * ctx.interleave + pos_in_chunk
 
@@ -122,6 +138,7 @@ def _interleave_cp_tokens(
 ) -> tuple[CopyRun, ...]:
     """Place each region's num_tokens rows at their canonical token positions,
     one run per chunk of interleaved tokens."""
+    # 将每个 ByteRegion 沿序列维展开为考虑 CP 交错后的跨步拷贝序列 CopyRun，最后调用 _coalesce_runs 合并紧邻区间。
     runs: list[CopyRun] = []
     for region in regions:
         if ctx.cp_size == 1:
@@ -160,6 +177,9 @@ def _packed_kv_regions(
     cp_size: int,
 ) -> list[ByteRegion] | None:
     """K and V adjacent per (token, head), in NHD or HND stride order."""
+    # 解析 4D 紧邻打包形状 (num_blocks, heads, block_size, 2 * head_size) 下的字节映射区域（根据实际 stride 识别物理顺序是 NHD 还是 HND）：
+    #   - NHD 物理序：同一 token 的本地所有头紧挨在一起（token_row_bytes），但规范页里同一 token 要拼齐全部 num_head_shards 张卡的头，故规范步长为 num_head_shards * token_row_bytes；
+    #   - HND 物理序：每个 KV 头的所有 token 各自连续排列，因此在规范页中第 head_shard * heads + head 号头直接占据完整的一段连续头块，非常适合合并成大块 DMA。
     bs, heads = spec.block_size, spec.num_kv_heads
     elem = kv_cache.element_size()
     head_elems = 2 * spec.head_size
@@ -205,6 +225,7 @@ def _split_kv_regions(
     cp_size: int,
 ) -> list[ByteRegion] | None:
     """K and V in separate page halves, in NHD or HND stride order."""
+    # 解析标准 5D 分离形状 (num_blocks, 2, block_size, heads, head_size)（前一半页存全部 K，后一半页存全部 V）下的 NHD / HND 字节映射区域。
     bs, heads, head_size = spec.block_size, spec.num_kv_heads, spec.head_size
     elem = kv_cache.element_size()
     if 2 * bs * heads * head_size * elem != spec.real_page_size_bytes:
@@ -272,6 +293,7 @@ def _layer_mapping(
     ctx: _RankContext,
 ) -> CanonicalPageMapping | None:
     """Certified mapping for one layer at one rank, or None (fail closed)."""
+    # 为单个注意力层在指定 rank 上推导规范页映射；任何不支持的变体（如 Mamba、逐 token-head 动态量化 scale、非整除头数）一律失败关闭返回 None。
     if not isinstance(spec, AttentionSpec):
         return None
     bs = spec.block_size
@@ -279,6 +301,7 @@ def _layer_mapping(
     if ctx.cp_size > 1 and (ctx.interleave > bs or bs % ctx.interleave):
         return None
 
+    # 分支 A：DeepSeek MLA 架构——压缩潜在向量在 TP 间复制，仅由 DCP 在复制组内切分 token，因此冗余写者数 num_writers = tp_size // dcp_size。
     if isinstance(spec, MLAAttentionSpec):
         # TP-replicated latent; CP shards its tokens across the DCP groups
         if (
@@ -298,6 +321,7 @@ def _layer_mapping(
             parallelism_agnostic=ctx.cp_size == 1,
         )
 
+    # 分支 B：标准 MHA / GQA 注意力——区分总 KV 头数 >= TP（纯头切分，replication=1）与总 KV 头数 < TP（GQA 跨卡头复制，replication = tp // total）两种情况。
     if spec.kv_quant_mode.is_per_token_head or not isinstance(kv_cache, torch.Tensor):
         return None
     total, tp = ctx.total_kv_heads, ctx.tp_size
@@ -335,6 +359,7 @@ def _opaque_fallback_mapping(
     page_size_bytes: int, num_ranks: int, rank: int
 ) -> CanonicalPageMapping:
     """Fallback: place the worker's page whole at a worker-exclusive offset."""
+    # 对无法认证跨并行度重排的层（如 Mamba 状态层）生成的不透明兜底映射：直接把每个 rank 的整页顺序平铺在 rank * page_size_bytes 偏移处（标记 parallelism_agnostic=False）。
     run = CopyRun(
         0, rank * page_size_bytes, page_size_bytes, 1, page_size_bytes, page_size_bytes
     )
@@ -371,6 +396,10 @@ def _is_exact_partition(intervals: list[tuple[int, int]], size: int) -> bool:
 def _verify_tiling(layer_name: str, per_rank: list[CanonicalPageMapping]) -> None:
     """Whichever ranks a block elects as writers must tile the canonical page
     exactly once, and each rank's runs must cover exactly its local page."""
+    # 启动期严密数学拼图自检：
+    #   1. 单卡完整性：每个 rank 的所有 CopyRun 必须从 0 到 local_page_size_bytes 互不重叠、无一字节遗漏地精确覆盖其本地页；
+    #   2. 跨卡拼图完备性：对于任意轮换槽位 block_id in 0..num_writers-1，被选为写者（is_writer(block_id) 为真）的那组卡写往规范页的所有区间并集，
+    #      必须同样从 0 到 canonical_page_size_bytes 无重叠、无缝隙地精确覆盖整张规范页，杜绝写冲突或半页悬空。
     size = per_rank[0].canonical_page_size_bytes
     num_writers = per_rank[0].num_writers
     for mapping in per_rank:
@@ -410,6 +439,9 @@ def derive_canonical_mappings(
     Empty when the worker group is not exactly the TP x PCP grid; layers
     absent from the result have no canonical representation.
     """
+    # 由 OffloadingConnectorWorker.register_kv_caches 调用的顶层入口：
+    # 遍历所有缓存组的每一层，先模拟计算出全组所有 rank 0..group_size-1 的映射（若任一 rank 无法认证则整层降级为 _opaque_fallback_mapping），
+    # 通过 _verify_tiling 全组拼图校验后，取出属于当前 Worker（my_rank）的那一份 CanonicalPageMapping 返回。
     parallel_config = vllm_config.parallel_config
     tp_size = parallel_config.tensor_parallel_size
     pcp_size = parallel_config.prefill_context_parallel_size

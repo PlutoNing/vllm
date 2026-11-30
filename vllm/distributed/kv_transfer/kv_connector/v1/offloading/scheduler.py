@@ -65,24 +65,39 @@ KV_LOAD_TIERS_KEY = "kv_load_tiers"
 MATCHER_MEDIUM_KEY = "medium"
 MATCHER_LOCALITY_KEY = "locality"
 
+# OffloadingConnector 在 EngineCore 调度器进程内的多级分层卸载控制中心。
+# 核心设计对比（对比 SimpleCPUOffloadScheduler）：
+#   1. 块保护机制不同（无锁惰性栅栏 vs 引用计数锁定）：
+#      SimpleCPUOffload 通过对源 GPU 块调用 touch(ref_cnt+1) 阻止分配器重用正在拷出的块；
+#      而本调度器完全不增加源 GPU 块的 ref_cnt（允许分配器在显存紧张时随时重用已结束请求的块或滑出窗口的块），
+#      改为维护反向监控表 _block_id_to_pending_jobs：只有当某个尚未拷完的源物理块真正在后续步被重新分配出去（出现在 _current_batch_allocated_block_ids）或请求遭抢占时，
+#      才将该作业 ID 放入当步的 jobs_to_flush 通知 Worker 在覆写前同步等待该作业完成，最大化保留了 GPU 可分配空闲池容量。
+#   2. 原生支持异步多级存储状态机（HIT / HIT_PENDING / RETRY / MISS）：对接远端对象存储或分布式文件系统时，允许查找挂起并在后台预热拉取。
+#   3. 异构注意力联合收敛查找：支持同一模型混合 FullAttention + SlidingWindow + ChunkedLocal + Mamba + EAGLE 草稿组，自动迭代收敛出所有组共同可服务的最长命中边界。
 
+
+# Scheduler 侧追踪单个在途加载或保存作业（job_id）的完成进度与物理块栅栏状态。
 @dataclass(slots=True)
 class TransferJobStatus:
     """Tracks scheduler-side state for a single transfer job."""
 
     req_id: ReqId
+    # 尚未上报完成的 Worker 数量（初始为 world_size，每收到 1 张卡上报减 1，归零时触发 manager.complete_store / complete_load）。
     # Number of workers still pending. Starts at num_workers,
     # decremented as each worker reports completion. Job is done at 0.
     pending_count: int
     # Offload keys this job covers; passed to manager.complete_*().
     keys: set[OffloadKey]
     is_store: bool
+    # 全注意力组源物理块列表：请求运行期间本身有请求级 ref_cnt 保护不会被重分配，故推迟到 request_finished 后才注册进 _block_id_to_pending_jobs 监控。
     # Store source blocks fenced after the request finishes.
     deferred_fence_block_ids: list[int] | None = None
+    # 滑动窗口/边界移交源物理块列表：即使请求仍在运行也可能滑出窗口被提前释放重用，故在创建保存作业当下立即注册进 _block_id_to_pending_jobs 监控。
     # Store source blocks fenced when the transfer is created.
     fenced_block_ids: list[int] | None = None
 
 
+# 单个 KV Cache Group 的卸载粒度与注意力特性静态描述。
 class GroupOffloadConfig(NamedTuple):
     group_idx: int
     tokens_per_block: int
@@ -105,6 +120,7 @@ class GroupOffloadConfig(NamedTuple):
     is_eagle_group: bool = False
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
+        # 计算滑动窗口组在命中边界 num_tokens 未必对齐在 Chunk 整数倍右边缘时，实际需要连续命中的尾部 Chunk 数量（补齐右侧余数偏移防止窗口左缘缺失）。
         window = self.sliding_window_size_in_chunks
         if isinstance(self.kv_cache_spec, SlidingWindowSpec):
             assert window is not None
@@ -124,6 +140,8 @@ class GroupOffloadConfig(NamedTuple):
 def get_sliding_window_size_in_chunks(
     kv_cache_spec: KVCacheSpec, tokens_per_chunk: int
 ) -> int | None:
+    # 将不同注意力规格的有效回溯窗口折算为最少需要的连续尾部 Chunk 数：
+    # 全注意力需从头全部连续命中故返回 None；SlidingWindow / ChunkedLocal 按窗口向上取整；Mamba 只需命中最后 1 个状态快照块故返回 1。
     if isinstance(kv_cache_spec, SlidingWindowSpec):
         assert kv_cache_spec.sliding_window > 0
         return cdiv(kv_cache_spec.sliding_window, tokens_per_chunk)
@@ -151,6 +169,7 @@ def resolve_mamba_align_size(
     rounded down to a multiple of the offloaded chunk size. Asserts that all
     such groups agree on the same value.
     """
+    # 若模型包含 Mamba 状态层（align 或 all 缓存模式），查找命中边界必须向下对齐到 Mamba 卸载 Chunk 的整数倍才能恢复正确的循环隐状态。
     mamba_align_size: int | None = None
     for group in spec.config.groups:
         tokens_per_block = group.tokens_per_block
@@ -183,6 +202,7 @@ class SchedulerOffloadConfig(NamedTuple):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ) -> "SchedulerOffloadConfig":
+        # 解析并组装调度侧全局静态卸载配置：确定全注意力对齐步长、识别 EAGLE/MTP 投机解码波动草稿组、核定混合模型细粒度部分尾块支持条件。
         # Determine the alignment token count from the full-attention group(s).
         # This is the tokens_per_chunk of the full-attention group; load
         # hits are always aligned to this boundary, so SWA blocks earlier in
@@ -336,6 +356,7 @@ class SchedulerOffloadConfig(NamedTuple):
         )
 
 
+# 单个请求在某一个 KV Cache Group 上的卸载键列表、累积物理块列表与已保存 Chunk 游标。
 @dataclass
 class RequestGroupState:
     offload_keys: list[OffloadKey] = field(default_factory=list)
@@ -347,6 +368,7 @@ class RequestGroupState:
     num_hit_chunks: int = 0
 
 
+# 单个活跃推理请求在 OffloadingConnectorScheduler 中的全生命周期卸载状态机。
 @dataclass(slots=True)
 class RequestOffloadState:
     config: SchedulerOffloadConfig
@@ -391,6 +413,8 @@ class RequestOffloadState:
             )
 
     def update_offload_keys(self) -> None:
+        # 增量将请求最新生成的链式块哈希（req.block_hashes）按 hashes_per_chunk 步长抽取出每个完整 Chunk 末尾的那个块哈希作为唯一标识键 OffloadKey：
+        # 因为 vLLM 块哈希是前缀链式递推的（第 k 块的哈希已编码了 0..k 全部前置 token 内容），取 Chunk 内最后一个哈希天然唯一代表整个 Chunk 的完整前缀。
         for group_config, group_state in zip(
             self.config.kv_group_configs, self.group_states
         ):
@@ -439,6 +463,8 @@ class RequestOffloadState:
         and a permanent hole breaks prefix-reuse lookup. ``is_finished`` is
         monotonic, so the finish-time calls all see the lifted exclusion.
         """
+        # 计算当前组已分配物理块、已生成哈希键且数值已稳定的可换出前缀 Chunk 总数：
+        # 对于 EAGLE/MTP 独立草稿组，在 Decode 阶段正在推进的最后一个 Chunk 内的最后接收位草稿 KV 可能因后续拒绝采样被覆写，必须扣减 1 暂缓换出（直到请求结束不再投机时才放开）。
         num_chunks = num_offloadable_tokens // group_config.tokens_per_chunk
         is_decoding = num_offloadable_tokens > self.req.num_prompt_tokens
         # Finished requests have no pending speculation.
@@ -473,6 +499,7 @@ class RequestOffloadState:
 
 def _parse_tier_filter(raw: Any) -> TierFilter:
     """Parse raw kv_transfer_params tier matchers into a TierFilter."""
+    # 解析单请求通过 kv_transfer_params["kv_load_tiers"] 自定义允许查询哪些存储层（例如只查本地 CPU 不查远端慢速对象存储）的过滤条件。
     if not isinstance(raw, list):
         logger.warning(
             "_parse_tier_filter: expected list, got %s; ignoring",
@@ -538,6 +565,8 @@ class OffloadingConnectorScheduler:
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        # 初始化多级卸载调度器：构建后端 OffloadingManager（如 CPU ARC/LRU 管理器或分层 TieredManager），
+        # 并按“全注意力组在前（决定最长连续前缀上界）、滑动窗口组按窗口从大到小在后（决定后缀连续命中可行性）”编排收敛查找顺序 _lookup_groups。
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
@@ -649,6 +678,11 @@ class OffloadingConnectorScheduler:
     ) -> int | None:
         """Return the number of consecutive offloaded chunks from the start,
         or None if the backend deferred a lookup."""
+        # 全注意力组正向连续前缀扫描（处理四态查找结果）：
+        #   - HIT：数据已在主卸载层就绪可读，命中数加 1；
+        #   - HIT_PENDING：块已在缓存中但尚未完成写入/提升（如正在从二级磁盘提升到一级 CPU），计入命中但置 defer_lookup=True 通知 Scheduler 延后一步再调度；
+        #   - RETRY：远端异步元数据查询尚未返回结果，不中断扫描以便顺带把后续所有块的异步查询一并发出去预热，返回 None 延后重试；
+        #   - MISS：确切未命中，立即终止连续前缀扫描。
         hit_count = 0
         defer_lookup = False
         for local_idx, key in enumerate(keys):
@@ -684,6 +718,7 @@ class OffloadingConnectorScheduler:
         `sliding_window_size` consecutive hits, scanning from the end.
         The first run may need a larger window for a partial rightmost chunk.
         Returns 0 on miss, None if the backend deferred a lookup."""
+        # 滑动窗口/局部注意力/Mamba 组逆向后缀扫描：不需要从第 0 块连续命中，只需从候选右边界往回倒着扫，找到最靠右的一段连续 required_window 个块命中即可恢复该位置注意力计算。
         defer_lookup = False
         pending_in_window = False
         consecutive_hits = 0
@@ -718,6 +753,7 @@ class OffloadingConnectorScheduler:
         return None if defer_lookup or pending_in_window else consecutive_hits
 
     def _touch(self, req_status: RequestOffloadState):
+        # 刷新当前请求所涉卸载块的 LRU / ARC 访问热度（滑动窗口组仅续期仍在有效回溯窗口内及后续新生成的块，允许早已滑出窗口的历史块自然淘汰）。
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
@@ -761,6 +797,9 @@ class OffloadingConnectorScheduler:
         can invalidate an earlier group's result, so the loop re-runs when that
         happens until num_hit_tokens converges.
         """
+        # 多注意力组联合不动点迭代收敛查找：
+        # 先查全注意力组收窄 max_hit_size_tokens 上界，再查滑动窗口组（因为若后一个滑动窗口组把命中边界砍短了，前一个已查过的滑动窗口组在新右边界左移后可能不再满足连续窗口，故需重跑确认直至收敛）；
+        # 收敛后若开启了 GPU 前缀缓存且命中块中有其他并发请求正在加载的同键块（_chunks_being_loaded），返回 None 暂缓调度该请求，等前人加载进 GPU 后直接零拷贝命中本地 GPU 缓存。
         num_computed_tokens = req_status.num_locally_computed_tokens
         max_hit_size_tokens: int = req_status.req.num_tokens
         if max_num_new_tokens is not None:
@@ -953,6 +992,9 @@ class OffloadingConnectorScheduler:
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None = None,
     ) -> int | None:
+        # 完整 Chunk 查找 + 可选的细粒度尾部半块回退探测：
+        # 先调用 _lookup_complete_chunks 找到完整 Chunk 对齐的命中边界 complete_boundary；
+        # 若模型开启了 supports_partial_tail（如 Mamba align 混合架构），再在下一个物理块内部按 tokens_per_hash 步长从右向左倒序探测最深的可服务细粒度状态边界。
         complete_hit = self._lookup_complete_chunks(req_status, max_num_new_tokens)
         req_status.partial_tail_boundary = None
         if complete_hit is None or not self.config.supports_partial_tail:
@@ -1003,6 +1045,7 @@ class OffloadingConnectorScheduler:
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
+        # 新请求进入等待队列时为其构建 ReqContext、向底层 OffloadingManager 登记，并创建 RequestOffloadState 状态机。
         req_context = _create_req_context(request)
         offloading_context = self.manager.on_new_request(req_context)
         req_status = RequestOffloadState(
@@ -1038,6 +1081,8 @@ class OffloadingConnectorScheduler:
                 - `True` if tokens will be loaded asynchronously
                   (between scheduler steps).
         """
+        # 查询当前请求在本地已命中 num_computed_tokens 之后可从多级卸载池加载的额外 token 数：
+        # 若该请求此前仍有未完成的在途传输（例如刚遭抢占但上一轮异步保存尚未收齐 Worker 确认），返回 (None, False) 暂缓调度以严守单请求不并发加载/保存的不变式。
         req_status = self._req_status[request.request_id]
         for group_state in req_status.group_states:
             group_state.block_ids.clear()
@@ -1076,6 +1121,10 @@ class OffloadingConnectorScheduler:
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
+        # 在 Scheduler 为外部命中区间分配了 GPU 接收块后调用：
+        #   1. 记录本步所有新分配的非零 GPU 块号到 _current_batch_allocated_block_ids（用于稍后检测是否重用了某在途保存的源块以触发冲刷）；
+        #   2. 在每组块表中从本地命中边界起找到第一个刚新分配、尚未计算哈希（block_hash is None 且非空占位）的起始块下标 load_start_gpu_block_idx；
+        #   3. 调用 self.manager.prepare_load 锁定外部源块，生成包含所有组目标块、每组块数与起始偏移的 GPULoadStoreSpec，注册 load_job_id 等待全体 num_workers 完成。
         if num_external_tokens == 0:
             return
 
@@ -1190,6 +1239,9 @@ class OffloadingConnectorScheduler:
         """
         Update request states from the Scheduler's output.
         """
+        # 每步 build_connector_meta 开头同步所有调度请求的最新块表，并清理滑动窗口组中被重用的过期物理块号：
+        # 滑动窗口请求在长生成途中，早先滑出窗口的老块会被 KVCacheManager (remove_skipped_blocks) 释放回空闲池并可能在本步被重新分配给其他请求（记入 _current_batch_allocated_block_ids）；
+        # 如果该老块在连接器的历史 block_ids 列表中尚未换出（位于 [next_stored_chunk_idx * bpc, end)），此处必须将其原地置为 0，否则稍后 _build_store_jobs 会把新请求的数据当成老窗口块存错哈希。
 
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
         # the i-th sliding window group (before this step's extend).
@@ -1244,6 +1296,8 @@ class OffloadingConnectorScheduler:
     def _build_aligned_boundary_store_jobs(
         self, handoffs: dict[str, list[tuple[int, int, int]]]
     ) -> dict[int, TransferJob]:
+        # 处理由主调度器显式移交（boundary_state_offloads，典型如 Mamba align 模式下在完整块边界做写时复制 CoW 保存的快照块）且对齐在完整 Chunk 边缘的保存任务。
+        # 因为这类 CoW 快照块不在请求的常规追加块表中，必须在此单独为其生成单块 TransferJob 并立即放入 fenced_block_ids 监控重分配。
         store_jobs: dict[int, TransferJob] = {}
         num_groups = len(self.config.kv_group_configs)
         config_idx_by_group = {
@@ -1314,6 +1368,7 @@ class OffloadingConnectorScheduler:
     def _build_partial_tail_store_jobs(
         self, scheduler_output: SchedulerOutput
     ) -> dict[int, TransferJob]:
+        # 构建边界状态移交保存作业（先处理完整 Chunk 对齐边界，若开启 supports_partial_tail 则进一步联合 CoW 源块与全注意力尾块构建细粒度半块保存作业）。
         block_state = scheduler_output.kv_connector_block_state
         handoffs = block_state.boundary_state_offloads if block_state else None
         if not handoffs:
@@ -1465,6 +1520,12 @@ class OffloadingConnectorScheduler:
         self,
         scheduler_output: SchedulerOutput,
     ) -> dict[int, TransferJob]:
+        # 扫描本步所有调度的运行中请求与本步刚结束的请求（finished_req_ids），创建常规完整 Chunk 的异步保存作业：
+        #   1. 确定可安全换出的 token 上界：运行中请求包含本步即将算完的 num_scheduled_tokens（因为 Worker 侧会排在主计算流之后执行）；
+        #      刚正常结束的请求必须截断到 max(num_prompt_tokens, num_tokens - 1)（因为最后 1 个刚采样出的 EOS/末位 token 槽位从未真正跑过前向写入 KV）；
+        #   2. 通过 manager_cls.reachable_block_mask 过滤掉因滑动窗口/Mamba 稀疏化或保留间隔（retention_interval）而永远不可能被后续查找命中的死块；
+        #   3. 调用 self.manager.prepare_store 分配外部存储槽位（返回去重后真正需要写的 keys_to_store）；
+        #   4. 区分栅栏时机：滑动窗口源块立即加入 fenced_block_ids 监控；全注意力源块在请求运行中放入 deferred_fence_block_ids，仅当请求已结束时立即注册进 _block_id_to_pending_jobs。
         blocks_per_chunk = self.config.blocks_per_chunk
         store_jobs: dict[int, TransferJob] = {}
         for req_id in chain(
@@ -1742,6 +1803,12 @@ class OffloadingConnectorScheduler:
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        # Scheduler 每步末尾汇总构建 OffloadingConnectorMetadata 的主流程：
+        #   1. 同步各请求最新块表（_update_req_states）并通知底层 OffloadingManager 调度步结束；
+        #   2. 收集需要 Worker 在前向覆写前强制同步冲刷的在途保存作业（jobs_to_flush）：
+        #      a) 本步被抢占请求（preempted_req_ids）名下仍在途的所有保存作业；
+        #      b) 源物理块在本步恰好从空闲池被重新分配出去（_block_id_to_pending_jobs 与 _current_batch_allocated_block_ids 有交集）的所有在途保存作业；
+        #   3. 构建部分尾块保存作业与常规完整 Chunk 保存作业，与本步加载作业一起打包进元数据，最后清理已完成且无在途作业的请求状态。
         self._update_req_states(scheduler_output)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
@@ -1801,6 +1868,7 @@ class OffloadingConnectorScheduler:
         While True, build_connector_meta() and update_connector_output()
         continue to be called even when no requests are scheduled.
         """
+        # 只要仍有在途 GPU<->CPU 传输作业（self._jobs）或二级分层管理器后台仍有跨层提升/驱逐任务，通知引擎主循环继续执行空步轮询直至排空。
         return bool(self._jobs) or self.manager.has_pending_work()
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -1811,6 +1879,10 @@ class OffloadingConnectorScheduler:
             connector_output (KVConnectorOutput): the worker-side
                 connectors output.
         """
+        # 接收经 KVOutputAggregator 汇总后的各 Worker 完成报告：
+        #   1. 合并带宽与耗时统计；
+        #   2. 遍历 completed_jobs（自动跳过小于 _stale_job_threshold 的缓存重置前陈旧作业），将 job_status.pending_count 减去本步完成卡数；
+        #   3. 当 pending_count 精确归零（全部 num_workers 均已完成）时，调用 manager.complete_store（使块正式对后续 lookup 可见）或 complete_load，并移除物理块重分配监控。
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, OffloadingWorkerMetadata):
             assert meta is None
@@ -1912,6 +1984,10 @@ class OffloadingConnectorScheduler:
             Optional KVTransferParams to be included in the request outputs
             returned by the engine.
         """
+        # 请求完成时的延迟栅栏交接：
+        # 始终返回 (False, None) 允许 Scheduler 立即释放该请求的 GPU 物理块进入空闲队列（不阻塞显存回收）；
+        # 同时将该请求所有在途保存作业的 deferred_fence_block_ids 激活注册进 _block_id_to_pending_jobs，并保留 req_status 到下一步
+        # build_connector_meta 把末尾刚满块的 Chunk 也生成保存作业——一旦这批刚释放的块在拷完前被其他请求重分配，就会自动触发 jobs_to_flush 保护数据一致性。
         req_status = self._req_status.get(request.request_id)
 
         if req_status is None:
@@ -1954,6 +2030,10 @@ class OffloadingConnectorScheduler:
 
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
+        # 清空多级卸载缓存池并保证在途 Worker DMA 安全排空：
+        #   1. 将当前所有在途 job_id 全部塞入下一步将下发的 _current_batch_jobs_to_flush，强制 Worker 先同步完成正在跑的读写；
+        #   2. 调用 self.manager.reset_cache() 清空二级缓存并将活跃请求的已保存游标重置回 0；
+        #   3. 将 _stale_job_threshold 推进到当前 _job_counter 水位，确保后续步 Worker 陆续传回的重置前旧作业完成报告在 update_connector_output 中被安全忽略。
 
         # reset_cache cannot be called in the middle of a schedule step
         assert not self._current_batch_load_jobs

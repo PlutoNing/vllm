@@ -4,6 +4,11 @@
 KV cache helper for store.
 """
 
+# 多卡并行与异构 PD 分离场景下的 KVConnector 公共基础设施工具集：
+#   1. KVOutputAggregator：Executor 层跨全部 TP/PP Worker 汇总异步传输完成计数、错误块、统计与事件的聚合器；
+#   2. copy_kv_blocks 与 kv_postprocess_*：主机<->设备块搬运，以及异构 PD 分离（Prefill 与 Decode 采用不同 block_size 或 NHD/HND 布局）时的接收端张量重排；
+#   3. EngineTransferInfo 与 TransferTopology：管理异构 TP / PP / DCP（Decode Context Parallel）及 MLA / GQA 缓存复制关系下的跨实例路由配对算账。
+
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -36,6 +41,8 @@ BlockIds = tuple[list[int], ...] | list[list[int]]
 
 
 def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
+    # 查询当前配置的 KVConnector 是否对 GPU Paged KV Cache 张量排布有特定要求（例如 NIXL 与 OffloadingConnector 要求连续头块排布 "LBHNC"）。
+    # 由缓存初始化阶段调用以覆盖默认的注意力后端布局偏好。
     # NOTE (NickLucche) When running disaggregated PD with NIXL, LBHNC layout is
     # used for faster transfer.
     if vllm_config is None:
@@ -51,11 +58,15 @@ def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
     return None
 
 
+# 多卡模型并行（TP * PP）下位于 Executor 层的 Worker 输出聚合器。
+# 设计原因：在 TP=4 或 TP=2*PP=2 等多卡配置下，每个 GPUWorker 只负责搬运属于本卡的 KV 头分片或层分片，且各卡异步 DMA/RDMA 完成的步次可能相差 1~2 步；
+# Scheduler 绝对不能看到某一张卡完成就立刻释放源块或唤醒请求，必须通过本类跨步倒计数，等到全部 expected_finished_count 张卡都汇报完成后才向上游输出该 req_id。
 class KVOutputAggregator:
     """Utility class to aggregate the output of all workers into a single
     output corresponding to Rank 0 for scheduler."""
 
     def __init__(self, expected_finished_count: int):
+        # 初始化跨步倒计数跟踪字典：键为 req_id，值为尚未上报完成的剩余 Worker（或远端消费者分片）个数。
         # Complete transfer tracker. Used to track finished requests
         # [req_id -> n_remaining_workers]
         self._recv_remaining_count = dict[str, int]()
@@ -65,11 +76,13 @@ class KVOutputAggregator:
 
     @classmethod
     def from_connector(cls, connector: "KVConnectorBase", world_size: int):
+        # 优先采用连接器自定义的通知阈值（如异构 PD 分离下远端读取者数量），未指定时默认取本引擎总卡数 world_size。
         return cls(connector.get_finished_count() or world_size)
 
     def aggregate(
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
     ) -> ModelRunnerOutput | None:
+        # 聚合单步内全部 Worker 返回的 ModelRunnerOutput 列表，将合并后的 KVConnectorOutput 写回代表节点 outputs[output_rank] 返回给 Scheduler。
         if not outputs[output_rank]:
             return None
 
@@ -80,6 +93,8 @@ class KVOutputAggregator:
             remaining_count_dict: dict[str, int],
             finished_set: set[str],
         ) -> None:
+            # 对当前单个 Worker 上报的每个完成 req_id 将剩余待确认计数减 1；首次见到时以 _expected_finished_count 初始化；
+            # 当且仅当倒计数归零（说明所有分片均已跨步收齐）时，才将该 req_id 放入本步最终向 Scheduler 报告的 finished_set。
             for req_id in req_ids or ():
                 remaining_count = remaining_count_dict.get(
                     req_id, self._expected_finished_count
@@ -121,6 +136,7 @@ class KVOutputAggregator:
             )
 
             # Aggregate kv_connector_stats from all workers.
+            # 依次调用各自定义元数据类型自身的 aggregate 方法，将全组所有 Worker 的监控指标、Worker 元数据（如已完成块拷贝计数）和事件流合并。
             if aggregated_kv_connector_stats is None:
                 # Use the first worker's kv_connector_stats as accumulator.
                 aggregated_kv_connector_stats = kv_output.kv_connector_stats
@@ -159,6 +175,8 @@ class KVOutputAggregator:
             invalid_block_ids |= kv_output.invalid_block_ids
             self._failed_recving_pending |= kv_output.failed_recving
 
+        # 失败接收对齐处理：某张卡可能先报错标记 failed_recving，而其他卡晚一步才上报完成凑齐 finished_recving；
+        # 只有当该请求在全组范围凑齐 finished_recving 准备唤醒时，才同步随本步产出其 failed_recving 标志并从暂存集合清除。
         failed_recving = self._failed_recving_pending & finished_recving
         self._failed_recving_pending -= failed_recving
 
@@ -186,6 +204,7 @@ def _make_src_and_dst_indices(
     src_device: torch.device | str,
     dst_device: torch.device | str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # 将 Python 块号列表转换为对应设备上的 int64 索引张量（目标在 GPU 上时走锁页内存异步 H2D 拷贝避免同步阻塞）。
     def _to(block_ids: list[int], device: torch.device | str) -> torch.Tensor:
         device = torch.device(device) if isinstance(device, str) else device
         if device.type == "cpu":
@@ -203,6 +222,7 @@ def copy_kv_blocks(
     direction: Literal["h2d", "d2h"],
 ) -> None:
     """Copy kv blocks between different buffers."""
+    # 默认注入给 KVConnector.set_host_xfer_buffer_ops 的跨层主机<->设备块拷贝辅助函数，逐层调用平台级 insert / swap_out 核函数。
     if (
         not src_kv_caches
         or not dst_kv_caches
@@ -247,6 +267,9 @@ def kv_postprocess_blksize_on_receive(cache, indices, block_size_ratio):
     2. permute => (H, nblocks, remoteN, D)
     3. flatten => (H, localN, D)
     """
+    # 异构 PD 分离接收端后处理（场景 1：双端均为 HND 物理布局，但本地 Decode block_size 是远端 Prefill block_size 的整数倍 block_size_ratio）：
+    # 直接按字节 RDMA 拉入本地大块后，同一大块内部变成了 [子块0全头, 子块1全头, ...] 的交错排列，
+    # 此处取出刚接收的块，将 (n_sub_blocks, H, remote_bs, D) 置换展平为本地期望的 (H, local_bs, D) 后原地写回。
     blocks_to_update = cache.index_select(0, indices)
     # use physical order
     blocks_to_update = blocks_to_update.permute(0, 2, 1, 3)
@@ -282,6 +305,8 @@ def kv_postprocess_layout_on_receive(cache, indices):
     - cache.index_copy_(0, indices, permuted_blocks) # copy permuted kv back
 
     """
+    # 异构 PD 分离接收端后处理（场景 2：双端 block_size 相同，但远端以 HND 发送、本地以 NHD 布局存储）：
+    # 先按发送端真实物理形状 src_shape 重新解释内存视图，再交换 n_kv_head 与 block_size 维写回接收块。
     blocks_to_update = cache.index_select(0, indices)
     target_shape = list(blocks_to_update.shape)
     target_shape[0] = -1
@@ -300,6 +325,7 @@ def kv_postprocess_blksize_and_layout_on_receive(cache, indices, block_size_rati
     prefill is LBHNC, smaller block_size
     decode(local) is LBNHC, larger block_size
     """
+    # 异构 PD 分离接收端后处理（场景 3：远端 Prefill 为小块 HND，本地 Decode 为大块 NHD）：一次性完成子块拼接与头/序列维转置。
     blocks_to_update = cache.index_select(0, indices)
 
     block_size, n_kv_heads, head_size = blocks_to_update.shape[1:]
@@ -321,6 +347,8 @@ def yield_req_data(
     Yields:
         (req_id, new_block_id_groups, preempted)
     """
+    # 统一迭代本步 SchedulerOutput 中所有首次调度的新请求与增量调度的已缓存请求，产出 (req_id, 本步新分配的各组物理块列表, 是否刚从抢占中恢复)。
+    # 供 OffloadingConnectorScheduler 与 SimpleCPUOffloadScheduler 每步同步累积请求最新的物理块表。
     # new requests
     for req_data in scheduler_output.scheduled_new_reqs:
         yield req_data.req_id, req_data.block_ids, False
@@ -347,6 +375,7 @@ def get_current_attn_backends(
     Returns:
         Deduplicated list of attention backend classes.
     """
+    # 提取当前模型配置下所有注意力层实际选用的去重后 AttentionBackend 类列表（用于判断 KV 缓存张量步长与维度布局）。
     layer_type = cast(type[Any], AttentionLayerBase)
     layers = get_layers_from_vllm_config(vllm_config, layer_type, layer_names)
     if layers:
@@ -383,6 +412,7 @@ def get_current_attn_backend(
 # ---- Per-engine transfer info ----
 
 
+# PD 分离跨实例握手阶段解析并缓存的远端单个 (engine_id, pp_rank) 分片静态拓扑描述。
 @dataclass(frozen=True)
 class EngineTransferInfo:
     """Common per-remote-engine transfer state, computed at handshake.
@@ -417,6 +447,9 @@ class EngineTransferInfo:
 # ---- Transfer topology ----
 
 
+# PD 分离连接器（如 NIXL / Mooncake）用于计算本地 TP/DCP Worker 与远端异构 TP/PP/DCP Worker 之间分片配对关系的统一拓扑中心。
+# 典型异构场景示例：Prefill 实例采用 TP=4（计算密集），Decode 实例采用 TP=8 或开启了 MLA + DCP=8（访存带宽密集），
+# 本类精确回答三个核心路由问题：握手该连远端哪几张卡、拉取 KV 时读哪几张远端卡、以及作为发送端要等多少个远端消费者读完才能释放块。
 @dataclass
 class TransferTopology:
     """Single source of truth for local TP identity and per-engine remote info."""
@@ -433,6 +466,7 @@ class TransferTopology:
     tensor_shape: torch.Size | None = None
 
     def __post_init__(self):
+        # 计算本卡实际存储的物理 KV 头数（当 GQA 总 KV 头数小于 TP 度或使用单潜在向量 MLA 时，每卡至少保存 1 个复制头）。
         self.local_physical_heads = max(1, self.total_num_kv_heads // self.tp_size)
 
         self._engines: dict[tuple[EngineId, int], EngineTransferInfo] = {}
@@ -451,6 +485,7 @@ class TransferTopology:
         The caller (worker) is responsible for computing the info via
         the transfer policy.  This method only stores and deduplicates.
         """
+        # 按 (remote_engine_id, remote_pp_rank) 幂等登记远端实例分片元数据（支持远端 Prefill 开启多级 PP 流水线切分层）。
         assert remote_engine_id != self.engine_id, (
             f"Cannot register local engine {self.engine_id} as remote. "
             f"Local identity is set via __init__ params."
@@ -467,6 +502,7 @@ class TransferTopology:
         return self._engines[(remote_engine_id, remote_pp_rank)]
 
     def unregister_remote_engine(self, remote_engine_id: EngineId) -> None:
+        # 远端实例下线或断连时，清理其所有 PP Stage 的注册条目。
         # Remove all pp_rank entries for the remote engine.
         for key in [k for k in self._engines if k[0] == remote_engine_id]:
             del self._engines[key]
@@ -491,6 +527,9 @@ class TransferTopology:
         same remote worker in groups of size ``tp_ratio``).  Negative when
         remote_tp > local_tp (ratio is flipped).
         """
+        # 用带符号整数编码本地 TP 与远端 TP 的倍数关系：
+        #   - 正数 k（local_tp = k * remote_tp，如 Decode TP=8 读 Prefill TP=4 -> +2）：每 k 张本地卡共同读取同一张远端卡的不同头切片（或副本）；
+        #   - 负数 -k（remote_tp = k * local_tp，如 Decode TP=2 读 Prefill TP=8 -> -4）：每 1 张本地卡需要从连续 k 张远端卡拉取分片拼齐本地头。
         if self.tp_size >= remote_tp_size:
             assert self.tp_size % remote_tp_size == 0, (
                 f"Local tensor parallel size {self.tp_size} is not divisible "
@@ -525,6 +564,7 @@ class TransferTopology:
     def replicates_kv_cache(
         self, remote_engine_id: EngineId, remote_pp_rank: int = 0
     ) -> bool:
+        # 判断远端引擎是否在多张 TP 卡间冗余复制了相同的 KV 数据（DeepSeek MLA 压缩潜在向量不可按头切分，在无 DCP 时恒为全 TP 复制；或 GQA 头数小于 TP 数）。
         # MLA is always replicated as the hidden dim can't be split.
         return self.is_mla or self.is_kv_replicated(remote_engine_id, remote_pp_rank)
 
@@ -541,6 +581,9 @@ class TransferTopology:
         questions have the identical answer, since DCP sharding is the only
         thing keeping a remote rank from being interchangeable with any other.
         """
+        # 在 MLA 开启远端序列维切分（remote_dcp_size > 1）时，计算持有本卡所需 token 切片的远端 TP rank 列表：
+        #   - 若本地切分更粗（local_dcp_size <= remote_dcp_size，例如本地 dcp=1 全复制、远端 dcp=4）：需从所有同余的远端分片拉取拼齐序列；
+        #   - 若本地切分更细（local_dcp_size > remote_dcp_size）：只需从覆盖本卡序列子集的唯一远端分片 local_dcp_rank % remote_dcp_size 读取。
         local_dcp_size = self.dcp_size
         local_dcp_rank = self.dcp_rank
         if local_dcp_size <= remote_dcp_size:
@@ -569,6 +612,7 @@ class TransferTopology:
         exactly to the DTP>=PTP case, since a sharded local side
         already has ``tp_size == dcp_size``.
         """
+        # 正式注册前计算当前本地 TP Worker 需要向远端哪几个 TP rank 发起带外 RDMA 握手建连。
         if remote_dcp_size > 1:
             return self.dcp_source_ranks(remote_tp_size, remote_dcp_size)
 
@@ -587,6 +631,7 @@ class TransferTopology:
         has ``tp_size == dcp_size``, so the existing TP-ratio formula is
         already correct there unmodified.
         """
+        # 计算远端每一张发送卡总共会被多少张消费者卡读取（供 Prefill 发送侧确定需等待多少条读取完成通知后才能安全释放源 GPU 物理块）。
         if remote_dcp_size > 1:
             if self.dcp_size == 1:
                 # Replicated locally: every local rank reads every shard.
@@ -604,6 +649,7 @@ class TransferTopology:
         read from.  When remote tp_size > local tp_size, reads from
         multiple remote ranks.
         """
+        # 已完成握手后，查询本卡在拉取某远端 PP Stage 的 KV 时对应读取的远端 TP rank 列表。
         info = self._engines[(remote_engine_id, remote_pp_rank)]
         tp_ratio = self.tp_ratio(info.remote_tp_size)
         if tp_ratio > 0:

@@ -15,6 +15,11 @@ of the same hash. Opt-in via
 KV cache events are enabled. See the PR description for the full design.
 """
 
+# OffloadingConnector 的自描述 KV 缓存事件补全追踪器。
+# 背景问题：底层 OffloadingManager 为解耦只用单哈希键 OffloadKey 追踪粗粒度 Chunk，其发出的原始 OffloadingEvent 不含 token_ids、父块哈希及子块哈希列表；
+# 本追踪器趁 Request 对象仍存活于 Scheduler 时（record_store / record_lookup）抓取完整的逐块元数据快照并驻留内存，
+# 等数步后异步保存完成或未来在多级存储（CPU / STORAGE）发生驱逐时，将单键事件展开翻译为带完整 token 序列的标准 BlockStored / BlockRemoved 事件，供外部全局前缀感知路由器（如 KV Router）消费。
+
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -75,6 +80,7 @@ def get_offloading_event_group_spec(
     )
 
 
+# 单个卸载单元 OffloadKey 对应的完整元数据快照及当前仍驻留的存储层级集合 active_residencies（支持同一 Chunk 同时驻留在 CPU 与远端 STORAGE 两级）。
 @dataclass(slots=True)
 class _OffloadEventMetadata:
     """BlockStored payload snapshot for one OffloadKey, captured while the
@@ -126,6 +132,7 @@ class OffloadingEventsTracker:
         No-op when self-describing event capture is disabled or for
         sliding-window / SSM groups, which keep the legacy placeholder payload.
         """
+        # 在创建完整 Chunk 的保存作业时调用：抓取该 Chunk 覆盖的所有 GPU 块哈希、父块哈希与 token_ids 快照（若已有旧驻留层记录则合并保留）。
         if not self.self_describing_enabled:
             return
         if group_config.sliding_window_size_in_chunks is not None:
@@ -143,6 +150,7 @@ class OffloadingEventsTracker:
         offload_key: OffloadKey,
     ) -> None:
         """Snapshot metadata for a ready primary-tier lookup hit."""
+        # 当从远端共享层级命中拉回本地时补录快照，确保后续从本地层级淘汰时也能正确展开子块哈希。
         if not self.self_describing_enabled:
             return
         if group_config.sliding_window_size_in_chunks is not None:
@@ -190,6 +198,7 @@ class OffloadingEventsTracker:
         physical cache block is full. The event describes only the valid
         hashes and tokens, not the unused remainder of that physical block.
         """
+        # 为未满一个完整物理块、但落在细粒度哈希边界上的尾部部分块抓取有效区间 [chunk_start, boundary_tokens) 的哈希与 token 快照。
         if not self.self_describing_enabled:
             return
 
@@ -266,6 +275,7 @@ class OffloadingEventsTracker:
         """Build the payload snapshot for one offloaded chunk: its
         constituent per-block hashes, the whole chunk's tokens, and the
         per-block ``block_size``."""
+        # 将第 chunk_idx 个粗粒度 Chunk 拆解还原为其所包含的 blocks_per_chunk 个逐块哈希列表，并提取对应区间的完整 token_ids。
         hashes_per_chunk = group_config.hashes_per_chunk
         assert hashes_per_chunk > 0
         assert chunk_idx >= 0
@@ -345,6 +355,7 @@ class OffloadingEventsTracker:
         )
 
     def _take_stored_event(self, event: OffloadingEvent) -> Iterable[KVCacheEvent]:
+        # 翻译存入事件：注意此处只读取而不弹出 _pending_event_metadata（因为快照必须一直保留到该块最终从所有存储层级被淘汰时供 BlockRemoved 使用）。
         # Metadata is read, NOT popped: the entry must survive until the
         # eviction event so BlockRemoved can fan out to the same hashes.
         # Events are self-contained (own parent), so key order is free.
@@ -395,6 +406,7 @@ class OffloadingEventsTracker:
             )
 
     def _take_removed_event(self, event: OffloadingEvent) -> Iterable[KVCacheEvent]:
+        # 翻译驱逐事件：按 group_idx 归类展开所有子块哈希，并从 active_residencies 移除当前存储层；仅当所有层级均已驱逐清空时才最终释放元数据快照。
         # Keep group_idx unambiguous if a manager batch spans groups.
         locality = event.locality.value if event.locality is not None else None
         by_group: dict[int, list] = {}

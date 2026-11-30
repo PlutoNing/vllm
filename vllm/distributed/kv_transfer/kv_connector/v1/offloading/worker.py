@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+# OffloadingConnector 在每个 GPUWorker 进程内的数据面协调包装器。
+# 负责三项核心职责：
+#   1. GPU Paged KV 显存结构标准化（register_kv_caches）：识别跨层打包（如 DeepSeek V4 BLHNC）与同址别名共享层（Aliased Layers），
+#      结合 canonical_mapping 构建标准化 CanonicalKVCaches 交付给底层 OffloadingWorker（如 CPUOffloadingWorker）；
+#   2. 跨步延迟保存与抢占强制冲刷编排（prepare_store_kv -> start_kv_transfers / handle_preemptions）：
+#      常规步末先将 store_jobs 暂存入 _unsubmitted_store_jobs 避开采样返回路径，下一步再下发 DMA；若下一步恰好重用了其中某块则由 handle_preemptions 提前下发并阻塞等待；
+#   3. 多卡复制模式非写卡秒回确认（_is_store_writer）：在单机 MLA 共享内存复制布局下，非 0 号 TP 卡不执行重复 D2H 拷贝但立即标记 mark_completed(job_id)，确保 Scheduler 凑齐 world_size 个确认。
+
 from collections import defaultdict
 from dataclasses import replace
 
@@ -51,6 +60,7 @@ class OffloadingConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.worker: OffloadingWorker | None = None
+        # 单机 MLA 共享内存复制模式（replicated_layout=True）下仅 rank 0 为实际写者；其余非写卡跳过提交但仍回报完成计数以对齐 Scheduler 的 world_size 倒计数。
         # Non-writers still ack: pending_count waits for world_size per job.
         self._is_store_writer = (
             not self.spec.replicated_layout or self.spec.config.parallel.rank == 0
@@ -67,6 +77,7 @@ class OffloadingConnectorWorker:
         self.worker = self.spec.get_worker(kv_caches)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        # 将模型各层 KV Cache 张量统一包装为二维 int8 字节块视图 (num_blocks, page_size_bytes) 并初始化底层数据传输 Worker。
         kv_cache_config = self.kv_cache_config
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         selected_groups = tuple(
@@ -131,6 +142,7 @@ class OffloadingConnectorWorker:
         # Packed layouts (e.g. DSv4) interleave all layers within each manager
         # block: a layer view's block stride exceeds its page size. Offload the
         # whole packed block as a single transfer region.
+        # 特殊快路径：对于跨层交错打包布局（如 BLHNC，单块步长大于单层页大小且所有组均参与卸载），直接将包含全部层的整块作为一个连续大区搬运，避免逐层切碎 DMA。
         packed_layer_name = next(
             (
                 layer_name
@@ -158,6 +170,7 @@ class OffloadingConnectorWorker:
             )
             return
 
+        # 常规布局：按 (起始设备地址 data_ptr, 步长元组 stride) 识别底层显存重叠共享的别名层（如共享同一物理缓冲池的异构组），确保同一物理页只分配一份 CPU 镜像空间。
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
         # Layers that alias the same bytes (cache groups overlay each other) share
@@ -214,6 +227,10 @@ class OffloadingConnectorWorker:
         self._init_worker(canonical_kv_caches)
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
+        # 模型前向覆写块之前的防冲突屏障（由 GPUModelRunner 在每步开头调用）：
+        #   1. 若本步下发的 store_jobs 中有立刻被标记进 jobs_to_flush 的紧急作业（例如刚完成请求释放的块在同一调度步立刻被新请求分走了），先提前从 store_jobs 弹出加入待提交列表；
+        #   2. 将上一轮推迟下来的 _unsubmitted_store_jobs 全部通过 submit_store 提交进 DMA 流；
+        #   3. 对所有命中 jobs_to_flush 的 job_id 调用 self.worker.wait 阻塞同步 GPU 事件，确保在途 D2H 彻底读完源块后才允许前向计算覆写那些物理块。
         assert self.worker is not None
 
         # Pop jobs_to_flush from store_jobs into _unsubmitted_store_jobs
@@ -241,6 +258,7 @@ class OffloadingConnectorWorker:
             self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+        # 由 OffloadingConnector.start_load_kv 调用：提交剩余未发出的上一轮推迟保存任务（如空步未走 handle_preemptions 的情况），并向底层提交本步全部异步加载任务 load_jobs。
         assert self.worker is not None
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             success = self.worker.submit_store(job_id, src_spec, dst_spec)
@@ -254,6 +272,7 @@ class OffloadingConnectorWorker:
             assert success
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
+        # 由步末 get_finished 调用：将本步新产生的 store_jobs 暂存进 _unsubmitted_store_jobs 推迟到下一步提交，避免与当前步末尾的采样结果 D2H 传输争用带宽。
         for job_id, entry in metadata.store_jobs.items():
             if not self._is_store_writer:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
@@ -277,6 +296,9 @@ class OffloadingConnectorWorker:
             finished_recving so the base scheduler can resume requests
             blocked on remote KV (and free aborted-during-load reqs).
         """
+        # 非阻塞查询底层已完成的所有传输作业：
+        #   - 记录每项作业的字节数与 CUDA Event 精确耗时（start_event.elapsed_time）到统计负载，并在 _connector_worker_meta 中标记 job_id 已完成；
+        #   - 若该 job_id 属于 H2D 加载作业（在 _load_jobs 中），额外将其对应的 req_id 放入 finished_recving 以便主调度器立即将该请求从 WAITING_FOR_REMOTE_KVS 恢复运行。
         assert self.worker is not None
         finished_recving: set[str] = set()
         for transfer_result in self.worker.get_finished():

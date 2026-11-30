@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+# KVConnectorBase_V1 的最小完整参考实现（基于本地/共享文件系统 safetensors 同步读写 KV Cache）。
+# 阅读价值：剥离了复杂的异步 CUDA Stream、RDMA 队列与引用计数细节，最直观地展示了 V1 连接器的一整套端到端闭环：
+#   1. Scheduler 侧：get_num_new_matched_tokens 查盘报告命中数（同步模式 is_async=False） -> update_state_after_alloc 登记需加载请求 ->
+#      build_connector_meta 将逻辑 token 与物理 block_ids 换算成逐 token 物理槽位索引 slot_mapping 装入元数据下发给 Worker；
+#   2. Worker 侧：forward 前在 start_load_kv 中按 slot_mapping 将 safetensors 文件注入各注意力层 Paged KV 显存（区分 MLA 与标准 MHA/GQA 索引方式）；
+#      forward 途中每层跑完后由装饰器回调 save_kv_layer 按 slot_mapping 从 Paged KV 显存抽出本请求的 KV 保存为 safetensors 文件。
+
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -29,6 +37,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# 单个请求从 Scheduler 传递给 Worker 的加载/保存描述条目。
 @dataclass
 class ReqMeta:
     # Request tokens
@@ -47,6 +56,11 @@ class ReqMeta:
         is_store: bool,
         mm_hashes: list[str],
     ) -> "ReqMeta":
+        # 将请求的离散物理块号列表 block_ids 展开为一维的全局物理 token 槽位映射向量 slot_mapping。
+        # 边界对齐算账（以 len(token_ids)=35, block_size=16, block_ids=[5, 12, 3] 为例）：
+        #   1. 调用 align_to_block_size(35, 16) = (35 - 1) // 16 * 16 = 32（严格留出至少最后 1 个完整块边界后的尾部 token 交给模型算出首个采样 logits）；
+        #   2. 二维广播计算每个块内各位置的全局槽位号：[[0..15]] + [[5*16], [12*16], [3*16]] -> 展平后截取前 32 个槽位 [80..95, 192..207]，
+        #      后续 Worker 即可直接用 slot_mapping // 16 还原物理块号、用 slot_mapping % 16 还原块内偏移。
         valid_num_tokens = align_to_block_size(len(token_ids), block_size)
         token_ids_tensor = torch.tensor(token_ids)[:valid_num_tokens]
         block_ids_tensor = torch.tensor(block_ids)
@@ -65,6 +79,7 @@ class ReqMeta:
         )
 
 
+# Scheduler -> Worker 单步批量传输指令包。
 @dataclass
 class ExampleConnectorMetadata(KVConnectorMetadata):
     requests: list[ReqMeta] = field(default_factory=list)
@@ -94,6 +109,7 @@ class ExampleConnector(KVConnectorBase_V1):
         role: KVConnectorRole,
         kv_cache_config: "KVCacheConfig",
     ):
+        # 同时服务 SCHEDULER 与 WORKER 两种角色：记录物理块大小与磁盘共享目录路径（默认 "/tmp"，多卡/PD 分离实验可通过 shared_storage_path 指定共享挂载目录）。
         super().__init__(
             vllm_config=vllm_config,
             role=role,
@@ -119,6 +135,8 @@ class ExampleConnector(KVConnectorBase_V1):
             The number of elements in kv_caches and layer_names should be
             the same.
         """
+        # Worker 侧同步加载入口：由于 get_num_new_matched_tokens 返回了 is_async=False（令 SchedulerOutput.has_sync_kv_loads=True），
+        # 本方法会在本步模型 forward() 启动之前由 KVConnectorModelRunnerMixin 调用，一次性将所有命中请求的全部注意力层 KV 从磁盘读入并写进 Paged KV 显存。
 
         def inject_kv_into_layer(
             dst_kv_cache_layer: torch.Tensor,
@@ -135,6 +153,9 @@ class ExampleConnector(KVConnectorBase_V1):
                 slot_mapping (torch.Tensor): the slot mapping. In shape
                     [num_tokens].
             """
+            # 将连续排列的源张量 src_kv_cache 按 slot_mapping 散列写回当前层的标准化 Paged KV 视图 [num_blocks, H_or_2, block_size, D]：
+            #   - DeepSeek MLA 架构（H == 1）：将前三维展平为 [num_blocks * block_size, C] 后直接用一维全局槽位 slot_mapping 索引写入；
+            #   - 标准 MHA/GQA 架构：通过整除与取模拆出物理块下标 block_idxs 与块内位置 offsets，用高级索引写入所有 KV 头（第 1 维 :）。
             # Deliberate bulk transfers in this reference connector.
             with gpu_sync_allowed():
                 slot_mapping = slot_mapping.to(
@@ -161,6 +182,7 @@ class ExampleConnector(KVConnectorBase_V1):
             return
 
         # Load the KV for each request each layer
+        # 遍历本步所有需要加载的请求（跳过 is_store=True 的保存请求），扫描 forward_context.no_compile_layers 中持有 kv_cache 的注意力层逐层加载注入。
         for request in metadata.requests:
             if request.is_store:
                 continue
@@ -202,6 +224,7 @@ class ExampleConnector(KVConnectorBase_V1):
         Args:
             layer_name: the name of that layer
         """
+        # 因为上方 start_load_kv 已在同一个默认 CUDA Stream 上同步提交了全部层的拷贝，进入单层时自然保序就绪，无需额外等待。
         return
 
     def save_kv_layer(
@@ -221,6 +244,8 @@ class ExampleConnector(KVConnectorBase_V1):
             attn_metadata (AttentionMetadata): the attention metadata.
             **kwargs: additional arguments for the save operation.
         """
+        # Worker 侧逐层保存入口：由注意力层装饰器 maybe_transfer_kv_layer 在第 layer_name 层前向刚算完后调用，
+        # 对所有标记了 is_store=True 的请求按 slot_mapping 聚集提取刚写入的 KV 切片并同步落盘为 safetensors 文件。
 
         def extract_kv_from_layer(
             layer: torch.Tensor,
@@ -230,6 +255,7 @@ class ExampleConnector(KVConnectorBase_V1):
 
             The layer is a standardized [B, H, N, C] per-layer view (H == 1 for MLA).
             """
+            # 与上方 inject_kv_into_layer 完全对称的逆向提取逻辑。
             # Deliberate bulk transfer in this reference connector.
             with gpu_sync_allowed():
                 slot_mapping = slot_mapping.to(layer.device, non_blocking=True)
@@ -273,6 +299,8 @@ class ExampleConnector(KVConnectorBase_V1):
             the number of tokens that can be loaded from the
             external KV cache beyond what is already computed.
         """
+        # Scheduler 侧命中探测：检查去除末尾至少 1 个待计算 token 并向下对齐到物理块整数倍后的前缀哈希目录是否存在于磁盘；
+        # 命中时返回 (磁盘总命中数 - 本地 GPU 已命中数, False)，其中第二个返回值 False 表示采用本步前向内同步加载模式。
         # NOTE: in this debug implementation, we assume that the prompt is
         # cached_prompt + newly_generated_single_token
         # Therefore, we use prompt_token_ids[:-1] to determine the folder name
@@ -301,6 +329,7 @@ class ExampleConnector(KVConnectorBase_V1):
         If blocks were allocated, add to _requests_need_load,
         such that we load the KVs in the next forward pass.
         """
+        # Scheduler 为外部命中的 token 分配好 GPU 物理块后，将该请求记入 _requests_need_load 待稍后 build_connector_meta 打包。
         if num_external_tokens > 0:
             self._requests_need_load[request.request_id] = request
 
@@ -316,6 +345,9 @@ class ExampleConnector(KVConnectorBase_V1):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
+        # Scheduler 步末打包元数据，覆盖两类调度对象：
+        #   1. 首次调度的全新请求（scheduled_new_reqs）：若在 _requests_need_load 中则生成 is_store=False 加载指令；若未命中外部缓存则生成 is_store=True 保存指令；
+        #   2. 曾遭抢占后在本步重新恢复的已缓存请求（resumed_req_ids）：其先前 GPU 块已被清空重分配，若再次命中磁盘缓存同样生成 is_store=False 恢复加载指令。
         meta = ExampleConnectorMetadata()
 
         total_need_load = 0
@@ -418,6 +450,7 @@ class ExampleConnector(KVConnectorBase_V1):
         """Generate a folder name based on the hash of the bytes of the input
         ids.
         """
+        # 对前缀 token 字节流（及多模态输入内容哈希，防止不同图片配相同文本提示词发生缓存误碰撞）计算安全哈希生成目录名。
         token_bytes = token_ids.numpy().tobytes()
         # Add mm_hashes to the bytes being hashed to avoid path traversal and
         # to create a canonical key.
@@ -448,4 +481,5 @@ class ExampleConnector(KVConnectorBase_V1):
 
 def align_to_block_size(num_tokens: int, block_size) -> int:
     """Align the number of tokens to the block size."""
+    # 将给定长度严格向下裁剪到小于 num_tokens 的最大 block_size 整数倍（例如 num_tokens=32, block_size=16 返回 16，确保至少留出末尾 1 个 token 重算）。
     return (num_tokens - 1) // block_size * block_size

@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+# OffloadingConnectorWorker 下游实际驱动 GPU <-> CPU 锁页内存异步搬运的底层硬件执行引擎。
+# 核心机制：
+#   1. 双搬运引擎自适应路由（_select_swap_blocks_fn）：
+#      - GPU -> CPU 换出或大页（>= 28KB）：走 C++ ops.swap_blocks_batch（底层驱动硬件 Copy Engine cuMemcpyBatchAsync，零 SM 占用）；
+#      - CPU -> GPU 换入且为小页（< 28KB，8B 对齐，如大 TP 切分后的窄头页）：选用轻量级 Triton 核函数 swap_blocks_batch 通过 CUDA UVA 统一虚拟寻址直接向量化读取锁页主机内存，消除海量细碎 DMA 描述符开销；
+#   2. 粗粒度 Chunk 子块展开与部分首尾块跳过（compute_sub_block_ptrs）：当 blocks_per_chunk > 1 且加载区间起点/终点落在 Chunk 内部第 skip_count 个子块时，精确切出对应子块地址；
+#   3. 规范页碎片散聚与写者轮换（_fill_canonical_ops + _filter_writer_blocks）：按预计算的 CopyPlan 广播展开页内碎片偏移，并在多卡复制时按 cpu_page_id % num_writers 过滤只保留本卡负责写的页；
+#   4. 池化流/事件/锁页描述符缓冲（SingleDirectionOffloadingHandler）：每个在途作业从对象池借用 CUDA Stream、带计时的 Event 对与锁页地址数组，用 stream.wait_event 串接前序作业保序，完成后归还池实现零运行期分配。
+
 import functools
 import time
 from collections import deque
@@ -39,11 +49,8 @@ def _select_swap_blocks_fn(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     gpu_to_cpu: bool,
 ):
-    """【v0.30 CPU <-> GPU 物理块搬运双引擎选择策略】
-    - GPU -> CPU 换出（`gpu_to_cpu=True`）或大块数据（>= 28KB）：走 C++ `ops.swap_blocks_batch`（底层调 `cuMemcpyBatchAsync` 硬件 DMA 拷贝引擎）。
-    - CPU -> GPU 换入且单页较小（< 28KB、块数 >= 16）：启动轻量级 Triton 内核 `_swap_blocks_kernel`（仅占 12 个 SM），
-      利用 CUDA UVA 统一虚拟寻址直接 `tl.load` Pinned CPU 指针写回 GPU 块，绕开细碎 DMA 描述符开销！
-    Resolve the swap_blocks function for a handler at init time."""
+    """Resolve the swap_blocks function for a handler at init time."""
+    # 在构造阶段按传输方向、平台 UVA 能力及单页字节数静态选定底层批量块拷贝函数（C++ cuMemcpyBatchAsync 或 Triton UVA 核函数）。
     # GPU->CPU is bandwidth-bound; the dedicated copy engine beats Triton.
     if gpu_to_cpu:
         return ops.swap_blocks_batch
@@ -65,6 +72,7 @@ def _select_swap_blocks_fn(
     return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
 
 
+# 保存在在途队列 _transfers 中的单项异步传输上下文（同时强引用持有所借用的锁页描述符张量 batch_src/dst/sizes，防止 GPU 异步读取完之前被复用覆写）。
 @dataclass
 class Transfer:
     job_id: int
@@ -103,6 +111,8 @@ def compute_sub_block_ptrs(
         tensor: the source or destination tensor.
         skip_count: sub-blocks to skip in the first block.
     """
+    # 批量向量化计算一串块（或粗粒度 CPU Chunk 展开为 blocks_per_chunk 个 GPU 大小子块）的 64 位起始虚拟地址并原地写入 output。
+    # 当 blocks_per_chunk > 1 且首个 CPU Chunk 的前 skip_count 个子块已在本地 GPU 命中无需重复拷贝时，展平后通过切片 [skip_count : skip_count + num_sub_blocks] 精确跳过头部子块。
     assert skip_count < blocks_per_chunk
 
     num_sub_blocks = len(output)
@@ -144,6 +154,7 @@ class CopyPlan(NamedTuple):
 
 def _build_copy_plan(ref: CanonicalKVCacheRef, gpu_to_cpu: bool) -> CopyPlan:
     """Unroll one data ref's mapped runs into a per-fragment CopyPlan."""
+    # 将单层的 CanonicalPageMapping.runs 静态展开为一维碎片相对偏移数组（换出时 src=local, dst=canonical；换入时反过来 src=canonical, dst=local）。
     mapping = ref.mapping
     assert mapping is not None
     local: list[int] = []
@@ -169,6 +180,7 @@ def _canonical_page_ids(
     """Global canonical page ids matching compute_sub_block_ptrs' enumeration.
     These identify canonical pages consistently across ranks, so they key
     CanonicalPageMapping.is_writer rotation."""
+    # 计算与所有 TP 卡严格一致的 CPU 侧规范页全局编号（不能用各卡可能不同的本地 GPU block_id，否则多卡取模选举写者会不一致导致漏写或冲突）。
     if blocks_per_chunk == 1:
         return block_ids[:count]
     flat = (
@@ -196,6 +208,7 @@ def _canonical_block_sizes(
 
 def pin_mmap_region(region: SharedOffloadRegion) -> None:
     """Register the entire mmap as CUDA pinned memory via cudaHostRegister."""
+    # 当多进程 TP Worker 共享同一片 /dev/shm mmap 卸载内存区（如 replicated_layout 或 canonical_layout）时，调用 cudaHostRegister 将整片共享内存注册为当前 GPU 可直接 DMA 的锁页内存。
     if not current_platform.is_cuda_alike():
         logger.info(
             "Skipping mmap host registration on %s; cudaHostRegister is only "
@@ -227,6 +240,7 @@ def pin_mmap_region(region: SharedOffloadRegion) -> None:
 def _new_descriptor_buffers(
     num_copy_ops: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # 分配三组锁页 CPU 一维数组（分别存放批量拷贝的源地址、目标地址与字节长度，供 GPU 端 Triton 核函数或 C++ 驱动接口零拷贝读取）。
     pin = PIN_MEMORY
     # CUDA cache_kernels.cu requires int64; XPU DMA engine requires uint64.
     ptr_dtype = torch.uint64 if current_platform.is_xpu() else torch.int64
@@ -268,6 +282,7 @@ class SingleDirectionOffloadingHandler:
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
         """
+        # 初始化单方向（Store 或 Load）异步处理器：校验张量尺寸、选定搬运函数、预构建规范页 CopyPlan 并初始化流/事件/描述符复用池。
         assert len(gpu_tensors) == len(cpu_tensors)
         assert len(gpu_tensors) > 0
 
@@ -374,6 +389,7 @@ class SingleDirectionOffloadingHandler:
         layout: one whole-page copy per (block, ref).
 
         Returns (op_idx past the filled descriptors, bytes added)."""
+        # Worker 私有直通布局下的描述符填充：每个 (块, 层引用) 恰好对应 1 条整页拷贝描述符。
         num_bytes = 0
         for data_ref in self.layer_refs_per_group[g_idx]:
             t_idx = data_ref.tensor_idx
@@ -417,6 +433,10 @@ class SingleDirectionOffloadingHandler:
         only the blocks this rank writes.
 
         Returns (op_idx past the filled descriptors, bytes added)."""
+        # 规范页（Canonical Layout）下的描述符填充：
+        #   1. 先算出每个块的源/目标基址；
+        #   2. 若为 Store 方向且存在多卡冗余复制（num_writers > 1），调用 _filter_writer_blocks 筛掉非本卡负责写的块；
+        #   3. 利用零分配的 NumPy 二维广播 np.add(..., out=...) 将 (num_active_blocks, 1) 基址与 (1, num_frags) 页内碎片偏移直接写入锁页描述符切片。
         assert self._canonical_copy_plans is not None
         # Zero-copy reinterpretation for pointer arithmetic: uint64 and the
         # buffers' int64 are bit-equivalent for addresses
@@ -516,6 +536,7 @@ class SingleDirectionOffloadingHandler:
     def transfer_async(
         self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
+        # 组装并向 GPU 异步提交一个完整 TransferJob 的跨组、跨层块搬运请求。
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
 
@@ -574,6 +595,7 @@ class SingleDirectionOffloadingHandler:
         all_dst = dst.numpy()
         all_sizes = sizes.numpy()
 
+        # 按每个 KV Cache Group 依次计算首块内的子块跳过偏移（block_idx % blocks_per_chunk）并填入描述符数组。
         src_offset = 0
         dst_offset = 0
         op_idx = 0
@@ -638,6 +660,9 @@ class SingleDirectionOffloadingHandler:
             else torch.Event(enable_timing=True)
         )
 
+        # 两道流间硬件同步屏障（不阻塞 CPU）：
+        #   1. stream.wait_stream(current_stream)：Store 等待主计算流写完源 KV；Load 等待主计算流完成此前步可能排队的旧块清零算子，防止清零滞后擦掉刚加载的数据；
+        #   2. stream.wait_event(last_transfer.end_event)：串接同方向前一个作业的尾事件，保证同方向所有作业严格按提交顺序在 GPU 上执行。
         # Stores must wait for the model to finish writing the KV they read.
         # Loads must wait for pending writes (including zeroing) to their
         # destination blocks: the scheduler's _skip_zero_block_ids only edits
@@ -686,6 +711,7 @@ class SingleDirectionOffloadingHandler:
         return True
 
     def get_finished(self) -> list[TransferResult]:
+        # 从队列头部非阻塞查询已完成的传输作业，计算起止事件毫秒耗时转为秒，并将 Stream、Event、锁页描述符缓冲全部放回复用池。
         results: list[TransferResult] = []
         while self._transfers and self._transfers[0].end_event.query():
             transfer = self._transfers.popleft()
@@ -710,6 +736,7 @@ class SingleDirectionOffloadingHandler:
         return results
 
     def wait(self, job_ids: set[int]):
+        # 供抢占/块重分配冲刷（jobs_to_flush）调用：同步阻塞等待指定在途 job_id 的尾事件完成。
         for job_id in job_ids:
             event = self._transfer_events.get(job_id)
             if event is not None:
@@ -743,6 +770,7 @@ class SingleDirectionOffloadingHandler:
             raise sync_error
 
 
+# 组合一进（_load_handler）一出（_store_handler）两个单向处理器，并管理本卡私有锁页张量或跨进程共享 /dev/shm 锁页区域生命周期的 CPU 卸载 Worker。
 class CPUOffloadingWorker(OffloadingWorker):
     """OffloadingWorker for CPU offloading.
 
@@ -759,6 +787,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
     ):
+        # 分配或从共享 mmap_region 切出 CPU 二维块缓冲张量（mmap 模式下通过 pin_mmap_region 原地注册锁页），构造读写双处理器。
         assert not canonical_layout or mmap_region is not None
         # The caller owns mmap_region until this constructor returns. After a
         # successful construction, the worker is the sole owner and releases

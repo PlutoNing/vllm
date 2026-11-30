@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+# OffloadingConnector 的自描述跨进程统计指标聚合器（OffloadingConnectorStats）与 Prometheus 暴露器（OffloadPromMetrics）。
+# 将动态后端（CPU / Tiered FS / Obj / P2P）自定义的 Counter、Gauge、Histogram 指标编码为纯基本类型的自描述字典（含 "types" 与 "data"），
+# 使其无需反序列化复杂指标类定义即可安全穿过 EngineCore -> API Server 跨进程 IPC 管道并上报至 Prometheus。
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -61,6 +66,7 @@ TRANSFER_SIZE_BUCKETS = (
 
 
 def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
+    # 定义连接器公共层的标准传输字节数、耗时、大小直方图、同步/异步查找延迟及分配失败计数元数据。
     return {
         _TransferMetricName.LOAD_BYTES: OffloadingCounterMetadata(
             documentation="Total bytes loaded from offload storage to GPU.",
@@ -209,6 +215,7 @@ class OffloadingConnectorStats(KVConnectorStats):
         return self.data[_StatsKey.DATA]
 
     def aggregate(self, other: "KVConnectorStats") -> "KVConnectorStats":
+        # 按指标类型（COUNTER 求和、GAUGE 覆盖最新值、HISTOGRAM 拼接样本列表）合并两个统计负载。
         if other.is_empty():
             return self
         assert isinstance(other, OffloadingConnectorStats)
@@ -249,6 +256,7 @@ class OffloadingConnectorStats(KVConnectorStats):
         This is meant to be called by the logger to produce a summary of the
         stats for the last time interval.
         """
+        # 将采样窗口内的统计字典折叠为供文本日志打印的扁平标量摘要（直方图展开为 _count 与 _sum）。
         return_dict: dict[str, int | float] = {}
         for key, label_value_map in self._values.items():
             type_str = self._types.get(key)
@@ -308,6 +316,7 @@ class OffloadingConnectorStats(KVConnectorStats):
         histogram_values.setdefault(labelvalues, []).append(histogram_value)
 
 
+# 运行在前端监控进程中的 Prometheus 指标注册与更新器（同时双写新扁平指标名与兼容期带 transfer_type 标签的旧指标名）。
 class OffloadPromMetrics(KVConnectorPromMetrics):
     def __init__(
         self,

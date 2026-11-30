@@ -2,6 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side handler for SimpleCPUOffloadConnector."""
 
+# SimpleCPUOffloadConnector 在每个 GPUWorker 进程内的数据面执行器。
+# 负责四大底层机制：
+#   1. 物理块存储视图归一化（register_kv_caches）：将任意形状的多层/打包 GPU KV Cache 统一解构为 [num_blocks, block_bytes] 二维字节视图；
+#   2. 零浪费主机锁页内存分配（_init_cpu_mode）：先常规分配再调用 cudaHostRegister 原地锁页，避开 PyTorch 向上取 2 幂次的内存膨胀；
+#   3. 计算与 DMA 并发重叠及流间序保护：创建最低优先级的独立 load_stream 与 store_stream，并在发起 D2H 保存前通过 _store_compute_done 事件确保计算流已写完 KV；
+#   4. 非阻塞高低水位事件轮询（_poll_stream_events）：利用同流 FIFO 保序特性仅轮询队首事件，零阻塞回收已完成的异步传输。
+
 from typing import TYPE_CHECKING
 
 import torch
@@ -37,6 +44,7 @@ class SimpleCPUOffloadWorker:
         disk_buffer_slots: int = 2,
         use_page_cache: bool = False,
     ):
+        # 初始化 Worker 状态槽位（此时 GPU KV Cache 尚未分配，真实张量与 CUDA Stream 在稍后的 register_kv_caches 中创建）。
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.cpu_capacity_bytes = cpu_capacity_bytes
@@ -57,6 +65,7 @@ class SimpleCPUOffloadWorker:
 
         self._backend: DmaCopyBackend | DiskBackend | None = None
 
+        # 按提交顺序排列的在途 (event_idx, CUDA Event) 队列，以及每条流当前已确认完成的最高单调事件水位线（High-Water Mark）。
         # Ordered (event_idx, Event). Events pre-allocated on main thread.
         self._load_events: list[tuple[int, torch.Event]] = []
         self._store_events: list[tuple[int, torch.Event]] = []
@@ -92,6 +101,7 @@ class SimpleCPUOffloadWorker:
                 in hybrid models). All values are included for offloading
                 by resolving to their underlying raw storage.
         """
+        # 解析模型执行器传入的 GPU KV Cache 底层 UntypedStorage 物理布局，创建低优先级拷贝流并初始化 CPU 锁页缓冲池或磁盘后端。
         if not kv_caches:
             logger.warning("No KV caches to offload.")
             return
@@ -105,6 +115,9 @@ class SimpleCPUOffloadWorker:
         # The DMA backend copies blocks as base + block_id * stride(0), so every
         # region is a [num_blocks, block_bytes] view. Block bytes come from each
         # tensor's placement -- layers in one allocation can differ in page size.
+        # 遍历 KVCacheConfig.kv_cache_tensors 描述的底层物理显存放置拓扑，区分两种外层排布方式切出无重复的 [num_blocks, block_bytes] int8 视图：
+        #   - layer_outermost 为真（如标准 LBHNC / LBNHC，每层独立占据一段连续的 num_blocks * block_bytes 区域）：切成每层（或每 KV 头组）一个区域；
+        #   - layer_outermost 为假（如 BLHNC 跨层交错打包布局，同一个物理块内紧挨着存放所有层的页）：直接整合成单一的 [num_blocks, block_bytes] 区域一次搬完所有层。
         unique_gpu_caches: dict[str, torch.Tensor] = {}
         seen: set[tuple[torch.device, int]] = set()
         for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
@@ -154,6 +167,7 @@ class SimpleCPUOffloadWorker:
 
         # Compute per-tensor bytes_per_block. Tensors may have different
         # page_size_bytes (e.g., UniformTypeKVCacheSpecs with varying head_size).
+        # 累加本卡所有区域单个逻辑块占用的总字节数，用本卡 CPU 内存配额整除得出可容纳的 CPU 块总数 num_cpu_blocks。
         per_tensor_bpb = [
             t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
         ]
@@ -162,6 +176,7 @@ class SimpleCPUOffloadWorker:
         self.num_cpu_blocks = max(1, self.cpu_capacity_bytes // total_bytes_per_block)
 
         # Use lowest priority so KV cache I/O yields to compute streams.
+        # 将异步加载流与保存流均设为 CUDA 支持的最低优先级（数值最大为最低优先级），确保后台拷贝与前台计算争抢硬件资源时优先礼让推理主计算流。
         low_pri, _ = torch.cuda.Stream.priority_range()
         self.load_stream = torch.cuda.Stream(priority=low_pri)
         self.store_stream = torch.cuda.Stream(priority=low_pri)
@@ -179,6 +194,7 @@ class SimpleCPUOffloadWorker:
         total_bytes_per_block: int,
         device: torch.device,
     ) -> None:
+        # 初始化 NVMe 磁盘卸载后端（每个 rank 创建独立后缀文件 .rank_<id> 避免多卡写同一偏移冲突，中间经少量锁页双缓冲槽位中转）。
         num_disk_slots = max(1, self.disk_capacity_bytes // total_bytes_per_block)
         self.num_cpu_blocks = num_disk_slots
 
@@ -210,6 +226,7 @@ class SimpleCPUOffloadWorker:
         total_bytes_per_block: int,
         device: torch.device,
     ) -> None:
+        # 初始化主机内存卸载后端：为每个 GPU 缓存区域分配镜像形状的 CPU 张量并注册为锁页内存（Pinned Memory），启动后台 DMA 线程。
         logger.info(
             "SimpleCPUOffloadWorker [CPU]: %d tensors, %d CPU blocks (%.2f GB)",
             len(unique_gpu_caches),
@@ -229,6 +246,8 @@ class SimpleCPUOffloadWorker:
             # Allocate non-pinned first, then pin via cudaHostRegister to
             # bypass PyTorch's CUDACachingHostAllocator which rounds up to
             # the next power of 2 (e.g. 100 GB -> 128 GB).
+            # 内存工程细节：不传 pin_memory=True（因为 PyTorch CUDACachingHostAllocator 会将大块分配向上对齐到 2 的整数次幂，例如申请 70GB 实际吞掉 128GB RAM），
+            # 而是先通过系统普通页分配精确大小的 CPU 张量并触页填零，再调用 cudaHostRegister 原地锁定物理页供 PCIe DMA 引擎直接访问。
             tensor = torch.zeros(cpu_shape, dtype=gpu_tensor.dtype, device="cpu")
             if pin_memory:
                 pin_tensor(tensor)
@@ -244,6 +263,7 @@ class SimpleCPUOffloadWorker:
         )
 
     def bind_connector_metadata(self, metadata: SimpleCPUOffloadMetadata) -> None:
+        # 绑定当步元数据，重置 _store_submitted 标志并将有效的新事件号加入待轮询集合。
         self._connector_metadata = metadata
         self._store_submitted = False
         if metadata.load_event >= 0:
@@ -252,6 +272,7 @@ class SimpleCPUOffloadWorker:
             self._pending_store_event_indices.add(metadata.store_event)
 
     def clear_connector_metadata(self) -> None:
+        # 兜底确保在无模型前向的空步（kv_connector_no_forward 跳过了正常 wait_for_save）也能将本步带的 store 任务提交出去，然后清空元数据引用。
         # No-forward steps skip the normal wait_for_save hook.
         self.wait_for_save()
         self._connector_metadata = None
@@ -261,6 +282,7 @@ class SimpleCPUOffloadWorker:
         # (SchedulerOutput.has_sync_kv_loads), so the CPU-side block copy
         # op overhead (~5ms) stays hidden behind GPU compute. Stores are
         # issued in wait_for_save().
+        # 将本步的 CPU -> GPU 加载任务压入后台线程队列（由于全部加载均为跨步异步，此处在主模型 forward 启动后执行，完全隐藏描述符组装耗时）。
         metadata = self._connector_metadata
         if metadata is not None and metadata.load_cpu_blocks:
             backend = self._backend
@@ -281,6 +303,9 @@ class SimpleCPUOffloadWorker:
         after a compute-done event recorded on the current stream. See
         #45704 for the bug and #39306 for the srcAccessOrder rationale.
         """
+        # 提交 GPU -> CPU 异步保存任务，并保证跨 CUDA Stream 写后读（RAW）顺序正确性：
+        # 即使要保存的是上一步计算的块，在 V1 异步重叠调度下当前主计算流上前一步的算子可能仍在 GPU 上执行写入；
+        # 因此必须先在主计算流上 record 一个 _store_compute_done 事件传给后台 store_stream 做 wait_event（配合 STREAM 源访问序），防止拷走未写完的半截 KV。
         metadata = self._connector_metadata
         if (
             metadata is not None
@@ -314,6 +339,9 @@ class SimpleCPUOffloadWorker:
             - finished_sending: always None (stores use worker metadata).
             - finished_recving: req_ids whose loads have completed.
         """
+        # 非阻塞轮询加载流与保存流的高水位线（load_wm / store_wm）：
+        #   - 任何 <= load_wm 的待定加载事件已完成，通过 load_event_to_reqs 反查关联的 req_id 放入 finished_recving 唤醒请求；
+        #   - 任何 <= store_wm 的待定保存事件已完成，记入 _completed_store_events 待稍后通过 build_connector_worker_meta 上报。
         metadata = self._connector_metadata
         finished_recving: set[str] = set()
 
@@ -337,6 +365,7 @@ class SimpleCPUOffloadWorker:
 
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
         """Return completed store events since the last call."""
+        # 取出并清空本步新确认完成的保存事件字典封装返回（无完成项时返回 None 节省 IPC 序列化开销）。
         if not self._completed_store_events:
             return None
         meta = SimpleCPUOffloadWorkerMetadata(
@@ -349,6 +378,7 @@ class SimpleCPUOffloadWorker:
         self, kv_connector_metadata: SimpleCPUOffloadMetadata
     ) -> None:
         """Sync all in-flight transfers before preempted blocks are reused."""
+        # 当 Scheduler 标记本步发生了抢占（need_flush=True）时，阻塞等待全部在途加载与保存流事件完成，防止被抢占回收重分配的块发生读写冲突。
         if not kv_connector_metadata.need_flush:
             return
         self._flush_and_sync_all()
@@ -367,6 +397,8 @@ class SimpleCPUOffloadWorker:
 
     def _poll_stream_events(self, is_store: bool) -> int:
         """Non-blocking poll for completed events and return the high-water mark."""
+        # 从队首开始顺序调用非阻塞 event.query()：由于同一条 CUDA Stream 内任务严格 FIFO 顺序完成，
+        # 一旦队首事件尚未完成（query() 返回 False）即可立即停止扫描，将最后完成的 event_idx 更新为最高完成水位线返回。
         events = self._store_events if is_store else self._load_events
         hwm = self._store_hwm if is_store else self._load_hwm
         while events:

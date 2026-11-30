@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+# KVConnector 惰性注册表与双角色实例化工厂。
+# 核心职责：
+#   1. 维护连接器名称到延迟导入加载器（loader 闭包）的映射表，确保只按需导入当前配置选中的连接器模块（避免未安装第三方库如 nixl/mooncake 时启动报错）；
+#   2. 支持通过 kv_connector_module_path 动态加载仓库外的自定义第三方连接器插件；
+#   3. 分别在 Scheduler.__init__（传入 role=SCHEDULER）与 Worker ensure_kv_transfer_initialized（传入 role=WORKER）中实例化对应角色对象，并在启用 HMA 时做兼容性门禁检查。
+
 import importlib
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
@@ -25,11 +31,13 @@ logger = init_logger(__name__)
 
 
 class KVConnectorFactory:
+    # 全局连接器名称 -> 延迟类加载闭包映射表。
     _registry: dict[str, Callable[[], type[KVConnectorBase]]] = {}
 
     @classmethod
     def register_connector(cls, name: str, module_path: str, class_name: str) -> None:
         """Register a connector with a lazy-loading module and class name."""
+        # 注册连接器名称与模块路径，仅在真正调用 loader() 时才触发 importlib.import_module。
         if name in cls._registry:
             raise ValueError(f"Connector '{name}' is already registered.")
 
@@ -46,12 +54,14 @@ class KVConnectorFactory:
         role: KVConnectorRole,
         kv_cache_config: "KVCacheConfig",
     ) -> KVConnectorBase:
+        # 根据 VllmConfig.kv_transfer_config 解析连接器类，校验混合缓存分配器（HMA）兼容性后实例化指定角色（SCHEDULER 或 WORKER）的连接器对象。
         kv_transfer_config = config.kv_transfer_config
         if kv_transfer_config is None:
             raise ValueError("kv_transfer_config must be set to create a connector")
         connector_cls = cls.get_connector_class(kv_transfer_config)
 
         # check if the connector supports HMA
+        # 若未禁用混合 KV 缓存管理器（HMA，支持多注意力规格组），目标连接器必须实现 SupportsHMA 接口（MultiConnector 则要求其下所有子连接器均支持）。
         hma_enabled = not config.scheduler_config.disable_hybrid_kv_cache_manager
         if hma_enabled and not cls.supports_hma_config(kv_transfer_config):
             raise ValueError(
@@ -96,6 +106,7 @@ class KVConnectorFactory:
     def get_connector_class(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> type[KVConnectorBaseType]:
+        # 解析连接器实现类：若配置了外部模块路径 kv_connector_module_path 则优先动态导入并校验三参数构造签名，否则从内置注册表加载。
         connector_name = kv_transfer_config.kv_connector
         if connector_name is None:
             raise ValueError("Connector name is not set in KVTransferConfig")

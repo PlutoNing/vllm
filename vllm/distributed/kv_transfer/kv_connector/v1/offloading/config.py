@@ -2,6 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+# 将上层 VllmConfig / KVCacheConfig 翻译为底层 vllm.v1.kv_offload 子系统独立的 OffloadingConfig 边界转换模块。
+# 核心负责核定四件跨多卡并行的关键拓扑契约：
+#   1. 块与卸载单元换算（blocks_per_chunk）：校验每个卸载块是单卡 GPU 块大小的整数倍，且与哈希粒度 tokens_per_hash 整除对齐；
+#   2. 单物理块字节账本（worker_kv_bytes_per_block）：准确推算单 Worker 上 1 个 GPU 物理块横跨所有被选缓存组的总字节数；
+#   3. 单机 MLA 共享内存全复制去重模式（replicated_layout）：单节点多进程 TP 下 MLA 各卡 KV 完全相同，允许仅由 rank 0 向共享 /dev/shm 写入一份副本；
+#   4. 跨并行度可移植认证（is_parallelism_agnostic & canonical_layout）：判定生成的卸载数据能否被不同 TP 度（例如 TP=4 写入、TP=8 读取）的外部实例安全加载。
+
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import round_up
@@ -34,6 +41,7 @@ if TYPE_CHECKING:
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
+    # 筛选参与本卸载连接器的 KV Cache Group 下标列表：常规模式下全选所有组；开启 HiSparse 主机稀疏缓存时仅卸载索引器组 HISPARSE_INDEXER。
     if kv_cache_config.hisparse_host_num_blocks is None:
         return tuple(range(len(kv_cache_config.kv_cache_groups)))
     return tuple(
@@ -50,6 +58,7 @@ def _group_kv_bytes_per_block(group: "KVCacheGroupSpec") -> int:
     configs flatten that wrapper to one representative per-layer spec.  Keep
     the result invariant across those two representations.
     """
+    # 计算单个缓存组内 1 个逻辑块在当前 Worker 上占据的总物理字节数（兼容未展平的 UniformTypeKVCacheSpecs 与已展平的单层代表 Spec）。
     spec = group.kv_cache_spec
     if isinstance(spec, UniformTypeKVCacheSpecs):
         return spec.page_size_bytes
@@ -61,12 +70,14 @@ def build_offloading_config(
     kv_cache_config: "KVCacheConfig",
 ) -> OffloadingConfig:
     """Translate vLLM configuration into the native offloading boundary."""
+    # 由 OffloadingConnector.__init__ 在 Scheduler 与 Worker 双端共同调用的配置构建入口。
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None
     extra_config = kv_transfer_config.kv_connector_extra_config
     assert kv_transfer_config.engine_id is not None
     engine_id = kv_transfer_config.engine_id
 
+    # 步骤 1：解析各选中缓存组在考虑 Decode Context Parallel (DCP) 序列切分放大后的每块有效 token 数，并校验可被哈希块粒度整除。
     parallel_config = vllm_config.parallel_config
     selected_groups = tuple(
         (group_id, kv_cache_config.kv_cache_groups[group_id])
@@ -95,6 +106,7 @@ def build_offloading_config(
             f"--enable-prefix-caching to align block sizes."
         )
 
+    # 步骤 2：解析每个卸载单元（Chunk）包含多少个连续 GPU 物理块（支持直接传 blocks_per_chunk，或传 token 数的 block_size 自动整除换算）。
     blocks_per_chunk = 1
     blocks_per_chunk_config = extra_config.get("blocks_per_chunk")
     tokens_per_chunk = extra_config.get("block_size")
@@ -134,6 +146,7 @@ def build_offloading_config(
                 f"'blocks_per_chunk' to express the chunk size in blocks."
             )
 
+    # 步骤 3：计算单 Worker 上单个物理块的总字节数（全组均被选中时直接用底层统一分配大小整除总块数，部分组选中时按组累加）。
     worker_kv_bytes_per_block = 0
     all_groups_selected = len(selected_groups) == len(kv_cache_config.kv_cache_groups)
     if (
@@ -150,6 +163,8 @@ def build_offloading_config(
             _group_kv_bytes_per_block(group) for _, group in selected_groups
         )
 
+    # 步骤 4：判定是否满足单机多进程纯 TP 下的 DeepSeek MLA 共享复制布局（replicated_layout）：
+    # MLA 在无 CP 时每张 TP 卡上的压缩潜在 KV 逐字节完全一致；开启此标志后全组共享同一块 /dev/shm 内存区，仅由 rank 0 负责写入，其余卡零拷贝共享读取，节省 (TP-1)/TP 主机内存与写带宽。
     single_group_spec = (
         kv_cache_config.kv_cache_groups[0].kv_cache_spec
         if len(kv_cache_config.kv_cache_groups) == 1
@@ -177,6 +192,9 @@ def build_offloading_config(
 
     canonical_layout = bool(extra_config.get("canonical_layout", False))
 
+    # 步骤 5：判定卸载出去的缓存页是否天然与并行切分无关（is_parallelism_agnostic，决定二级远端存储键名是否需要带上并行拓扑隔离前缀）：
+    #   - 未开启 canonical_layout 时：仅当单一非 MLA 全注意力组按头精确无冗余切分（num_kv_heads * tp_size == total_kv_heads）且无 CP 时才成立；
+    #   - 开启 canonical_layout 时：各卡在搬运时会自动通过 CopyRun 将头分片重排拼回完整的全头规范页，因此放宽至所有可由 canonical_mapping 认证的 MLA / GQA 复制配置。
     # Only a single non-MLA full-attention group with genuinely head-sharded
     # pages is parallelism-invariant: replicated latent or GQA heads,
     # per-token-head scales, CP token sharding, and the V2 model runner's

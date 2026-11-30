@@ -41,6 +41,11 @@ except ImportError:
 class FlashInferPcieIpcAllReduce:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce."""
 
+    # [CUDA-COMM-DEEPDIVE: STEP12-TORCH-SYMM-MEM-AND-FLASHINFER-AR-INIT]（续：无 NVLink 单机 4/8 卡救星 `FlashInferPcieIpcAllReduce`）
+    # 明确结论：前面 `CustomAllreduce` 在单机 `world_size > 2` 且无 NVLink（纯 PCIe）时会直接禁用（见 `STEP11` 关卡 4）；
+    # 本类正是为填补“单机 2/4/8 卡纯 PCIe 服务器小批次 Decode 低延迟归约”而生的可选后端（需显式开启 `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`）！
+    # 注意其两阶段生命周期：在 `CudaCommunicator.__init__` 构造时 `self.workspace` 保持 `None`（此时 `should_use` 恒返回 `False`，预热跑模型自动落到 PyNCCL），
+    # 直到 `GPUWorker` 在录制 CUDA Graph 前夕调用 `warmup_flashinfer_pcie_ipc_allreduce -> setup()` 针对精确的 `cudagraph_capture_sizes` 实测调优落盘 JSON 缓存并绑定当前 Stream 后才正式激活！
     def __init__(
         self,
         group: ProcessGroup,

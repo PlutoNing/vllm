@@ -147,6 +147,27 @@ def broadcast_expert_mapping(
     return dp_group.broadcast(physical_to_logical, src_rank)
 
 
+""" 
+先理解 Elastic EP 要做什么
+假设现在运行一个 MoE 模型：
+- DP=2，TP=1，EP size=2。
+- 模型每层有 8 个 Expert。
+- 现在业务量增加，希望在线扩容到 4 张 GPU。
+这个过程不是简单地启动两个新的 GPU Worker 就完成了。
+
+因为原来 GPU 0 上的 Token 如果需要 Expert 6，会发送给 GPU 1；扩容以后，Expert 6 可能已经被迁移到 GPU 3。
+
+所以至少需要解决以下问题：
+- 新 GPU Worker 的启动和模型初始化。
+- 新旧 GPU 之间建立通信关系。
+- Expert 权重重新分布。
+- Expert ID 到 GPU rank 的映射更新。
+- MoE Dispatch/Combine 算子的通信资源更新。
+- CUDA Graph 等执行资源重新准备。
+- 新旧通信组的安全切换。
+ElasticEPScalingExecutor 就是负责组织 Worker 侧这些扩缩容操作的执行器。
+
+"""
 class ElasticEPScalingExecutor:
     def __init__(self, worker):
         self.worker_ref = weakref.ref(worker)
@@ -277,6 +298,8 @@ class ElasticEPScalingExecutor:
         )
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
+        # 弹性扩缩容预备阶段：在新建的后台 standby EP 组上取出 新的All2AllManager（如 NixlEPAll2AllManager），
+        # 调用 stage_ep_size() 预先与新扩容节点建立底层 RDMA 连接但保持掩码屏蔽，确保线上旧组推理不受干扰。
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
         all2all_manager.stage_ep_size()
         if not self._can_reuse_fused_moe_kernel():
@@ -524,6 +547,7 @@ class ElasticEPScalingExecutor:
                 num_local_physical_experts=num_local_experts,
             )
             self._commit_staged_moe_quant_methods()
+            # 弹性扩缩容提交阶段：新通信组与专家权重均已切换就位，调用 commit_ep_size() 断开缩容节点或解除新节点屏蔽，使其正式投入通信。
             get_ep_all2all_manager().commit_ep_size()
             # Legacy modular methods need to be recreated for the new EP size.
             for module in moe_modules:
@@ -699,6 +723,8 @@ class ElasticEPScalingExecutor:
         # workspace too small for post-reshuffle routing. Use _dummy_run
         # directly with skip_eplb=True so dummy routing doesn't pollute the
         # just-rebalanced EPLB stats.
+        # 扩缩容完成后单卡独立执行最大 token 数预热与重新捕获 CUDA Graph 时，若复用现有 MoE 核函数，
+        # 通过 mask_remote_ranks() 临时屏蔽所有远端 EP 节点，避免本地预热构造的虚拟路由数据触发真实的跨机 RDMA 收发。
         runner = self.worker.model_runner
         all2all_manager = get_ep_all2all_manager()
         reuse_kernel = self._can_reuse_fused_moe_kernel()

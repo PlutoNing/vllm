@@ -338,6 +338,10 @@ class QuickAllReduce:
 
     def quick_all_reduce(self, inp: torch.Tensor, *, out: torch.Tensor = None):
         """Performs an out-of-place custom quick all reduce."""
+        # [CUDA-COMM-DEEPDIVE: STEP17-OTHER-AR-BACKENDS-RUNTIME]（续：ROCm MI300/MI350 `QuickAllReduce` 低比特量化压缩跨卡归约）
+        # 明确结论：无需像 `CustomAllreduce` 那样专门在 CUDA Graph 后注册动态地址，因为 `QuickAllReduce` 始终复用构造期通过 `hipIpcOpenMemHandle`
+        # 映射好的静态 IPC 缓冲区！当输入达到 MB 级阈值时，GPU Kernel 在寄存器内把每组 FP16/BF16 块在线量化打包为 INT8/INT6/INT4/INT3（附上块级 Scale），
+        # 使跨 XGMI 传输字节数锐减 50%~81%，两阶段 ReduceScatter + AllGather 跑完后再反量化写回 `out`。
         # quick allreduce doesn't require a separate graph mode,
         # as QR uses static IPC buffer.
         if out is None:

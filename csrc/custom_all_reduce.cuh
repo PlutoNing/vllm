@@ -8,6 +8,15 @@ template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_1stage(RankData* _dp, RankSignals sg, Signal* self_sg,
                                T* __restrict__ result, int rank, int size) {
+  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（1-Stage Oneshot vs 2-Stage Twoshot 硬件跨卡归约流量与延迟细账）
+  // 明确结论：这是 `CustomAllreduce` 最小延迟的 1-Stage 单阶段核函数！
+  //   - 128-bit 向量化打包：`P = array_t<T, 16 / sizeof(T)>`（例如 FP16/BF16 下 1 个 `P` 打包 8 个元素共 16 字节，编译为单条 `ld.global.v4.u32` / `st.global.v4.u32` 128-bit 读写指令），
+  //     累加器 `A = array_t<float, 8>` 全部升格为 FP32 在寄存器内按固定下标 `ptrs[0] + ptrs[1] + ... + ptrs[ngpus-1]` 顺序累加，保证全组所有卡算出的每一个 bit 100% 严格一致！
+  //   - 1-Stage vs 2-Stage 账本对比（设张量字节数为 `S`，卡数为 `N`）：
+  //     * `cross_device_reduce_1stage`：仅需头尾 2 次轻量 volatile 栅栏（延迟最低），但每张卡都要完整拉取其余 `N-1` 张卡的全部 `S` 字节，全系统总跨卡读取流量 = `N * (N - 1) * S`（N=8 时放大 7 倍），
+  //       因此默认仅用于 `N == 2`（全尺寸）或 NVLink 全互联下 `N <= 4 且 S < 512KB` / `N <= 8 且 S < 256KB` 的延迟敏感小张量；
+  //     * 下方 `cross_device_reduce_2stage`：第 1 阶段各卡只负责 `1/N` 分片的跨卡拉取归约写入本地 IPC `tmp_out`（带 `release/acquire` 中间栅栏），
+  //       第 2 阶段同 `tid` 线程从各卡 `tmps[i]` 拉取归约好的 `1/N` 拼成完整 `result`，全系统总跨卡流量骤降至 `2 * (N - 1) * S`（带宽最优，适合 >256KB~8MB 中型张量）！
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   // note: we don't reorder the address so the accumulation order is the same
@@ -149,6 +158,11 @@ class CustomAllreduce {
   }
 
   std::pair<std::string, std::vector<int64_t>> get_graph_buffer_ipc_meta() {
+    // [CUDA-COMM-DEEPDIVE: STEP13-CUDAGRAPH-CAPTURE-AND-IPC-PATCHING]（CUDA Driver 基址反查 `CU_POINTER_ATTRIBUTE_RANGE_START_ADDR` 关键细节）
+    // 明确结论：为什么这里不能直接对捕图记录的张量指针 `ptr` 调 `cudaIpcGetMemHandle(ptr)`，而必须先调 `cuPointerGetAttribute` 查 `base_ptr`？
+    // 驱动层硬限制：PyTorch CUDA Graph Memory Pool 会一次性向驱动 `cudaMalloc` 申请一大块物理连续段（如 256MB，起始地址 `base_ptr`），再在用户态切分成成百上千个小激活张量 `ptr = base_ptr + offset`；
+    // 而 `cudaIpcGetMemHandle` 只认底层 `cudaMalloc` 分配段的起始地址 `base_ptr`（若直接传带偏移的子指针要么报错要么在打开时被悄悄向下对齐丢掉偏移）！
+    // 因此必须导出 `(handle_of_base_ptr, offset = ptr - base_ptr)` 二元组，对端在下方 `register_graph_buffers` 中通过 `ipc_handles_` 字典对同一个 `base_ptr` 句柄去重只 `cudaIpcOpenMemHandle` 映射一次，再加上各自的 `offsets[j][i]` 算出精确的对端张量地址！
     auto num_buffers = graph_unreg_buffers_.size();
     auto handle_sz = sizeof(cudaIpcMemHandle_t);
     std::string handles(handle_sz * num_buffers, static_cast<char>(0));

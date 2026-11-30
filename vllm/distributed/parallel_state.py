@@ -68,6 +68,7 @@ class GraphCaptureContext:
     stream: torch.cuda.Stream
 
 
+# 用于跨进程传递张量前的轻量级占位描述符，仅记录设备类型（如 "cuda" / "cpu"）、数据类型和形状，不含实际显存数据。
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 
@@ -79,6 +80,9 @@ class Handle(Protocol):
     def wait(self) -> None: ...
 
 
+# 异步发送 Python 对象时使用的包装句柄，由 GroupCoordinator.isend_object 创建并返回。
+# 它同时解决两个底层问题：一是在 Gloo 后台线程发完数据前强引用保留 CPU 序列化缓冲区，防止被 Python GC 提前回收；
+# 二是通过 _waited 标志把单次有效的 Gloo Work.wait() 包装成幂等操作，避免多处重复等待引发永久阻塞。
 class _RetainedHandle:
     """Handle that retains source tensors until all posted work completes.
 
@@ -94,19 +98,24 @@ class _RetainedHandle:
     """
 
     def __init__(self, works: list[Any], retained: tuple[torch.Tensor, ...]) -> None:
+        # 保存底层 torch.distributed.isend 返回的 c10d Work 对象列表（通常依次为长度张量和字节流张量两个发送任务）。
         self._works = works
+        # 强引用持有待发送的源 CPU 张量元组，阻止垃圾回收器在后台异步拷贝完成前释放底层内存。
         self._retained = retained
+        # 标记是否已经执行过阻塞等待，保证 wait() 可被安全地多次调用。
         self._waited = False
 
     def is_completed(self) -> bool:
         return all(w.is_completed() for w in self._works)
 
     def wait(self) -> None:
+        # 幂等保护：Gloo 点对点通信的 Work.wait() 只能调用一次，第二次调用会无限期挂起；若已等待过则直接返回。
         if self._waited:
             return
         for w in self._works:
             w.wait()
         self._waited = True
+        # 底层发送确认完成后，清空源张量强引用，允许 Python 回收序列化占用的主机内存。
         self._retained = ()
 
 
@@ -118,24 +127,34 @@ def _split_tensor_dict(
          by its metadata.
     2. A list of tensors.
     """
+    # 将混合了 Python 普通对象与 torch.Tensor 的字典拆成“元数据列表”和“纯张量列表”两部分。
+    # 主要由 GroupCoordinator 和 StatelessGroupCoordinator 的 broadcast_tensor_dict / isend_tensor_dict 调用。
+    # 输入为待发送字典，输出为可 pickle 走 CPU 控制面发送的 metadata_list，以及走 NCCL/设备数据面直传的 tensor_list，
+    # 从而避免把大体积 GPU 张量拉回主机内存做 pickle 序列化，同时让接收端能提前获知张量形状并预分配接收缓冲区。
     metadata_list: list[tuple[str, Any]] = []
     tensor_list: list[torch.Tensor] = []
+    # Python dict 保持插入顺序，因此 metadata_list 中 TensorMetadata 出现的先后顺序与 tensor_list 严格一一对应。
     for key, value in tensor_dict.items():
         if isinstance(value, torch.Tensor):
             # Note: we cannot use `value.device` here,
             # because it contains not only the device type but also the device
             # index (e.g. "cuda:0"). We only need the device type.
             # receiving side will set the device index.
+            # 只取设备类型字符串（如 "cuda" 或 "cpu"），必须剥离发送方本地的设备序号（如 ":0"）。
+            # 因为在流水线并行等场景下，发送方可能在 cuda:0，而同机接收方绑定在 cuda:4；若保留 ":0"，
+            # 接收方调用 torch.empty(..., device=value.device) 时会把显存错误分配到 cuda:0 上甚至触发设备越界。
             device = value.device.type
             metadata_list.append(
                 (key, TensorMetadata(device, value.dtype, value.size()))
             )
             tensor_list.append(value)
         else:
+            # 非张量对象（标量、字符串、配置对象等）原样保留在元数据列表中，直接随 CPU 通道序列化传输。
             metadata_list.append((key, value))
     return metadata_list, tensor_list
 
 
+# 按并行组角色名称（如 "tp"、"pp"、"ep"）分别维护递增序号，确保同一进程多次创建同名组时不会发生命名冲突。
 _group_name_counter: dict[str, int] = {}
 
 
@@ -145,6 +164,9 @@ def _get_unique_name(name: str) -> str:
     _get_unique_name("tp") -> "tp:0"
     _get_unique_name("tp") -> "tp:1"
     """
+    # 为新创建的并行组分配当前进程内唯一的名称（格式为 "<角色名>:<递增编号>"）。
+    # 由 GroupCoordinator.__init__ 和 StatelessGroupCoordinator.__init__ 在初始化开头调用。
+    # 返回的字符串既用作全局注册表 _groups 的查找键，其冒号前的前缀（name）也会被下游设备通信器用来识别组角色。
     if name not in _group_name_counter:
         _group_name_counter[name] = 0
     newname = f"{name}:{_group_name_counter[name]}"
@@ -152,10 +174,14 @@ def _get_unique_name(name: str) -> str:
     return newname
 
 
+# 全局并行组注册表：以 unique_name（如 "tp:0"）为键，保存指向对应 GroupCoordinator 实例的弱引用。
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
 
 
 def _register_group(group: "GroupCoordinator") -> None:
+    # 将新建的 GroupCoordinator 注册到模块级字典 _groups 中，由各 Coordinator 的 __init__ 调用。
+    # 这里使用 weakref.ref 弱引用而非直接存对象强引用：当执行 destroy_model_parallel() 或弹性扩缩容替换旧组时，
+    # 外部引用释放后垃圾回收器可正常销毁旧 GroupCoordinator，不会因全局字典持有强引用而导致进程组与显存泄漏。
     _groups[group.unique_name] = weakref.ref(group)
 
 
@@ -167,32 +193,47 @@ def _apply_to_device_comms(
     Walks the registered parallel groups and skips those without a device
     communicator (absent at ``world_size == 1``).
     """
+    # 遍历当前进程中所有存活并行组的底层设备通信器（如 CudaCommunicator），依次对它们执行回调函数 action。
+    # 由下方的休眠/唤醒函数（suspend_device_comms / resume_device_comms）以及进程快照准备/恢复函数调用。
+    # 执行完后，所有活跃的多卡通信器都会同步完成对应的状态切换或显存回收动作。
     comms = []
     for group_ref in _groups.values():
+        # 解引用弱引用：若历史创建的并行组已被销毁并被 GC 回收，group_ref() 返回 None，直接跳过。
         group = group_ref()
         if group is None:
             continue
+        # world 组（use_device_communicator=False）以及单卡组（world_size == 1）没有实例化设备通信器，同样跳过。
         dc = group.device_communicator
         if dc is None:
             continue
         comms.append(dc)
 
+    # 先收集到局部列表 comms 再遍历执行 action，避免 action 执行过程中若触发 GC 或组变动修改 _groups 引发迭代异常。
     for dc in comms:
         action(dc)
 
 
 def suspend_device_comms() -> None:
     """Release device communicator memory (collective; comms must be idle)."""
+    # 挂起当前进程所有设备通信器并释放其内部可回收的通信缓冲区显存（集体操作，调用前需确保 GPU 通信流已空闲）。
+    # 由 GPUWorker.sleep() 在开启 enable_nccl_comm_suspend 时调用，底层触发 ncclCommSuspend 归还通道显存但保留通信拓扑。
     _apply_to_device_comms(lambda comm: comm.suspend())
 
 
 def resume_device_comms() -> None:
     """Restore suspended device communicators (collective)."""
+    # 唤醒此前被 suspend_device_comms() 挂起的所有设备通信器，重新分配底层通信缓冲区显存（集体操作）。
+    # 由 GPUWorker.wake_up() 在引擎结束休眠恢复推理时调用，底层触发 ncclCommResume 恢复收发能力。
     _apply_to_device_comms(lambda comm: comm.resume())
 
 
 def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    # 自定义算子 torch.ops.vllm.all_reduce 的真实运行时实现，对输入张量在指定并行组内执行非原地（out-of-place）归约求和。
+    # 当 GroupCoordinator.all_reduce 开启 use_custom_op_call 时，通过 PyTorch C++ Dispatcher 路由到此函数。
+    # 之所以通过字符串 group_name 中转，是因为 torch.compile (TorchDynamo) 无法直接追踪和序列化 GroupCoordinator 实例；
+    # 算子返回归约后的新张量，原输入张量内容保持不变。
     assert group_name in _groups, f"Group {group_name} is not found."
+    # 通过弱引用取出目标 GroupCoordinator；若该组已被销毁则弱引用返回 None，立即抛出异常防止访问失效通信资源。
     group = _groups[group_name]()
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
@@ -200,12 +241,17 @@ def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
 
 
 def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    # torch.ops.vllm.all_reduce 在 torch.compile 捕图阶段的 FakeTensor（Meta）形状推导函数。
+    # 编译追踪时不发起真实跨卡通信，仅在 meta 设备上返回与输入同形状、同 dtype 的空张量供下游节点推导。
     return torch.empty_like(tensor)
 
 
 def reduce_scatter(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
+    # 自定义算子 torch.ops.vllm.reduce_scatter 的真实运行时实现，沿 dim 维跨卡归约求和并切分返回当前卡对应的分片。
+    # 由 GroupCoordinator.reduce_scatter 通过 PyTorch Dispatcher 触发，签名中的 world_size 仅供配套的 fake 函数直接计算形状，
+    # 真实通信通过 group_name 反查存活的 GroupCoordinator 后转发给底层设备通信器执行。
     assert group_name in _groups, f"Group {group_name} is not found."
     group = _groups[group_name]()
     if group is None:
@@ -216,6 +262,8 @@ def reduce_scatter(
 def reduce_scatter_fake(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
+    # torch.ops.vllm.reduce_scatter 的 FakeTensor 形状推导函数，供 Dynamo / Inductor 在编译期计算输出张量元数据。
+    # 沿切分维度 dim 将长度除以 world_size，其余维度、数据类型与所在设备与输入张量保持一致。
     new_shape = list(tensor.shape)
     new_shape[dim] = tensor.shape[dim] // world_size
     return torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
@@ -224,6 +272,8 @@ def reduce_scatter_fake(
 def all_gather(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
+    # 自定义算子 torch.ops.vllm.all_gather 的真实运行时实现，收集组内所有卡的分片并沿 dim 维拼接成完整张量返回。
+    # 由 GroupCoordinator.all_gather 通过 PyTorch Dispatcher 触发，反查 group_name 对应的通信组后执行非原地收集。
     assert group_name in _groups, f"Group {group_name} is not found."
     group = _groups[group_name]()
     if group is None:
@@ -234,6 +284,7 @@ def all_gather(
 def all_gather_fake(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
+    # torch.ops.vllm.all_gather 的 FakeTensor 形状推导函数，沿拼接维度 dim 将长度乘以 world_size 构造输出占位张量。
     new_shape = list(tensor.shape)
     new_shape[dim] = tensor.shape[dim] * world_size
     return torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
@@ -254,8 +305,14 @@ def patched_fused_scaled_matmul_reduce_scatter_fake(
     out_dtype: torch.dtype | None = None,
     use_fast_accum: bool = False,
 ) -> torch.Tensor:
+    # 对称显存融合算子 patched_fused_scaled_matmul_reduce_scatter 在编译期的 FakeTensor 形状推导函数。
+    # 之所以包装一层，是因为旧版 PyTorch (< 2.9.1) 原生 fused_scaled_matmul_reduce_scatter 的 fake 实现存在维度错误：
+    # 当输入 A 为三维及以上（如 [batch, seq, K]）时，原生 fake 实现在把矩阵乘结果还原回三维后，仍误传了展平后的二维切分维度
+    # scatter_dim_after_maybe_reshape，导致编译推导报错；此处改为传入原始维度 orig_scatter_dim 修复该问题。
     # Copied from
     # https://github.com/pytorch/pytorch/blob/50c338c2da905062449e4d9ac807832d1b5cd90e/torch/distributed/_symmetric_memory/__init__.py#L1189
+    # 校验激活缩放因子 A_scale：逐行缩放（numel > 1）时前导维度必须与 A 完全一致，随后展平前导维成二维以匹配 _scaled_mm 要求；
+    # 否则必须是逐张量标量缩放（numel == 1）。
     if A_scale.numel() > 1:
         if A_scale.shape[:-1] != A.shape[:-1]:
             raise ValueError(
@@ -270,6 +327,7 @@ def patched_fused_scaled_matmul_reduce_scatter_fake(
             f"(A shape: {A.shape}, A_scale shape: {A_scale.shape})"
         )
 
+    # 先将高维输入 A 的前导维展平为二维矩阵执行 FP8 缩放矩阵乘推导，再按 output_shape[:-1] 恢复回原始高维形状。
     C = torch._scaled_mm(
         A.flatten(0, -2).contiguous(),
         B,
@@ -281,6 +339,7 @@ def patched_fused_scaled_matmul_reduce_scatter_fake(
         use_fast_accum,
     )
     C = C.view(*output_shape[:-1], B.shape[1])
+    # 关键修复点：此时 C 已经恢复为未展平的原始维度（例如 3D），因此切分维度必须传 orig_scatter_dim。
     res = funcol.reduce_scatter_tensor(
         C,
         reduce_op,
@@ -296,6 +355,8 @@ def _platform_device_type() -> str:
     for the current platform, in the form expected by
     ``torch.distributed.init_process_group(backend=...)``.
     """
+    # 查询当前运行平台对应的 PyTorch 设备类型前缀字符串，供 _device_backend_str 组装复合后端参数使用。
+    # 注意 ROCm 在 PyTorch 中同样复用 "cuda" 设备命名空间，因此 is_cuda_alike() 统一返回 "cuda"。
     from vllm.platforms import current_platform
 
     if current_platform.is_cuda_alike():
@@ -315,6 +376,8 @@ def _device_backend_str(torch_distributed_backend: str | Backend) -> str:
     Accepts either a bare backend name (e.g. ``"nccl"``) or an already-prefixed
     string (e.g. ``"cuda:nccl"``).
     """
+    # 将通信后端名称规范化为 torch.distributed.split_group 要求的 "<设备类型>:<后端名>" 格式（例如把 "nccl" 转为 "cuda:nccl"）。
+    # 由 _create_subgroups_split_group 调用；若调用方传入的字符串已经带有冒号前缀，则原样返回。
     backend_str = str(torch_distributed_backend)
     if ":" in backend_str:
         return backend_str
@@ -333,11 +396,15 @@ def _create_subgroups_split_group(
     must enter with the same ``split_ranks`` definition. Each rank receives
     the subgroup it belongs to.
     """
+    # 当开启环境变量 VLLM_DISTRIBUTED_USE_SPLIT_GROUP 时，由 GroupCoordinator.__init__ 调用，一次性切分出当前进程所属的设备子组和 CPU 子组。
+    # 相比旧路径对每个子组循环调用 new_group（复杂度随子组数量线性增长），split_group 在父进程组上只需做两次全局集体分裂（底层对应 ncclCommSplit），
+    # 每个进程直接拿到自己所属的那一个子组句柄，大幅缩短大规模多卡集群的建组耗时。
     from vllm.distributed.utils import (
         get_cpu_distributed_timeout_or_none,
         get_distributed_timeout_or_none,
     )
 
+    # 第一步：格式化设备后端（如 "cuda:nccl"），对默认父组做一次集体切分，生成负责 GPU 张量通信的 self_device_group。
     device_backend_str = _device_backend_str(torch_distributed_backend)
     self_device_group = torch.distributed.split_group(
         split_ranks=group_ranks,
@@ -350,6 +417,9 @@ def _create_subgroups_split_group(
     # was bound to via ``device_id``), so a cpu-only filter is rejected.
     # Include the device backend in the filter; only the gloo backend is
     # actually used for CPU collectives on this group.
+    # 第二步：切分负责主机控制面协调的 self_cpu_group。
+    # 由于父进程组在初始化时绑定了默认加速器 device_id（如 cuda:0），PyTorch split_group 强制校验子组 backend 字符串必须包含父组的默认设备类型，
+    # 单独传 "cpu:gloo" 会报错；因此这里一并拼入 device_backend_str 通过校验，实际后续在该组上只传递 CPU 张量，仅触发其中的 gloo 后端。
     self_cpu_group = torch.distributed.split_group(
         split_ranks=group_ranks,
         group_desc=f"{group_name}:cpu",
@@ -374,6 +444,9 @@ def patched_fused_scaled_matmul_reduce_scatter(
     out_dtype: torch.dtype | None = None,
     use_fast_accum: bool = False,
 ) -> torch.Tensor:
+    # 自定义算子 torch.ops.vllm.patched_fused_scaled_matmul_reduce_scatter 的真实运行时入口。
+    # 由编译期融合 Pass（collective_fusion.py 中的 ScaledMMReduceScatterPattern 等）替换原图中的“FP8 矩阵乘 + reduce_scatter”后调用，
+    # 直接委托给 PyTorch 对称显存底层算子，利用多播显存实现分块 GEMM 计算与跨卡 ReduceScatter 通信流水重叠。
     return torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
         A,
         B,
@@ -391,6 +464,8 @@ def patched_fused_scaled_matmul_reduce_scatter(
     )
 
 
+# 在模块加载时，将集体通信函数与对应的 FakeTensor 推导函数注册到 PyTorch 的 "vllm" 算子命名空间（torch.ops.vllm.*）下，
+# 使它们在 TorchDynamo 追踪期间作为不透明的图节点保留下来，既避免断图又支持后续 Inductor Pass 匹配融合。
 direct_register_custom_op(
     op_name="all_reduce",
     op_func=all_reduce,
@@ -458,7 +533,13 @@ class GroupCoordinator:
         group_name: str | None = None,
         use_all2all: bool = False,
     ):
+        # 初始化一个并行进程组协调器，同时建立并管理该组对应的设备通信组（device_group）和主机控制面组（cpu_group）。
+        # 由 init_world_group 和 init_model_parallel_group 在构建 TP/PP/DP/EP 等并行拓扑时调用。
+        # group_ranks 是一个二维列表（例如 8 卡切 TP=2 时为 [[0,1], [2,3], [4,5], [6,7]]），所有全局进程以相同的 group_ranks
+        # 集体进入本构造函数，执行完成后当前进程只会保留并绑定自己所在的那一个子组及配套设备通信器。
         group_name = group_name or "anonymous"
+        # 生成带递增序号的进程内唯一组名（如 "tp:0"），并将当前实例以弱引用形式登记到全局字典 _groups 中，
+        # 供后续 torch.ops.vllm.* 自定义算子按名字反查，以及休眠/快照流程统一遍历。
         self.unique_name = _get_unique_name(group_name)
         _register_group(self)
 
@@ -475,6 +556,9 @@ class GroupCoordinator:
 
         # VLLM_DISTRIBUTED_USE_SPLIT_GROUP gates the new ``split_group``
         # codepath. Default (False) preserves the legacy ``new_group`` path.
+        # 根据 VLLM_DISTRIBUTED_USE_SPLIT_GROUP 选择子进程组创建方式：
+        # 新路径调用 _create_subgroups_split_group，利用底层 ncclCommSplit 用两次全局集体操作一次性切出所有互不相交的子组；
+        # 默认旧路径则必须遍历 group_ranks 中的每一个子组列表，由全体进程逐个调用 torch.distributed.new_group，只保存包含自身 rank 的那一组。
         if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
             self_device_group, self_cpu_group = _create_subgroups_split_group(
                 group_ranks, group_name, torch_distributed_backend
@@ -494,6 +578,9 @@ class GroupCoordinator:
             timeout = get_cpu_distributed_timeout_or_none()
             device_timeout = get_distributed_timeout_or_none()
 
+            # 注意 new_group 在 PyTorch c10d 中是全局集体操作：即使当前进程不在 ranks 列表内，
+            # 也必须参与每一次 new_group 调用，
+            # 否则会导致全局同步序号错位或阻塞。只有当 self.rank in ranks 命中时，才把返回的组句柄赋给当前实例。
             for ranks in group_ranks:
                 device_group = torch.distributed.new_group(
                     ranks,
@@ -542,6 +629,28 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
+        # [CUDA-COMM-DEEPDIVE: STEP02-GROUP-COORDINATOR-INIT-AND-TOPOLOGY]
+        # 明确结论：`CudaCommunicator` 并不是全局单例，而是与“多卡模型并行 `GroupCoordinator`”严格呈 1:1 绑定关系！
+        # 调用上下文：在 Worker 启动阶段，`init_distributed_environment` 创建 `_WORLD` 组，`initialize_model_parallel` 依次创建
+        # `_TP` (`"tp:0"`), `_ETP` (`"etp:0"`), `_ENGRAM_DP` (`"edp:0"`), `_DCP` (`"dcp:0"`), `_PCP` (`"pcp:0"`),
+        # `_PP` (`"pp:0"`), `_DP` (`"dp:0"`), `_EP` (`"ep:0"`), `_EPLB` (`"eplb:0"`) 等组协调器。
+        # 先把易混淆的对象粒度与创建/跳过账单一次算清：
+        #   - 什么时候**不会**创建 `CudaCommunicator`（`self.device_communicator` 保持 `None`）？
+        #     1) `_WORLD` 组与 `_INNER_DP_WORLD` 组：显式传入 `use_device_communicator=False`，在下方 `if` 直接拦住！
+        #     2) 任何并行度为 1 的组（例如 `PP=1` 时的 `_PP` 组，`DP=1` 时的 `_DP` 组，单卡时的 `_TP` 组）：`self.world_size == 1`，
+        #        在下方 `self.world_size > 1` 直接拦住！不分配任何额外 NCCL 通道显存或 IPC 缓冲区。
+        #   - 什么时候**会**创建 `CudaCommunicator`？
+        #     只要是 `init_model_parallel_group` 创建的模型并行组（默认 `use_device_communicator=True`）且该组跨卡数 `self.world_size > 1`，
+        #     每个进程就会为自己所属的那个子组单独创建一个 `CudaCommunicator` 实例！
+        #   - 传入 `CudaCommunicator` 的 5 个关键契约参数分别是什么？
+        #     1) `cpu_group`：上方刚建好的 `Gloo` 后端进程组（走 Linux 主机 TCP Socket 控制面），专门给 `PyNcclCommunicator` 广播 128B `ncclUniqueId`、
+        #        以及给 `CustomAllreduce` 广播 64B `cudaIpcMemHandle_t` 物理显存句柄用（绝不能用延迟初始化的 NCCL `device_group` 做控制面握手）；
+        #     2) `device`：当前 Worker 绑定的 `torch.device("cuda:<visible_id>")`；
+        #     3) `device_group`：上方刚建好的 PyTorch 原生 `ProcessGroupNCCL` 组，平时在 `CudaCommunicator` 中处于闲置待命状态，
+        #        仅在 `VLLM_DISABLE_PYNCCL=1`、`FlashInferPcieIpcAllReduce`、`DeepEPV2All2AllManager`、ROCm `all_gather` 或继承未重写的 `gather` 时充当底层引擎；
+        #     4) `unique_name`：带递增序号的组标识（如 `"tp:0"`、`"ep:0"`、`"pp:0"`），`CudaCommunicator` 靠精确切分前缀 `unique_name.split(":")[0]`
+        #        来决定开启 TP 专属低延迟 AllReduce 插件（仅 `"tp"`）还是开启 MoE All2All 管理器（仅 `"ep"`）；
+        #     5) `use_all2all`：仅在创建 MoE 模型的 `_EP` 组且 `parallel_config.use_all2all=True` 时为 `True`，其余所有组均为 `False`。
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
@@ -676,6 +785,15 @@ class GroupCoordinator:
 
         # only cuda/rocm uses this function,
         # so we don't abstract it into the base class
+        # [CUDA-COMM-DEEPDIVE: STEP13-CUDAGRAPH-CAPTURE-AND-IPC-PATCHING]（上游 GroupCoordinator 捕图协调入口）
+        # 明确结论：为什么 `PyNcclCommunicator` 不需要专门套 `capture()` 上下文，而 `ca_comm` / `fi_pcie_ipc_ar_comm` / `aiter_ar_comm` 必须套？
+        #   - 对于 `PyNcclCommunicator`：NCCL >= 2.9 原生支持 CUDA Stream Capture，调用 `ncclAllReduce(..., stream)` 时 CUDA Driver 自动拦截
+        #     核函数发射并把 NCCL 内部通道指针录进 `cudaGraph_t` 拓扑节点，无需事后修补指针；
+        #   - 对于基于 CUDA IPC 跨卡直读的 `CustomAllreduce` (`ca_comm`) 等：模型在 CUDA Graph Capture Stream 上新分配的中间激活张量 `inp`
+        #     来自本卡私有的 CUDA Graph Memory Pool，捕图那一刻本卡根本不知道对端卡对应张量的虚拟地址！
+        #     因此必须进入 `ca_comm.capture()`：捕图期间先把未注册的本卡 `inp` 记入待办列表并在 `d_rank_data_base_` 预留槽位地址录进图里，
+        #     等 `with` 块退出（图录制刚结束、真正 `replay` 之前）在 `finally` 里调 `register_graph_buffers()` 通过 Gloo 交换全组 IPC 句柄，
+        #     再把打开后的对端 P2P 虚拟地址 `cudaMemcpyHostToDevice` 填回预留槽位，从而实现零拷贝 CUDA Graph 重放！
         maybe_ca_context = nullcontext()
         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
         maybe_aiter_ar_context = nullcontext()
@@ -706,6 +824,8 @@ class GroupCoordinator:
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
+        # 硬件流同步屏障：如果捕图专用流 `stream` 与当前默认计算流 `curr_stream` 不同，在 GPU 硬件层下发 `cudaEventRecord` + `cudaStreamWaitEvent`，
+        # 强制捕图流在 GPU Command Processor 侧等待前序初始化算子排空后再开始捕图，但**不阻塞 CPU 主线程**。
         curr_stream = torch.cuda.current_stream()
         if curr_stream != stream:
             stream.wait_stream(curr_stream)
@@ -733,21 +853,27 @@ class GroupCoordinator:
         a new tensor in the same op. So we always make the all-reduce operation
         out-of-place.
         """
+        # 模型层调用本组 AllReduce 的统一入口，由 communication_op.tensor_model_parallel_all_reduce 等触发。
+        # 单卡时直接原样返回输入张量；多卡时按平台配置决定是经由自定义算子 torch.ops.vllm.all_reduce 包装（支持编译捕图），
+        # 还是直接调用 _all_reduce_out_place 执行非原地跨卡求和。
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
 
+        # 开启自定义算子路径时只把字符串 self.unique_name 传入图节点，运行时由模块顶层的 all_reduce 函数查 _groups 回调下方 _all_reduce_out_place。
         if self.use_custom_op_call:
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
             return self._all_reduce_out_place(input_)
 
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
+        # 实际将非原地 AllReduce 请求下发给本组持有的设备通信器（如 CudaCommunicator.all_reduce）。
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_reduce(input_)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        # 模型层调用本组 AllGather 的统一入口，收集各卡张量并沿指定维度 dim 拼接后返回新张量。
         world_size = self.world_size
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
@@ -756,6 +882,7 @@ class GroupCoordinator:
             f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
         )
 
+        # 额外将 world_size 传入自定义算子，以便编译期的 all_gather_fake 无需查表即可直接计算输出维度大小。
         if self.use_custom_op_call:
             return torch.ops.vllm.all_gather(
                 input_, dim, world_size, group_name=self.unique_name
@@ -764,6 +891,7 @@ class GroupCoordinator:
             return self._all_gather_out_place(input_, dim)
 
     def _all_gather_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
+        # 实际将非原地 AllGather 请求转发给底层设备通信器执行。
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_gather(input_, dim)
@@ -779,6 +907,7 @@ class GroupCoordinator:
         return self.device_communicator.all_gatherv(input_, dim, sizes)
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        # 模型层调用本组 ReduceScatter 的统一入口，跨卡求和后沿 dim 维切分并返回属于当前卡的分片。
         world_size = self.world_size
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
@@ -787,6 +916,7 @@ class GroupCoordinator:
             f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
         )
 
+        # 同样传入 world_size 供编译期 reduce_scatter_fake 直接整除推导分片形状，运行时回调下方 _reduce_scatter_out_place。
         if self.use_custom_op_call:
             return torch.ops.vllm.reduce_scatter(
                 input_, dim, world_size, group_name=self.unique_name
@@ -802,6 +932,7 @@ class GroupCoordinator:
         return self.device_communicator.reduce_scatterv(input_, dim, sizes)
 
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
+        # 实际将非原地 ReduceScatter 请求转发给底层设备通信器执行。
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.reduce_scatter(input_, dim)
@@ -946,17 +1077,23 @@ class GroupCoordinator:
         CPU group. Returns a handle that retains the serialized source
         tensors until ``wait`` drains both sends.
         """
+        # 通过 CPU 控制面组（cpu_group）向组内局部排名为 dst 的进程异步发送任意 Python 对象。
+        # 主要由下方 isend_tensor_dict 调用以先行发送张量元数据列表 metadata_list。
+        # 函数立即返回包装了发送工作项和源内存引用的 _RetainedHandle，不会阻塞主线程等待网络发送完成。
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
         assert dst != self.rank_in_group, (
             "Invalid destination rank. Destination rank is the same "
             "as the current rank."
         )
 
+        # 将对象 pickle 序列化后零拷贝包装为 uint8 CPU 张量，并单独构造一个 1 元素 int64 张量记录其字节长度。
         object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
         size_tensor = torch.tensor(
             [object_tensor.numel()], dtype=torch.long, device="cpu"
         )
 
+        # 按“先发长度、再发字节流”的顺序在 Gloo 组上提交两个异步 isend，与对端同步 recv_object 的两次接收严格配对。
+        # 注意 torch.distributed.isend 的 dst 参数要求传全局 rank（self.ranks[dst]）。
         retained = (size_tensor, object_tensor)
         works: list[Any] = []
         for tensor in retained:
@@ -966,6 +1103,7 @@ class GroupCoordinator:
             if work is not None:
                 works.append(work)
 
+        # 将临时创建的 size_tensor 和 object_tensor 一并交给 _RetainedHandle 强引用持有，防止函数返回后内存立即释放。
         return _RetainedHandle(works, retained)
 
     def broadcast_tensor_dict(
@@ -978,6 +1116,9 @@ class GroupCoordinator:
         """Broadcast the input tensor dictionary.
         NOTE: `src` is the local rank of the source rank.
         """
+        # 将组内局部排名为 src 的进程持有的混合字典广播给本组所有其他进程，并返回完整字典。
+        # 常用于 TP 组内由 rank 0 向其他 worker 广播输入张量与控制参数，或 PP 组广播采样结果。
+        # 内部采用“控制面先广播元数据、数据面再并发异步广播各张量”的两阶段流程，兼顾灵活性与 GPU 高速互联带宽。
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return tensor_dict
@@ -988,6 +1129,7 @@ class GroupCoordinator:
 
         rank_in_group = self.rank_in_group
         if rank_in_group == src:
+            # 源进程路径：先用 _split_tensor_dict 分离出轻量级元数据列表和待发张量列表，通过 CPU 通道（优先共享内存队列，否则 Gloo）广播元数据。
             metadata_list: list[tuple[Any, Any]] = []
             assert isinstance(tensor_dict, dict), (
                 f"Expecting a dictionary, got {type(tensor_dict)}"
@@ -999,9 +1141,11 @@ class GroupCoordinator:
             self.broadcast_object(metadata_list, src=src)
             async_handles = []
             for tensor in tensor_list:
+                # 零元素空张量无需实际通信，接收端直接根据元数据形状构造空张量即可，避免底层通信库对零字节缓冲区报错。
                 if tensor.numel() == 0:
                     # Skip broadcasting empty tensors.
                     continue
+                # CPU 张量走 Gloo 组，GPU 张量走 NCCL 等设备组，均以 async_op=True 非阻塞批量提交以重叠多张量传输。
                 if tensor.is_cpu:
                     # use metadata_group for CPU tensors
                     handle = torch.distributed.broadcast(
@@ -1013,15 +1157,18 @@ class GroupCoordinator:
                         tensor, src=self.ranks[src], group=group, async_op=True
                     )
                 async_handles.append(handle)
+            # 等待所有异步广播句柄完成后返回原字典。
             for async_handle in async_handles:
                 async_handle.wait()
 
         else:
+            # 非源进程路径：先阻塞接收源进程发来的 metadata_list，按顺序重建字典结构与空张量接收缓冲区。
             metadata_list = self.broadcast_object(None, src=src)
             tensor_dict = {}
             async_handles = []
             for key, value in metadata_list:
                 if isinstance(value, TensorMetadata):
+                    # value.device 仅含设备类型（如 "cuda"），torch.empty 会自动分配在当前进程绑定的默认本地 GPU 上。
                     tensor = torch.empty(
                         value.size, dtype=value.dtype, device=value.device
                     )
@@ -1045,6 +1192,7 @@ class GroupCoordinator:
                     async_handles.append(handle)
                     tensor_dict[key] = tensor
                 else:
+                    # 非张量条目已在 metadata_list 反序列化时直接拿到值，直接填入结果字典。
                     tensor_dict[key] = value
             for async_handle in async_handles:
                 async_handle.wait()
@@ -1057,9 +1205,13 @@ class GroupCoordinator:
         all_gather_group: "GroupCoordinator | None",
         all_gather_tensors: dict[str, bool] | None,
     ) -> bool:
+        # 判断跨 PP Stage 点对点收发某个张量时，是否开启“跨 Stage 切片单发 + 本 Stage 内 TP AllGather 拼回”的带宽优化。
+        # 在 PP + TP 混合并行下，若某激活张量在同一个 Stage 的所有 TP 卡上是完全相同的副本（且元素总数能被 TP 大小整除），
+        # 每张 TP 卡只需跨机发送 1/TP 分片，对端收到后再用机内高速 NVLink 做 AllGather 还原，可将跨机 P2P 流量降至 1/TP。
         if all_gather_group is None:
             return False
         use_all_gather = numel % all_gather_group.world_size == 0
+        # 允许调用方按张量名显式覆盖默认策略（例如开启序列并行 SP 时，residual 本身已是各卡不同的切分状态，必须设为 False 禁止再次切分）。
         if all_gather_tensors is not None:
             use_all_gather = all_gather_tensors.get(key, use_all_gather)
         return use_all_gather
@@ -1089,6 +1241,8 @@ class GroupCoordinator:
             dictionary allows overriding the default behavior on a per-tensor
             basis.
         """
+        # 同步阻塞地将混合张量字典发送给目标进程 dst（未指定时默认发给环上下游邻居）。
+        # 内部直接复用异步接口 isend_tensor_dict 并发阻塞等待全部句柄完成，随后立即弹出刚刚入队的自持有记录，避免源张量延迟释放。
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return tensor_dict
@@ -1127,6 +1281,8 @@ class GroupCoordinator:
         ``IntermediateTensors``) have no reliable completion signal; drop them
         best-effort without blocking on the gloo metadata wait.
         """
+        # 按先进先出（FIFO）顺序惰性回收 _pending_isends 队列中已经传输完毕的异步发送记录，释放其强引用持有的源张量内存。
+        # 在每次发起新的 isend_tensor_dict 前调用，确保队列长度有界且不会在发送中途释放仍在被后台读取的缓冲区。
         pending = getattr(self, "_pending_isends", None)
         if pending is None:
             # Subclasses that replicate __init__ without calling
@@ -1134,6 +1290,9 @@ class GroupCoordinator:
             self._pending_isends = pending = deque()
         while pending:
             handles, _ = pending[0]
+            # handles[0] 是 Gloo 元数据句柄，handles[1:] 是设备端张量句柄。
+            # 由于 Gloo 的 is_completed() 可能在源缓冲区尚未拷完时误报完成，这里专门以设备端 tensor_handles 作为完成判据：
+            # 接收端必须先在 CPU 上收完 metadata 才能投递后续的张量 irecv，因此只要所有张量发送都已完成，前置的 metadata 发送必定早已结束。
             tensor_handles = handles[1:]
             if not tensor_handles:
                 pending.popleft()
@@ -1141,7 +1300,9 @@ class GroupCoordinator:
             if not all(h.is_completed() for h in tensor_handles):
                 # The oldest send is still in flight; FIFO ordering means the
                 # rest are no further along, so stop here.
+                # 最早的一批发送尚未完成，同一对进程间的后续 P2P 发送按序排队不可能更早完成，直接终止本轮清理。
                 break
+            # 此时对 handles[0].wait() 不会发生实际网络阻塞，作用是触发 _RetainedHandle 清空内部 CPU 字节流张量引用。
             handles[0].wait()
             pending.popleft()
 
@@ -1162,6 +1323,8 @@ class GroupCoordinator:
         ``wait()`` them as before; the retention entry is dropped on reap
         either way.
         """
+        # 异步非阻塞地将混合张量字典发往目标进程 dst，典型调用方是 GPUWorker 在 PP 非末级 Stage 结束前向计算后发送 IntermediateTensors。
+        # 函数返回 [元数据句柄, 张量1句柄, 张量2句柄, ...] 列表，并在内部 _pending_isends 队列中自动保留源张量引用直至传输完成。
         if self.world_size <= 1:
             return []
 
@@ -1169,6 +1332,7 @@ class GroupCoordinator:
             dst = (self.rank_in_group + 1) % self.world_size
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
 
+        # 若在 CPU 平台上启用了基于 POSIX 共享内存的自定义直传通道，直接走同步快路径并返回空句柄列表。
         if self.use_cpu_custom_send_recv:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
@@ -1186,6 +1350,7 @@ class GroupCoordinator:
         group = self.device_group
         metadata_group = self.cpu_group
 
+        # 拆出元数据列表和纯张量列表，并提取与 tensor_list 顺序严格对应的张量键名列表。
         metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
 
         tensor_keys = [k for k, v in tensor_dict.items() if isinstance(v, torch.Tensor)]
@@ -1193,6 +1358,7 @@ class GroupCoordinator:
 
         # Reap completed sends before posting new ones, bounding the
         # self-retention FIFO.
+        # 先清理历史已完成的发送项，再通过 CPU Gloo 组异步发出 metadata_list 作为 handles[0]。
         self._reap_completed_isends()
         handles: list[Handle] = [self.isend_object(metadata_list, dst=dst)]
 
@@ -1201,6 +1367,7 @@ class GroupCoordinator:
             if tensor.numel() == 0:
                 continue
 
+            # 若满足跨 PP+TP 切片条件，将张量展平为 all_gather_size 份，当前卡只取出自己对应的第 all_gather_rank 份切片发送。
             if self._should_use_all_gather(
                 key, tensor.numel(), all_gather_group, all_gather_tensors
             ):
@@ -1210,6 +1377,8 @@ class GroupCoordinator:
             handle = torch.distributed.isend(
                 tensor, dst=self.ranks[dst], group=comm_group
             )
+            # 对 CUDA 张量调用 record_stream，通知 PyTorch 显存缓存分配器：即使主计算流不再引用该张量，
+            # 也必须等底层通信流完成读取后才能将该块显存复用于后续其他分配，防止异步发送途中数据被新算子踩踏。
             if tensor.is_cuda:
                 tensor.record_stream(torch.cuda.current_stream(tensor.device))
             handles.append(handle)
@@ -1253,6 +1422,8 @@ class GroupCoordinator:
             dictionary allows overriding the default behavior on a per-tensor
             basis.
         """
+        # 同步阻塞接收来自源进程 src 的混合张量字典：先调用 irecv_tensor_dict 投递所有接收请求，
+        # 阻塞等待全部张量收齐后，依次运行 postprocess 回调（将切片还原为全量张量）并返回最终字典。
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return None
@@ -1277,6 +1448,9 @@ class GroupCoordinator:
         list[Handle],
         list[Callable[[], None]],
     ]:
+        # 从源进程 src（默认环上游邻居）异步接收混合张量字典，典型调用方是 GPUWorker 在 PP 非首级 Stage 步首接收上一 Stage 的激活。
+        # 注意：这里第一步接收元数据 recv_object 是同步阻塞的（因为必须先知道形状才能分配显存），随后的所有张量 irecv 则是异步非阻塞投递的；
+        # 返回 (预填充字典, 异步接收句柄列表, 接收完成后需执行的后处理闭包列表)，供 AsyncIntermediateTensors 延后到真正使用张量前再同步并拼回完整形状。
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return None, [], []
 
@@ -1301,6 +1475,7 @@ class GroupCoordinator:
         group = self.device_group
         metadata_group = self.cpu_group
 
+        # 先在 CPU Gloo 组上同步接收发送端 isend_object 发来的元数据列表。
         recv_metadata_list = self.recv_object(src=src)
         tensor_dict: dict[str, Any] = {}
         handles: list[Handle] = []
@@ -1308,6 +1483,7 @@ class GroupCoordinator:
 
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
+                # 按元数据在当前进程对应设备上预分配完整形状缓冲区；若为空张量直接存入字典，不发起底层 irecv。
                 full_tensor = torch.empty(
                     value.size, dtype=value.dtype, device=value.device
                 )
@@ -1315,6 +1491,8 @@ class GroupCoordinator:
                     tensor_dict[key] = full_tensor
                     continue
 
+                # 与发送端完全对称地判断是否走了跨 PP+TP 切片发送：若是，则只对当前卡对应的分片视图投递 irecv，
+                # 并注册 _postprocess 闭包——等调用方 wait() 收完分片后，再在本地 TP 组内执行一次 all_gather 拼回 orig_shape。
                 if self._should_use_all_gather(
                     key, full_tensor.numel(), all_gather_group, all_gather_tensors
                 ):
@@ -1689,6 +1867,9 @@ def _init_process_group_for_split_group(
     created via ``split_group`` (which requires the parent communicator to
     be eagerly initialized). Falls back to ``gloo`` on CPU-only systems.
     """
+    # 为 split_group 模式初始化默认的全局父进程组，由 init_distributed_environment 在开启 VLLM_DISTRIBUTED_USE_SPLIT_GROUP 时调用。
+    # 与常规懒加载初始化相比，它多做两件事：一是同时挂载 "cpu:gloo,cuda:nccl" 双后端，使后续能从同一个父组切分出 CPU 组和 GPU 组；
+    # 二是显式绑定当前进程的本地 GPU device_id，触发底层父 NCCL 通信器在 init_process_group 内立即完成建立（ncclCommSplit 不支持从尚未初始化的父通信器切分）。
     if torch.accelerator.is_available() and backend != "gloo":
         init_backend = "cpu:gloo,cuda:nccl"
         from vllm.platforms import current_platform
@@ -1719,6 +1900,9 @@ def _validate_default_pg_for_split_group() -> None:
     CPU (gloo) backend, and emit a descriptive error pointing at the exact
     init call to update otherwise.
     """
+    # 校验默认全局进程组是否满足 _create_subgroups_split_group 的前置条件，由 init_distributed_environment 调用。
+    # 当用户通过外部启动器或外层训练框架提前调用了 init_process_group 时，vLLM 不会重复初始化默认组，也无法向已存在的组事后补加后端；
+    # 因此这里显式检查默认组是否已绑定 bound_device_id 且注册了 CPU 后端，若不满足则立即抛出带修复指引的错误。
     default_pg = torch.distributed.distributed_c10d._get_default_group()
     assert default_pg.bound_device_id is not None, (
         "External launcher initialized the default process group "
@@ -2334,6 +2518,8 @@ def ensure_model_parallel_initialized(
 
 def checkpoint_prepare_distributed_state() -> None:
     """Prepare every device communicator for a process checkpoint."""
+    # 在对 Worker 进程执行进程级快照（如 CRIU / cuda-checkpoint）前，通知所有存活组的设备通信器释放无法被快照冻结的跨卡映射句柄。
+    # 由 GPUWorker.checkpoint_prepare() 调用；前后两次 synchronize() 确保卸载跨进程显存前所有在途通信已排空，卸载后设备状态已落定。
     torch.accelerator.synchronize()
     _apply_to_device_comms(lambda comm: comm.checkpoint_prepare())
     torch.accelerator.synchronize()
@@ -2341,6 +2527,7 @@ def checkpoint_prepare_distributed_state() -> None:
 
 def checkpoint_restore_distributed_state() -> None:
     """Restore every device communicator after a process checkpoint."""
+    # 从进程级快照恢复运行后，遍历所有存活组的设备通信器重新建立跨进程显存共享映射，由 GPUWorker.checkpoint_restore() 调用。
     torch.accelerator.synchronize()
     _apply_to_device_comms(lambda comm: comm.checkpoint_restore())
     torch.accelerator.synchronize()

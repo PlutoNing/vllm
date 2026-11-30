@@ -1079,16 +1079,21 @@ def direct_register_custom_op(
     library object. If you want to bind the operator to a different library,
     make sure the library object is alive when the operator is used.
     """
+    # 将 Python 函数直接注册为 PyTorch C++ Dispatcher 算子（默认位于 torch.ops.vllm.<op_name>），供 parallel_state.py 等模块注册自定义算子时调用。
+    # 相比官方装饰器 torch.library.custom_op，该函数省去了多层 Python 包装与动态分发检查，减小每次算子调用的 CPU 调度开销。
     if mutates_args is None:
         mutates_args = []
 
+    # 未显式指定分发键时，取当前硬件平台对应的后端键（例如 CUDA/ROCm 平台为 "CUDA"，CPU 平台为 "CPU"）。
     if dispatch_key is None:
         from vllm.platforms import current_platform
 
         dispatch_key = current_platform.dispatch_key
 
+    # 根据 op_func 的类型注解和原地修改参数列表 mutates_args，自动生成 C++ 风格的算子签名字符串（如 "(Tensor tensor, str group_name) -> Tensor"）。
     schema_str = infer_schema(op_func, mutates_args=mutates_args)
 
+    # 在全局存活的 Library("vllm", "FRAGMENT") 上依次完成三步绑定：声明算子签名、绑定真实设备后端实现、注册供 torch.compile 使用的 FakeTensor 推导函数。
     my_lib = target_lib or vllm_lib
     my_lib.define(op_name + schema_str, tags=tags)
     my_lib.impl(op_name, op_func, dispatch_key=dispatch_key)

@@ -23,6 +23,10 @@ logger = init_logger(__name__)
 
 
 class SymmMemCommunicator:
+    # [CUDA-COMM-DEEPDIVE: STEP12-TORCH-SYMM-MEM-AND-FLASHINFER-AR-INIT]（PyTorch 原生对称显存通信器 `SymmMemCommunicator`）
+    # 明确结论：仅在开启 `VLLM_ALLREDUCE_USE_SYMM_MEM=1`、NVIDIA SM90/SM100/SM103/SM107 架构、且具备 NVSwitch 多播支持（`handle.multicast_ptr != 0`）时生效，
+    # 且硬编码 `self.dtype = torch.bfloat16`——**仅服务 BF16 张量（FP16/FP32 张量在 `should_use_symm_mem` 中直接返回 `False` 跳过）**！
+    # 初始化底层动作：调 `torch_symm_mem.empty` + `torch_symm_mem.rendezvous(self.buffer, self.group.group_name)` 通过 `cuMem` VMM 多播接口在全组卡间绑定 `multicast_ptr`。
     _WORLD_SIZES_MULTIMEM = {
         "9.0": [4, 6, 8],
         "10.0": [6, 8],
@@ -127,6 +131,12 @@ class SymmMemCommunicator:
     def all_reduce(
         self, inp: torch.Tensor, *, out: torch.Tensor | None = None
     ) -> torch.Tensor | None:
+        # [CUDA-COMM-DEEPDIVE: STEP17-OTHER-AR-BACKENDS-RUNTIME]（`SymmMemCommunicator.all_reduce` 双算法硬件执行路径）
+        # 明确结论：先将 `inp` 展平拷入预注册的对称显存 `self.buffer`，随后按卡数二选一发射 PyTorch C++ 对称显存算子，最后拷出到 `out`：
+        #   - 当 `world_size` 在 `_WORLD_SIZES_MULTIMEM` 中（如 SM90 的 4/6/8 卡，SM100+ 的 6/8 卡）时：
+        #     走 `multimem_all_reduce_`——GPU SM 发射 PTX `multimem.ld_reduce.relaxed.sys.global.add` 由 NVSwitch 芯片在交换机内部直接读取全组 HBM 求和，
+        #     再用 `multimem.st` 一条指令多播写回所有卡 HBM，单卡进出带宽消耗恒为 `1x Read + 1x Write`（与卡数无关）！
+        #   - 其余受支持卡数（如 TP=2，或 SM100+ 的 TP=4）：走 `two_shot_all_reduce_`（各卡对读完成 ReduceScatter 后写回）。
         if not self.should_use_symm_mem(inp):
             return None
         if out is None:

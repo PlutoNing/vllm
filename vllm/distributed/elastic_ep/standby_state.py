@@ -23,6 +23,32 @@ def get_standby_dp_group() -> StatelessGroupCoordinator | None:
     return _STANDBY_DP
 
 
+""" 可以理解为一个已经创建好、但是尚未正式接管线上推理的通信组。
+
+在扩容期间，进程内部逻辑上同时存在两套通信组。
+正常推理时：
+ep_group = get_ep_group()
+
+
+
+获取的是当前正在使用的 EP 通信组。
+
+而弹性扩容时：
+standby_ep_group = get_standby_ep_group()
+
+
+
+获取的是为新配置准备的 EP 通信组。
+
+为什么不能直接修改原来的 EP Group？
+
+因为原来的 MoE 层可能还在执行：
+dispatch()expert_compute()combine()
+
+
+
+如果此时突然改变通信组成员、rank 数量、Buffer 布局或者 Expert 映射，正在执行的通信就可能发生数据错误、通信挂死等问题。
+"""
 def get_standby_ep_group() -> StatelessGroupCoordinator | None:
     return _STANDBY_EP
 

@@ -139,6 +139,14 @@ class CustomAllreduce:
         is bind to a unique device, and all communicators in this group
         are in the same node.
         """
+        # [CUDA-COMM-DEEPDIVE: STEP11-P2P-PROBE-AND-CUSTOM-AR-IPC-INIT]（`CustomAllreduce` 硬件准入五道关卡与双模缓冲区握手）
+        # 明确结论：`CustomAllreduce` 默认先置 `self.disabled = True`（失败关闭 Fail-Closed 设计），只有闯过下方全部 5 道硬件拓扑门禁后才会置 `self.disabled = False`！
+        #   - 关卡 1：`custom_ar` C++ 扩展可用且 `world_size in [2, 4, 6, 8, 16]`（奇数卡或单卡直接返回）；
+        #   - 关卡 2：通过 `/dev/shm` 探测是否全组同机 `same_node`：若跨机（`not same_node`），全组每张卡都必须是计算能力 >= 10.0 (Blackwell) 且支持 MNNVL 多播，否则直接返回；
+        #   - 关卡 3：若 `SymmMemCommunicator` 已启用，按 `CUSTOM_ALL_REDUCE_MAX_SIZES` 收窄 `max_size`（如 H100 8 卡收窄到 256KB）；
+        #   - 关卡 4：同机且 `world_size > 2`（4/6/8 卡）时，通过 NVML (`pynvml`) 校验所有物理卡间是否 NVLink / XGMI **全互联 (`fully_connected`)**！
+        #     如果是 4 卡纯 PCIe 树形拓扑，跨 PCIe Switch 多卡互拉会导致 Root Complex 带宽拥塞反不如 NCCL Ring，当场拦截禁用（注：2 卡纯 PCIe 允许放行）！
+        #   - 关卡 5：同机 CUDA 平台调用 `_can_p2p -> gpu_p2p_access_check` 确认任意两卡间 CUDA IPC + BAR1 P2P 实测读写成功！
         self._IS_CAPTURING = False
         self._ptr = 0
         self.disabled = True
@@ -260,6 +268,14 @@ class CustomAllreduce:
         # Buffers memory are owned by this Python class and passed to C++.
         # Metadata composes of two parts: metadata for synchronization and a
         # temporary buffer for storing intermediate allreduce results.
+        # [CUDA-COMM-DEEPDIVE: STEP11-P2P-PROBE-AND-CUSTOM-AR-IPC-INIT]（续：三大核心显存区 `meta_ptrs`、`buffer_ptrs`、`rank_data` 内存布局算账）
+        # 闯过全部 5 道关卡后，每张卡在 GPU HBM 上分配并跨进程映射三块核心缓冲区：
+        #   1) `self.meta_ptrs`（每卡 `sizeof(Signal) + max_size` 字节，默认约 `14KB + 8MB`）：
+        #      头部 `sizeof(Signal)` 存放 128B 缓存行对齐的 `start`/`end` 跨卡原子握手计数器，紧随其后的 `max_size` 充当 2-stage 归约第一阶段 ReduceScatter 的中转区 `tmp_buf`；
+        #      同机模式下调 `create_shared_buffer`（`cudaMalloc` + `cudaIpcGetMemHandle` + Gloo `all_gather_object` + `cudaIpcOpenMemHandle`），使每张卡拿到包含全组所有卡映射地址的指针数组 `meta_ptrs[0..world_size-1]`！
+        #   2) `self.buffer_ptrs`（每卡 `max(8MB, 2MB, 16MB) == 16MB`）：Eager 模式下的预注册 IPC 输入中转缓冲区（未录进 CUDA Graph 的普通输入张量先 `cudaMemcpyAsync` 拷到这里再跨卡互读）；
+        #   3) `self.rank_data`（本卡私有 `8MB` 显存，容纳 `8MB / 128B = 65536` 个 `RankData` 结构体槽位）：
+        #      供 GPU Kernel 在设备端查表读取每一处张量对应的全组 16 路对端虚拟地址指针元组 `const void* ptrs[16]`！
         if same_node:
             self.meta_ptrs = self.create_shared_buffer(
                 ops.meta_size() + max_size, group=group, uncached=True
@@ -375,6 +391,12 @@ class CustomAllreduce:
         `register_graph_buffers` call at the end of the context.
         It records all the buffer addresses used in the CUDA graph.
         """
+        # [CUDA-COMM-DEEPDIVE: STEP13-CUDAGRAPH-CAPTURE-AND-IPC-PATCHING]（`CustomAllreduce` 捕图两阶段地址后补回填）
+        # 明确结论：由 `GroupCoordinator.graph_capture()` 自动包裹整个模型捕图过程！
+        #   - 进入 `with` 时：置 `self._IS_CAPTURING = True`；
+        #   - 退出 `with` 的 `finally` 块时：调下方 `register_graph_buffers()`——先从 C++ 取出捕图期间收集的所有未注册激活张量基址句柄与页内偏移 `(handle, offset)`，
+        #     注意这里为了避开 PyTorch Gloo 在 `inference_mode` 下 `all_gather_object` 的兼容 Bug，改用按序遍历每个 `rank` 调 `dist.broadcast_object_list(..., device="cpu")` 汇总全组句柄，
+        #     最后进 C++ `ops.register_graph_buffers` 调 `cudaIpcOpenMemHandle` 打开对端物理页并 `cudaMemcpyHostToDevice` 原地填满 GPU 上的 `d_rank_data_base_` 指针表！
         try:
             self._IS_CAPTURING = True
             yield
@@ -440,6 +462,14 @@ class CustomAllreduce:
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor | None:
         """The main allreduce API that provides support for cuda graph."""
+        # [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（Python 侧三态分发：Capture Active vs Capture Warmup vs Eager）
+        # 明确结论：同样是调 `custom_all_reduce(input)`，根据当前所处生命周期阶段不同，底层执行完全不同的三套动作：
+        #   1) `self._IS_CAPTURING == True` 且 `is_current_stream_capturing() == True`（正在真正录制 CUDA Graph）：
+        #      传 `registered=True`（底层 `_reg_buffer=0`），**零拷贝**直接把 `input.data_ptr()` 记入 `graph_unreg_buffers_` 等待捕图结束统一注册 IPC；
+        #   2) `self._IS_CAPTURING == True` 但 `is_current_stream_capturing() == False`（处于 `graph_capture` 块内的捕图前 Warmup 预热跑模型阶段）：
+        #      **注意这里连通信 Kernel 都不发！** 直接返回未初始化的 `torch.empty_like(input)` 仅仅为了模拟一模一样的 PyTorch 显存分配池轨迹；
+        #   3) `self._IS_CAPTURING == False`（普通 Eager 模式，如大 Prefill 或关闭了 CUDA Graph）：
+        #      传 `registered=False`，先把 `input` 经 `cudaMemcpyAsync` (Device-to-Device) 拷入构造期已注册好 IPC 的 `self.buffer_ptrs[self.rank]`，再启动跨卡归约 Kernel！
         # When custom allreduce is disabled, this will be None.
         if self.disabled or not self.should_custom_ar(input):
             return None

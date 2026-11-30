@@ -259,6 +259,7 @@ class Worker(WorkerBase):
                 }
 
         self.sleep_mode_backend.suspend(level)
+        # 若开启了通信器休眠开关，调用 parallel_state.suspend_device_comms() 遍历所有并行组释放底层 NCCL 通道显存。
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
@@ -281,6 +282,7 @@ class Worker(WorkerBase):
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         self.sleep_mode_backend.resume(tags)
+        # 唤醒时同步恢复此前被挂起的所有设备通信器显存缓冲区。
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             resume_device_comms()
 
@@ -1224,6 +1226,8 @@ class Worker(WorkerBase):
                 )
             }
 
+        # PP 非首级 Stage 在进入模型前向之前，异步投递接收上一 Stage 传来的中间激活字典：
+        # 传入 get_tp_group() 开启跨 Stage 1/TP 切片传输 + 本机 TP AllGather 拼回优化，并通过 all_gather_tensors 控制已切分的 residual 是否跳过重复切分。
         if forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
@@ -1263,6 +1267,9 @@ class Worker(WorkerBase):
         # Non-blocking send of the intermediate tensors. The metadata handle
         # is reaped lazily by the GroupCoordinator; the device handles are
         # waited at the top of the next step.
+        # PP 非末级 Stage 完成本段前向计算后，调用 isend_tensor_dict 异步发往下一 Stage：
+        # 返回的 handles[0] 是 Gloo 元数据发送句柄（留给 GroupCoordinator._reap_completed_isends 惰性回收），
+        # handles[1:] 是设备端张量发送句柄，存入 _pp_send_work 延后到下一微批顶部再等待完成。
         handles = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=get_tp_group(),

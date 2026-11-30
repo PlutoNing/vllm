@@ -16,7 +16,123 @@ from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
+"""  vLLM 的 微批切分与双批重叠（DBO，Dual Batch Overlap）辅助模块。
+所处层次
 
+请求调度器
+  ↓
+GPU Model Runner
+  ↓
+微批切分 / DBO 调度       ← 本文件
+  ├─ 为每个微批生成 Attention Metadata
+  ├─ 划分 Token 和 Request 范围
+  └─ 分配通信与计算使用的 SM/CU
+        ↓
+Attention / MoE / Expert GEMM
+        ↓
+CUDA / ROCm 内核
+它处于推理运行时调度层：
+
+高于 Attention、MoE、DeepGEMM 等具体算子
+低于请求调度器
+不负责模型数学计算
+主要负责切批、元数据整理和 GPU 资源协调
+
+"""
+
+""" 
+UBatchSlice 描述一个微批覆盖的范围：
+
+
+request_slice：包含哪些请求
+token_slice：包含哪些 Token
+maybe_create_ubatch_slices() 根据每个请求的 Token 数，把整个批次切成多个微批。
+
+例如：
+
+
+原批次：1000 Token
+微批 0：Token 0~499
+微批 1：Token 500~999
+一个请求可以被切到两个微批中，因此代码会维护准确的请求和 Token 对应关系。
+
+它同时产生：
+
+正常微批切片
+包含 CUDA Graph / DP padding 的微批切片
+"""
+
+
+""" 
+什么时候调用：每个推理 step 开始时：
+check_ubatch_thresholds() 判断 Token 数是否达到切微批阈值。
+maybe_create_ubatch_slices() 切分 Token 和请求。
+split_attn_metadata() 为各微批生成 Attention 元数据。
+运行时交错执行多个微批。
+DBO 重叠区域通过 SMControlContextManager 控制通信和计算资源。
+Prefill 和 Decode 使用不同阈值：
+Prefill → dbo_prefill_token_threshold
+Decode  → dbo_decode_token_threshold
+Token 太少时不切分，直接作为一个批次运行。
+
+主要输入输出
+微批切分
+输入：
+
+
+是否启用微批
+每个请求的 Token 数
+Padding 后的 Token/请求数量
+微批数量
+输出：
+
+
+每个微批的 request_slice 和 token_slice
+Attention Metadata 切分
+输入：
+
+
+微批切片
+完整批次的 CommonAttentionMetadata
+输出：
+
+
+每个微批对应的 CommonAttentionMetadata 列表
+SM 控制
+输入：
+
+
+ParallelConfig
+输出：SMControlContextManager
+一句话总结
+这个文件不执行 Attention 或 MoE 计算，而是把推理批次切成微批，并为微批准备 Attention 元数据和 GPU 资源分配，使通信与计算能够重叠。
+"""
+
+""" 
+NVIDIA 后端
+典型初始化链：GPUWorker
+→ GPUModelRunner
+→ 初始化 NCCL / EP Group
+→ 创建 DeepEP All2AllManager
+→ 创建 UBatchWrapper
+→ 创建 SMControlContextManager
+运行时：
+
+
+GPUModelRunner 切两个微批
+→ UBatchWrapper 使用两个执行线程
+→ 进入 SMControlContext
+→ 一部分 SM 跑 DeepEP 通信
+→ 剩余 SM 跑 DeepGEMM / Expert 计算
+
+它主要对 NVIDIA 的：DeepEP High Throughput
+DeepGEMM
+DP+EP MoE
+有实际效果。
+如果使用不支持 SM 限制的后端，set_comm_sms 或 set_compute_sms 就是空操作。
+
+
+"""
 @dataclass
 class UBatchSlice:
     request_slice: slice
@@ -36,6 +152,27 @@ class UBatchSlice:
 UBatchSlices: TypeAlias = list[UBatchSlice]
 
 
+""" 
+划分 GPU 的 SM/CU：SMControlContextManager 用于在 DBO 重叠期间分配 GPU 计算资源：
+
+
+一部分 SM/CU → All-to-All 通信
+剩余 SM/CU   → Expert GEMM / DeepGEMM
+进入上下文时限制资源：
+
+
+通信使用 comm_sms
+计算使用 total_sms - comm_sms
+退出时恢复全部 SM。
+
+主要针对：
+
+DeepEP High Throughput 通信
+DeepGEMM 专家计算
+NVIDIA 上是 SM
+AMD ROCm 上对应 CU
+ROCm 的特定 DeepEP HT 场景会把 comm_sms 设为 0，避免资源限制导致结果准确性问题。
+"""
 class SMControlContextManager:
     def __init__(
         self,
@@ -81,10 +218,37 @@ class SMControlContextManager:
         self.set_compute_sms(self.total_sms)
 
 
+""" 
+初始化和调用链大致如下：
+
+
+LLMEngine / EngineCore
+  ↓
+GPUWorker
+  ↓
+GPUModelRunner
+  ├─ UBatchWrapper / UBatchContext
+  ├─ SMControlContextManager
+  └─ 每个 step 创建 UBatchSlice、AttentionMetadata
+==========================================================================
+SMControlContextManager
+通常由下面一类对象创建：GPUWorker
+  → GPUModelRunner
+      → UBatchWrapper
+          → create_sm_control_context()
+大概发生在：
+Worker 已完成分布式环境初始化
+EP Group 和 All2AllManager 已经创建
+模型加载或 ModelRunner 包装阶段
+DBO 执行前
+
+  """
 def create_sm_control_context(
     parallel_config: ParallelConfig,
 ) -> SMControlContextManager:
     """Reserve SMs for communication kernels while microbatches overlap."""
+    # 为双微批重叠（DBO）构建 GPU SM 硬件资源划分上下文：当微批 0 在通信流做 All-to-All 分发/合并的同时，微批 1 在计算流跑专家 GEMM，
+    # 通过向 All2AllManager 查询并限制通信占用的 SM 数（comm_sms），将剩余 SM 划分给 DeepGEMM 计算，避免两路核函数争抢全部 SM 相互阻塞。
     comm_sms: int = envs.VLLM_DBO_COMM_SMS
     rocm_deepep_ht_dbo = (
         current_platform.is_rocm()
@@ -107,6 +271,9 @@ def create_sm_control_context(
         if device_communicator is not None:
             all2all_manager = device_communicator.all2all_manager
 
+        # 查询当前 All2All 后端实际需要的最大 SM 数：
+        # 若为纯 RDMA 低延迟后端（DeepEP LL / NixlEP），max_sms_used() 返回 0，comm_sms 被截断为 0，计算核函数可独占整张 GPU 的全部 SM；
+        # 若为 DeepEP HT 等占用 SM 的后端，则在进入重叠区时调用 all2all_manager.set_num_sms 动态限制通信 SM 上限。
         if all2all_manager is not None:
             max_sms_used = all2all_manager.max_sms_used()
             if max_sms_used is not None:
@@ -334,6 +501,26 @@ def _make_metadata_with_slice(
     )
 
 
+""" 
+为每个微批重新生成 Attention 元数据
+split_attn_metadata() 将整个批次的 Attention Metadata 拆成每个微批自己的 Metadata，包括：
+
+query_start_loc
+seq_lens
+slot_mapping
+block_table
+最大 Query/Sequence 长度
+如果某个请求被两个微批切开，还会调整它在每个微批中的起点、终点和长度。
+
+输出效果：
+
+
+一个完整 Attention Metadata
+        ↓
+多个微批 Attention Metadata
+        ↓
+每个微批单独执行 Attention
+"""
 def split_attn_metadata(
     ubatch_slices: list[UBatchSlice],
     common_attn_metadata: CommonAttentionMetadata,

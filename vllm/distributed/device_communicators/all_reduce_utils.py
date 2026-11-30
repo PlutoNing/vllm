@@ -129,6 +129,15 @@ def should_nccl_symm_mem_allreduce(world_size: int, input_tensor: torch.Tensor) 
     Custom_AR is preferred for mid-range sizes where its P2P approach
     has lower overhead than the symm_mem copy-in/copy-out pattern.
     """
+    # [CUDA-COMM-DEEPDIVE: STEP11-P2P-PROBE-AND-CUSTOM-AR-IPC-INIT]（NCCL 对称显存 vs Custom AR 性能账本裁决）
+    # 明确结论：这是 `CudaCommunicator.all_reduce` 第 1 关的准入裁判函数！
+    # 逐关算清为什么会出现“两头用 `NCCL_SYMM_MEM`、中间留给 `CUSTOM`”的马鞍形曲线：
+    #   - 门槛 1：`world_size < 4`（例如 TP=2）直接返回 `False`！因为双卡无需 NVSwitch 多播归约，Custom AR 单次对读最快；
+    #   - 门槛 2：当 `world_size == 8` 时，`custom_ar_preferred_ranges[8] == (16 KiB, 128 KiB)`：
+    #     * `tensor_size <= 16 KiB`（如 Decode 1~2 tokens）：返回 `True` 走 `NCCL_SYMM_MEM`，NVSwitch `multimem` 硬件单跳延迟压倒 8 卡软件原子栅栏；
+    #     * `16 KiB < tensor_size < 128 KiB`（如 32KB/64KB）：返回 `False` 主动让路给第 6 关 `CustomAllreduce`（CUDA Graph 下 Custom AR 零拷贝直读，省去了 `all_reduce_symmetric_with_copy` 的一次 `symm_input.copy_` 拷贝开销）；
+    #     * `tensor_size >= 128 KiB`：返回 `True` 走 `NCCL_SYMM_MEM`，NVSwitch 硬件内归约把每卡总线流量砍半，轻松跑赢 2-stage P2P（实测快 1.12x ~ 6.14x）；
+    #   - 门槛 3：若 `world_size in (5, 6, 7)`（不在字典里且 `<= 8`），落到最底句 `world_size > 8` 返回 `False`；若 `world_size > 8`（如 GB200 MNNVL TP=16），全尺寸一律返回 `True`！
     from vllm.distributed.device_communicators.pynccl_allocator import (
         is_symmetric_memory_enabled,
     )
@@ -246,6 +255,17 @@ def can_actually_p2p(
     batch_src: Sequence[int],
     batch_tgt: Sequence[int],
 ) -> Sequence[bool]:
+    # [CUDA-COMM-DEEPDIVE: STEP11-P2P-PROBE-AND-CUSTOM-AR-IPC-INIT]（双 `spawn` 子进程跨卡 CUDA IPC + PCIe BAR1 实测防假阳性）
+    # 明确结论：为什么不能信 `torch.cuda.can_device_access_peer(src, tgt)` 的返回值？
+    # 硬件/BIOS/OS 内核态真相：在开启了主板 PCIe Switch ACS（Access Control Services）重定向或 CPU IOMMU 直通配置有误的服务器上，
+    # NVIDIA 驱动查询硬件拓扑表会报告 `can_device_access_peer == True`，但真正跨进程通过 PCIe P2P 读写对端 BAR1 物理地址时，
+    # TLP 数据包会被 Root Complex 丢弃或触发 IOMMU Page Fault 静默读回全 0 / 卡死！
+    # 因此这里必须由本机 `local_rank == 0` 拉起两个干净的 `spawn` 子进程 `producer` 与 `consumer` 做真刀真枪的闭环验收：
+    #   1) `producer` 在 `GPU src` 上 `cudaMalloc(1024)` 填满字节 `1`，调 `cudaIpcGetMemHandle` 生成 64B IPC 句柄塞进管道；
+    #   2) `consumer` 在 `GPU tgt` 上调 `cudaIpcOpenMemHandle` 将 `GPU src` 的那页显存映射进 `GPU tgt` 的页表，并在 `GPU tgt` 
+    # 上发 `cudaMemset(..., 2, 1024)` 跨卡覆写为 `2`；
+    #   3) 两边各自 `cudaMemcpy` 拷回主机内存逐字节核验是否全部变成 `2`，随后调 PyTorch 未暴露的 `cudaDeviceReset()` 彻底清空子进程
+    # 上下文测下一对卡，并将结果持久化到 JSON 缓存文件！
     """
     Usually, checking if P2P access is enabled can be done by
     `torch.cuda.can_device_access_peer(src, tgt)`. However, sometimes

@@ -50,6 +50,8 @@ class WorkerSentinel:
             return run_method(self, ft_request.instruction, (ft_request,), {})
 
     def retry(self, ft_request: FaultToleranceRequest):
+        # 节点故障触发重试恢复时的本地重置流程：同步排空当前 GPU 算子后，清理残留请求状态，
+        # 调用 All2AllManager.clean_buffers() 将可能残留半截超时数据的 RDMA 接收缓冲区清零并重置掩码，最后重建无状态 DP 控制组。
         torch.accelerator.synchronize()
         params = ft_request.params
         self._clean_worker_state()

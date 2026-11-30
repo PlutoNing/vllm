@@ -1029,6 +1029,16 @@ class RocmPlatform(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        # [CUDA-COMM-DEEPDIVE: STEP01-PLATFORM-COMM-DISPATCH]（ROCm 分支：与 CUDA 共享同一个 
+        # `CudaCommunicator` 类！）
+        # 明确结论：AMD ROCm 平台没有单独的 `RocmCommunicator`，而是直接复用 `CudaCommunicator`！
+        # 能无缝复用的两大底层根基：
+        #   1) PyTorch HIPIFY 将 ROCm 设备在 Python 层统一暴露为 `torch.device("cuda:X")` 与 `torch.cuda.*` 
+        # 流接口；
+        #   2) AMD RCCL (`librccl.so`) 导出了与 NVIDIA NCCL (`libnccl.so.2`) 完全一致的 C ABI 函数签名（如 
+        # `ncclAllReduce`），
+        #      同时 `CudaCommunicator` 内部通过 `current_platform.is_rocm()` 额外挂载了 AMD 专属的 
+        # `AiterCustomAllreduce` 与 `QuickAllReduce`。
         return (
             "vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator"  # noqa
         )

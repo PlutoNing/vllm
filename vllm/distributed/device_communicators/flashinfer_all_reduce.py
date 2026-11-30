@@ -350,6 +350,10 @@ atexit.register(destroy_fi_ar_workspace)
 
 
 class FlashInferAllReduce:
+    # [CUDA-COMM-DEEPDIVE: STEP12-TORCH-SYMM-MEM-AND-FLASHINFER-AR-INIT]（续：`FlashInferAllReduce` 懒分配双后端 MNNVL / TRT-LLM 机制）
+    # 明确结论：`__init__` 阶段仅校验 `flashinfer.comm` 可用性与 `world_size` 预算，真正的跨卡共享显存池 `_fi_ar_workspace` 延迟到首次
+    # `should_use_fi_ar -> _ensure_workspace -> get_fi_ar_workspace`（或编译器 `AllReduceFusionPass`）拿到模型真实 `hidden_dim` 与 `dtype` 时才创建，
+    # 且全局与 `AllReduce+RMSNorm` 融合算子共享同一份 Workspace！后端默认优先尝试支持跨机的 `"mnnvl"`（需 NVSwitch 多播 `mc_ptr != 0`），单机无 NVSwitch 时自动回退 `"trtllm"` IPC 后端。
     def __init__(
         self,
         group: ProcessGroup,
@@ -472,6 +476,10 @@ class FlashInferAllReduce:
         )
 
     def all_reduce(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        # [CUDA-COMM-DEEPDIVE: STEP17-OTHER-AR-BACKENDS-RUNTIME]（续：`FlashInferAllReduce` PDL 硬件并发流水发射）
+        # 明确结论：调用 `flashinfer_comm.allreduce_fusion(..., launch_with_pdl=True)` 利用 Hopper/Blackwell 硬件特性 PDL（Programmatic Dependent Launch）：
+        # 当 `num_tokens <= 16` (`PDL_ADVANCE_LAUNCH_TOKENS`) 小批次 Decode 时，`trigger_completion_at_end=False` 允许在 Kernel 刚写完本卡载荷的瞬间
+        # 就提前触发 GPU 硬件命令处理器预热拉起 Stream 中的下一个算子（如后续 RMSNorm），掩盖 Kernel Launch 气泡！
         num_tokens, hidden_dim = input_tensor.shape
         workspace = get_fi_ar_workspace(
             world_size=self.world_size,

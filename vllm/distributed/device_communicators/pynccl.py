@@ -60,6 +60,10 @@ _NCCL_SUSPEND_MEM = 0x01
 
 
 def register_nccl_symmetric_ops(pynccl_comm):
+    # [CUDA-COMM-DEEPDIVE: STEP09-PYNCCL-INIT-AND-CTYPES-ABI]（对称显存 AllReduce Custom Op 注册）
+    # 明确结论：由 `CudaCommunicator.__init__` 在 `is_symmetric_memory_enabled()` 为真时调用，进程生命周期内幂等注册一次 `torch.ops.vllm.all_reduce_symmetric_with_copy`。
+    # 运行时路径：每次进入 `all_reduce_symmetric_with_copy_impl` 时，临时切入 `nccl_symm_mem_context` 内存池分配 `symm_input` 与 `symm_output`（已注册 NVLS 多播窗口），
+    # 将普通显存中的 `input_tensor` 拷入 `symm_input` 后调 `pynccl_comm.all_reduce`，使 NCCL 自动选中 NVSwitch Sharp 硬件多播归约协议！
     from vllm.distributed.device_communicators.pynccl_allocator import (
         nccl_symm_mem_context,
     )
@@ -109,6 +113,8 @@ class PyNcclCommunicator:
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
+        # [CUDA-COMM-DEEPDIVE: STEP09-PYNCCL-INIT-AND-CTYPES-ABI]（`PyNcclCommunicator` 三步建链全流程）
+        # 第一步：校验控制面组 `group`（必须是 CPU `Gloo` 组或 `StatelessProcessGroup` TCPStore，绝不能传 NCCL `device_group`）。
         if not isinstance(group, StatelessProcessGroup):
             assert dist.is_initialized()
             assert dist.get_backend(group) != dist.Backend.NCCL, (
@@ -141,6 +147,9 @@ class PyNcclCommunicator:
         self.disabled = False
         self._suspended = False
 
+        # 第二步：组内局部 `rank == 0` 的进程调 `ncclGetUniqueId()`：
+        # OS 内核态动作：NCCL 在 Rank 0 本地网卡上创建一个后台 bootstrap TCP 监听 Socket，把 `IP + Port + 64-bit 随机魔数` 编码进 128 字节 `ncclUniqueId` 结构体；
+        # 随后经 Gloo `dist.broadcast`（将 128B 转为 CPU `ByteTensor`）或 `StatelessProcessGroup.broadcast_obj` 分发给本组其余所有 Rank。
         self.nccl_version = self.nccl.ncclGetRawVersion()
         if self.rank == 0:
             # get the unique id from NCCL
@@ -176,6 +185,12 @@ class PyNcclCommunicator:
         assert isinstance(device, torch.device)
         self.device = device
         # nccl communicator and stream will use this device
+        # 第三步：切到本卡 CUDA Context 执行集体握手 `ncclCommInitRank` + 1 元素预热归约！
+        # 硬件/驱动底层动作：
+        #   1) 所有 Rank 连上 Rank 0 的 bootstrap TCP 端口交换各自 GPU 的 PCI Bus ID、NVLink 拓扑、IB 网卡 GID/QP 信息；
+        #   2) 搜索最优 Ring / Tree / CollNet / NVLS 通信图，并在每张 GPU HBM 上分配数个至数十个 Channel 的 LL/LL128/Simple 协议环形 FIFO 缓冲区，
+        #      同机卡间通过 `cudaIpcOpenMemHandle` / `cuMemImportFromShareableHandle` 建立 NVLink P2P 直写映射，跨机卡间建立 InfiniBand Verbs QP 或 Socket 代理线程；
+        #   3) 紧接着立刻发一次 1 元素 `torch.zeros(1)` 的 `all_reduce` 并 `stream.synchronize()` 阻塞等待完成，强制触发所有懒分配资源就绪，确保后续进 CUDA Graph Capture 零非法 API 调用！
         with torch.accelerator.device_index(device.index):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank
@@ -248,6 +263,11 @@ class PyNcclCommunicator:
         return self
 
     def destroy(self):
+        # [CUDA-COMM-DEEPDIVE: STEP23-LIFECYCLE-SUSPEND-RESUME-CHECKPOINT-DESTROY]（`PyNcclCommunicator` 后台守护线程防死锁销毁）
+        # 明确结论：销毁时绝不能调集体同步的 `ncclCommDestroy`（若对端已崩或 Python GC 析构乱序会永久卡死），而是调单边立即中断的 `ncclCommAbort`！
+        # 更精妙的防自死锁设计：如果当前主线程先前捕获过包含该 `self.comm` 算子的 `CUDAGraph`，CUDA Driver 在图被释放前会持有 `comm` 内部资源锁，
+        # 若主线程同步直调 `ncclCommAbort` 就会卡在等图释放、而释放图的代码偏偏排在主线程后面，当场自死锁！
+        # 因此这里起一个 `daemon=True` 后台线程执行 `ncclCommAbort` 并设 `join(timeout=5.0)`：若被 CUDA Graph 卡住，5 秒后主线程脱身继续往下销毁图，图一释放后台 `ncclCommAbort` 自动完成回收！
         if self.available and not self.disabled:
             # ncclCommAbort can block until all CUDA graphs that
             # captured NCCL ops on this comm are destroyed — and
@@ -482,6 +502,9 @@ class PyNcclCommunicator:
         self.nccl.ncclGroupEnd()
 
     def send(self, tensor: torch.Tensor, dst: int, stream=None):
+        # [CUDA-COMM-DEEPDIVE: STEP21-RUNTIME-P2P-SEND-RECV-BROADCAST-BATCH]（`PyNcclCommunicator` P2P 底层发射与 FP8 字节透传技巧）
+        # 明确结论：纯搬运操作（不涉及浮点加法归约）的 `send` / `recv` 遇到各种 FP8 格式（`e4m3fn` / `e5m2` / ROCm `fnuz`）时，
+        # 直接将其类型码伪装成 1 字节的 `ncclUint8` 传给 `ncclSend`/`ncclRecv`！因为点对点拷贝只关心总字节数 `numel * 1B`，这样即使旧版 NCCL/RCCL 不认识特定 FP8 枚举也能 100% 零损耗传输！
         if self.disabled:
             return
         assert tensor.device == self.device, (

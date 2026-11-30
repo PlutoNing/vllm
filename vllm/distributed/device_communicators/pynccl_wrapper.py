@@ -374,6 +374,11 @@ class NCCLLibrary:
     path_to_dict_mapping: dict[str, dict[str, Any]] = {}
 
     def __init__(self, so_file: str | None = None):
+        # [CUDA-COMM-DEEPDIVE: STEP09-PYNCCL-INIT-AND-CTYPES-ABI]（`NCCLLibrary` 动态加载 `libnccl.so.2` / `librccl.so`）
+        # 明确结论：vLLM 不写 C++ 扩展链接 NCCL，也不直接调 `torch.distributed.ProcessGroupNCCL` 录 CUDA Graph，而是用纯 Python `ctypes.CDLL`！
+        # 两大工程与硬件原因：
+        #   1) 避开 PyTorch C10d `ProcessGroupNCCL` 在首次集体通信或懒加载时偷偷插入的 `cudaEventCreate` / 跨流同步等禁止在 `cudaStreamBeginCapture` 期间调用的 Runtime API；
+        #   2) 免重编译切换任意版本 `libnccl.so.2`（或 ROCm `/opt/rocm/lib/librccl.so`），并通过 `path_to_library_cache` 全局缓存保证同一 `.so` 在单进程多个通信组间只 `dlopen` 一次。
         so_file = so_file or find_nccl_library()
 
         try:

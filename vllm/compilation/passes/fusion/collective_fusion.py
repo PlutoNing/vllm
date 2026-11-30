@@ -407,6 +407,8 @@ class AllGatherGEMMPattern(BasePattern):
 
 
 class ScaledMMReduceScatterPattern(BasePattern):
+    # 编译期 Inductor 图模式匹配器：识别 FX 图中的“FP8 矩阵乘（aten._scaled_mm）+ TP 组 reduce_scatter（torch.ops.vllm.reduce_scatter）”连续子图，
+    # 并将其整体替换为 parallel_state.py 中注册的融合算子 torch.ops.vllm.patched_fused_scaled_matmul_reduce_scatter，实现分块计算与跨卡归约重叠。
     def get_inputs(self) -> list[torch.Tensor]:
         input = torch.empty([16, 16], device=self.device, dtype=FP8_DTYPE)
         mm_weight = (
@@ -449,6 +451,8 @@ class ScaledMMReduceScatterPattern(BasePattern):
             scale_b: torch.Tensor,
         ) -> torch.Tensor:
             # Calculate output shape: input @ mat2 with scatter_dim reduced
+            # 注意融合替换前后的 group_name 差异：原节点 torch.ops.vllm.reduce_scatter 传的是 vLLM 组名 self.tp.unique_name（如 "tp:0"），
+            # 而替换后的对称显存融合算子需要直接访问 PyTorch c10d ProcessGroup，因此改为传入 self.tp.device_group.group_name。
             output_shape = [*input.shape[:-1], mat2.shape[1]]
             scatter_dim = 0
             gemm_rs = torch.ops.vllm.patched_fused_scaled_matmul_reduce_scatter(

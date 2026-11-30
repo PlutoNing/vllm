@@ -114,6 +114,15 @@ __host__ __device__ constexpr int mnnvl_lamport_next_stage(int current_stage) {
 
 template <typename P>
 DINLINE void store_multimem_lamport_payload(P* ptr, P packed) {
+  // [CUDA-COMM-DEEPDIVE: STEP18-CUSTOM-AG-RS-EXTENSION-AND-LAMPORT-MULTIMEM]（Blackwell MNNVL Lamport 无栅栏 `-0.0f` 哨兵 + `multimem.st` 硬件多播核函数）
+  // 明确结论：这是 `CudaCommunicator.custom_all_gather` 在跨机 Blackwell (GB200 NVL72) 上跑赢传统 NCCL 的杀手锏！
+  // 三大硬件级精妙设计：
+  //   1) 零独立跨机栅栏（Zero-Barrier Lamport 协议）：缓冲区预先填满 32-bit `0x80000000U`（即 IEEE-754 FP32 的 `-0.0f`）作为“未到达脏哨兵”；
+  //      发送前调 `sanitize_lamport_payload` 把真实载荷中碰巧等于 `0x80000000U` 的字替换为数值完全等价的 `+0.0f` (`0x00000000U`)！
+  //      这样接收方只需自旋执行 128-bit `ld.volatile.global.v4.u32` 检查 4 个 32-bit 字全部 `!= 0x80000000U`，即可 100% 断定数据已完整落盘，彻底省去了跨机前后两次原子栅栏往返！
+  //   2) 单指令 16 卡硬件多播：下方 `multimem.st.relaxed.sys.global.v4.f32` 向 NVSwitch 绑定的 `multicast_buffer` 虚拟地址写一次 16B，
+  //      NVSwitch 交换网硬件自动将该数据包复制并写入全组所有节点（最多 16 卡）对应的本地物理 HBM 槽位 `current_local`；
+  //   3) 三阶段环形轮转（3-Stage Ring）：`epoch % 3` 当前写第 `s` 槽位的同时，顺手把两轮前早已消费完的第 `(s + 2) % 3` 槽位重新刷回 `0x80000000U` 哨兵，防止快卡进入下一轮覆盖慢卡尚未读完的槽位！
   static_assert(sizeof(P) == 16);
   // multimem was introduced in PTX 8.1 (CUDA 12.1) for SM90 and newer.
 #if !defined(USE_ROCM) && CUDA_VERSION >= 12010 && defined(__CUDA_ARCH__) && \

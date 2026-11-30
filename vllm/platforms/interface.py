@@ -1076,6 +1076,16 @@ class Platform:
         """
         Get device specific communicator class for distributed communication.
         """
+        # [CUDA-COMM-DEEPDIVE: STEP01-PLATFORM-COMM-DISPATCH]
+        # 明确结论：这里是全框架决定“当前硬件平台到底实例化哪个设备通信器类”的唯一多态分发总根源！
+        # 调用上下文：由 `GroupCoordinator.__init__` 或 `StatelessGroupCoordinator.__init__` 在 `use_device_communicator=True`
+        # 且组内卡数 `world_size > 1` 时调用 `resolve_obj_by_qualname(current_platform.get_device_communicator_cls())` 反射加载类对象。
+        # 全平台继承与分发全景账单（基类 `Platform` 默认兜底返回 `DeviceCommunicatorBase`）：
+        #   - NVIDIA CUDA (`CudaPlatform`) -> 返回 `"vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator"`
+        #   - AMD ROCm (`RocmPlatform`)    -> 同样返回 `"vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator"`（共用同一类！）
+        #   - Intel XPU (`XpuPlatform`)    -> 返回 `"vllm.distributed.device_communicators.xpu_communicator.XpuCommunicator"`
+        #   - CPU (`CpuPlatform`)          -> 返回 `"vllm.distributed.device_communicators.cpu_communicator.CpuCommunicator"`
+        #   - 未重写该方法的其他树外硬件插件 -> 命中下方默认 `return`，退化为纯调 `torch.distributed.*` 的 `DeviceCommunicatorBase`。
         return "vllm.distributed.device_communicators.base_device_communicator.DeviceCommunicatorBase"  # noqa
 
     @classmethod

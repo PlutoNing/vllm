@@ -43,16 +43,64 @@ if has_flashinfer_nvlink_one_sided():
 logger = init_logger(__name__)
 
 
+""" 
+All2AllManagerBase 是 vLLM 专门为 MoE（混合专家）模型在数据并行 + 专家并行（DP + EP）场景下管理跨卡 Token 分发
+（Dispatch）与结果合并（Combine） 设计的抽象基类。它与 DeviceCommunicatorBase 是组合关系而非继承关系：仅当并行组
+是 "ep:X" 且启用了 use_all2all=True 时，设备通信器（如 CudaCommunicator）内部才会按后端名称实例化它的一个具体子类
+并挂载到 self.all2all_manager 上。
+
+【一、构造挂载】
+GroupCoordinator / StatelessGroupCoordinator (unique_name="ep:0", use_all2all=True)
+ └──> CudaCommunicator / CpuCommunicator / XpuCommunicator.__init__
+       └──> self.all2all_manager = <All2AllManagerBase 的 8 个具体子类之一>
+
+【二、MoE 前向数据面的两条执行路径】
+路径 A：直接张量转发模式（仅 AgRsAll2AllManager 实现）
+  MoEPrepareAndFinalizeNaiveDPEPModular / Monolithic.{prepare, finalize} (naive_dp_ep.py)
+   └──> get_ep_group().{dispatch, dispatch_router_logits, combine}
+         └──> CudaCommunicator.* ──> AgRsAll2AllManager.*
+               └──> 委托 EP/DP/PCP 组的 all_gatherv (收集) 与 reduce_scatterv (归约切分)
+
+路径 B：底层 C++/RDMA 缓冲区句柄托管模式（其余 7 个高性能后端，dispatch/combine 均抛 NotImplementedError）
+  FusedMoE 初始化 ──> maybe_make_prepare_finalize (all2all_utils.py)
+   └──> all2all_manager.get_handle(all_to_all_args)
+         ├──> DeepEPHT / DeepEPLL / DeepEPV2 / Mori: 经 Cache 弱值字典创建/复用 C++ Buffer 句柄
+         ├──> NixlEP: 按最大扩容上限创建进程级持久单例 _NixlEPBufferState
+         └──> FlashInferNVLinkTwoSided / OneSided: 返回 Manager 自身并在首次调用/按层向上扩容时建立 MNNVL 工作区
+   └──> 注入各后端专属的 *PrepareAndFinalize 算子，前向时直接驱动底层 C++/RDMA 核函数
+
+【三、全局控制面四大横切链路】
+1. DBO 双微批 SM 切分 (ubatch_utils.py):
+   create_sm_control_context ──> all2all_manager.max_sms_used() + set_num_sms()
+2. EP 容错检测与恢复 (async_utils.py + gpu_worker_sentinel.py):
+   AsyncModelRunnerOutput ──> query_fault() ──> query_active_mask() ──> WorkerSentinel.retry() ──> clean_buffers()
+3. Elastic EP 在线扩缩容 (elastic_execute.py -> NixlEPAll2AllManager):
+   准备期 stage_ep_size() (连新卡但掩码屏蔽) ──> 切换期 commit_ep_size() ──> 本地重捕图期 with mask_remote_ranks():
+4. 进程快照与组销毁 (cuda_communicator.py):
+   checkpoint_prepare / checkpoint_restore (FlashInfer One-Sided) & destroy (清空 Cache 显式释放 C++ Buffer)
+
+
+"""
 class AgRsAll2AllManager(All2AllManagerBase):
     """
     An implementation of all2all communication based on
     all-gather (dispatch) and reduce-scatter (combine).
     """
 
+    # 基于通用集体通信（AllGatherv 收集 + ReduceScatterv 归约切分）实现的兜底 All-to-All 管理器。
+    # 当配置为 "naive" 或 "allgather_reducescatter" 后端（或 CPU/XPU 平台回退）时启用，无需专门的 RDMA 网卡或 NVSHMEM 依赖。
+    # 它是目前唯一走“直接张量转发模式”（直接实现 dispatch / dispatch_router_logits / combine）的子类：
+    # 分发时把各卡的输入全量广播收集到每张卡上，每张卡只计算命中本地专家的那部分 token（非本地专家结果置零），
+    # 合并时再跨卡求和并切回原卡。
     def __init__(self, cpu_group, tcp_store_group=None):
         super().__init__(cpu_group, tcp_store_group)
 
     def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
+        # 根据当前层的并行切分状态选择实际承载 AllGatherv / ReduceScatterv 的进程组：
+        # 1. 若开启了序列并行（SP），输入激活在进入 MoE 前在 TP 维也是切分的，因此必须跨
+        # 完整的 EP 组（DP × PCP × TP）收集；
+        # 2. 若未开启 SP，同一 DP 副本内的各 TP 卡已经持有完全相同的全量激活副本，只需在
+        # 跨副本的 DP 组（或纯 PCP 组）内通信即可，避免 TP 卡间重复收发。
         if is_sequence_parallel:
             return get_ep_group()
         if self.dp_world_size > 1:
@@ -60,6 +108,9 @@ class AgRsAll2AllManager(All2AllManagerBase):
         return get_pcp_group()
 
     def _get_sizes(self, num_local_tokens: int, comm_group: Any) -> list[int]:
+        # 计算目标通信组 comm_group 中每个成员各自持有的 token 行数列表，供变长通信接口 all_gatherv / reduce_scatterv 使用。
+        # 单 DP 副本时（如仅开启 SP 或 PCP），各卡均匀切分，token 数均等于 num_local_tokens；
+        # 多 DP 副本时，不同 DP 请求批次的实际调度 token 数可能不同，需从当前步的前向全局上下文 dp_metadata 中读取各 DP 节点的真实长度。
         if self.dp_world_size == 1:
             return [num_local_tokens] * comm_group.world_size
 
@@ -82,6 +133,9 @@ class AgRsAll2AllManager(All2AllManagerBase):
         """
         Gather hidden_states and router_logits from all dp ranks.
         """
+        # 整体式（Monolithic）MoE 层的分发入口，由 naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPMonolithic.prepare 调用。
+        # 将当前卡的量化后激活 hidden_states、路由器原始打分 router_logits 以及可选量化 scale 打包进同一个列表，
+        # 调用底层 all_gatherv（内部通过 ncclGroupStart/End 合并发射）一次性收集全组所有卡的输入并返回。
         dist_group = self._get_comm_group(is_sequence_parallel)
         sizes = self._get_sizes(hidden_states.shape[0], dist_group)
         assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
@@ -100,6 +154,22 @@ class AgRsAll2AllManager(All2AllManagerBase):
             return (gathered_tensors[0], gathered_tensors[1], gathered_tensors[2:])
         return gathered_tensors[0], gathered_tensors[1]
 
+    """ 
+所以不同后端的主要区别就在于：
+后端	主要设计方向
+AgRs	通用、简单、兼容性好
+DeepEP HT	高吞吐通信，适合较大批量
+DeepEP LL	低延迟通信，适合 Decode 等场景
+DeepEP V2	更新的专用 EP 通信实现
+Mori	专用 MoE 通信实现
+NixlEP	EP 通信及相关弹性扩缩容能力
+FlashInfer Two-Sided	面向 NVLink 的专用通信
+FlashInfer One-Sided	面向 NVLink 的单边通信方式
+
+虽然它们都属于 All2AllManagerBase，但按照你贴出来的源码，实际上存在两种设计思路。
+
+AgRs Manager 自己直接实现通信接口，而其他高性能 Manager 更多是在管理底层通信资源、句柄和 Buffer，
+真正的通信由专属的 PrepareAndFinalize 算子发起。"""
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -114,6 +184,9 @@ class AgRsAll2AllManager(All2AllManagerBase):
         """
         Gather hidden_states and router_logits from all dp ranks.
         """
+        # 模块化（Modular）MoE 层的分发入口，由 naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular.prepare 调用。
+        # 将已完成路由选择的 hidden_states、topk_weights、topk_ids 及附加张量（如 scale、LoRA 映射）
+        # 批量做一次变长 all_gatherv 拼齐返回。
         dist_group = self._get_comm_group(is_sequence_parallel)
         sizes = self._get_sizes(hidden_states.shape[0], dist_group)
         assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
@@ -143,6 +216,10 @@ class AgRsAll2AllManager(All2AllManagerBase):
         """
         Reduce-scatter hidden_states across all dp ranks.
         """
+        # 将各卡算出的全量长度本地专家输出跨卡归约相加，并按各卡原始 token 数 sizes 切分发回原卡，
+        # 由 naive_dp_ep 的 finalize 调用。
+        # 注意当 dp_world_size == 1 时，输入第 0 维总行数是单卡行数的 world_size 倍，因此传入
+        # 整除后的单卡长度给 _get_sizes。
         dist_group = self._get_comm_group(is_sequence_parallel)
         sizes = self._get_sizes(
             hidden_states.shape[0] // dist_group.world_size,
@@ -160,6 +237,9 @@ class DeepEPAll2AllManagerBase(All2AllManagerBase):
     All2All communication based on DeepEP High-Throughput kernels.
     """
 
+    # DeepEP v1 系列（High-Throughput 与 Low-Latency 两种模式）的公共中间基类。
+    # 属于“底层句柄托管模式”：不实现 Python 层张量 dispatch/combine，而是持有 handle_cache 
+    # 统一管理 C++ deep_ep.Buffer 的创建与销毁。
     def __init__(self, cpu_group, tcp_store_group=None):
         assert has_deep_ep(), (
             "DeepEP kernels not found. Please follow https://github.com/vllm-project/vllm/blob/main/tools/ep_kernels/README.md"
@@ -170,6 +250,7 @@ class DeepEPAll2AllManagerBase(All2AllManagerBase):
 
         # This is the DeepEP default. Stick to it till we can establish
         # reasonable defaults based on profiling.
+        # 默认为 DeepEP 高吞吐核函数分配 20 个 GPU SM（流式多处理器）用于驱动 NVLink 搬运与网卡队列收发。
         self.num_sms = 20
 
     def get_handle(self, kwargs):
@@ -203,6 +284,8 @@ class DeepEPAll2AllManagerBase(All2AllManagerBase):
         raise NotImplementedError
 
     def destroy(self):
+        # 在加锁保护下遍历缓存中所有存活的 deep_ep.Buffer 句柄，显式调用其 destroy() 释放预分配的对称显存和 RDMA 注册内存。
+        # 因为构造 Buffer 时传入了 explicitly_destroy=True，若不在拆除通信组前显式释放，底层 NVSHMEM/IPC 资源会残留冲突。
         with self.handle_cache._lock:
             for _, handle in self.handle_cache._cache.items():
                 handle.destroy()
@@ -214,15 +297,20 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
     All2All communication based on DeepEP High-Throughput kernels.
     """
 
+    # 面向 Prefill 大吞吐场景的 DeepEP 管理器（backend="deepep_high_throughput"）。
+    # 底层核函数使用专门划分的 GPU SM 线程块，机内通过 NVLink P2P 聚合转发，跨机通过 GPUDirect Async (IBGDA) 由 SM 直接向网卡提交 RDMA 请求。
     def __init__(self, cpu_group, tcp_store_group=None):
         super().__init__(cpu_group, tcp_store_group)
 
     def _make_all2all_kwargs(self) -> dict[Any, Any]:
+        # 组装构造 C++ deep_ep.Buffer(low_latency_mode=False) 所需的缓冲区字节数和 RDMA 队列对（QP）参数。
         # Defaults for internode and intranode are taken from DeepEP tests.
         num_nvl_bytes = envs.VLLM_DEEPEP_BUFFER_SIZE_MB * 1024 * 1024
         num_rdma_bytes = None
         num_qps_per_rank = None
 
+        # 跨机模式（self.internode 为 True）且未强制纯机内模式时，分配对称的 RDMA 显存缓冲区，并按每 2 个通信 SM 配 1 个 QP（默认 10 个 QP）并发打满网卡带宽；
+        # 纯单机内通信完全走 NVLink，无需分配 RDMA 缓冲区（num_rdma_bytes = 0）。
         if self.internode and not envs.VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE:
             num_rdma_bytes = envs.VLLM_DEEPEP_BUFFER_SIZE_MB * 1024 * 1024
             num_qps_per_rank = self.num_sms // 2
@@ -245,6 +333,8 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
         return kwargs
 
     def get_handle(self, kwargs):
+        # 获取或首次创建全局共享的 DeepEP 高吞吐 Buffer 句柄，由 all2all_utils.maybe_make_prepare_finalize 调用。
+        # 高吞吐 Buffer 的大小仅取决于环境变量 VLLM_DEEPEP_BUFFER_SIZE_MB，与单层 MoE 形状无关，因此要求传入空字典且全模型严格共用同一个 Buffer。
         assert len(kwargs) == 0, (
             "DeepEPHTAll2AllManager expects no arguments. All the required "
             "args are computed in the Manager itself."
@@ -260,6 +350,8 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
         return handle
 
     def set_num_sms(self, num_sms: int):
+        # 在 DBO 双微批通信计算重叠期间，动态调整 DeepEP 高吞吐核函数使用的 SM 数量。
+        # 由于底层通道缓冲区是按初始 self.num_sms（20）的并发度切分定容的，运行期只能向下调小，超过上限时截断为 self.num_sms。
         import deep_ep  # type: ignore[import-not-found]
 
         # Right now the buffers are sized for only what the kernels were
@@ -275,6 +367,8 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
     All2All communication based on DeepEP Low-Latency kernels.
     """
 
+    # 面向 Decode 小批次极低延迟场景的 DeepEP 管理器（backend="deepep_low_latency"）。
+    # 底层完全依赖 NVSHMEM / IBGDA 纯 RDMA 单边原子写入传输，不常驻占用 GPU SM，并支持硬件级通信超时与故障节点掩码查询。
     _buffer: Any = None
     _mask: torch.Tensor | None = None
     _last_mask: torch.Tensor | None = None
@@ -301,6 +395,9 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         num_global_experts: Number of experts in the model.
         num_local_experts: Number of experts in an EP rank.
         """
+        # 组装构造低延迟模式 deep_ep.Buffer(low_latency_mode=True) 的参数：
+        # 每个本卡物理专家分配 1 个独立 RDMA QP 以消除专家间队头阻塞，并调用 get_low_latency_rdma_size_hint 精确计算双缓冲所需的 RDMA 字节数；
+        # 若开启容错模式，enable_shrink=True 会让底层分配超时状态跟踪掩码区。
         import deep_ep  # type: ignore[import-not-found]
 
         # Defaults for internode and intranode are taken from DeepEP tests.
@@ -334,6 +431,7 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         The kwargs for DeepEPLLAll2AllManager is dictated by
         _make_all2all_kwargs.
         """
+        # 按层配置创建或复用低延迟 Buffer 句柄，同时将最新活跃句柄记录到类属性 _buffer 上，供下方容错掩码查询接口直接访问。
         import deep_ep  # type: ignore[import-not-found]
 
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
@@ -346,9 +444,11 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
 
     # DeepEP LL uses RDMA so no SMs are used for communication
     def max_sms_used(self) -> int | None:
+        # 低延迟模式在通信等待窗口由网卡 RDMA 引擎异步搬运，返回 0 告知 DBO 调度器无需从矩阵乘算子扣减任何 GPU SM。
         return 0
 
     def query_active_mask(self) -> torch.Tensor:
+        # 从 C++ Buffer 的设备端掩码区导出长度为 world_size 的存活状态向量（0 为正常，1 为超时失联节点）。
         buf = DeepEPLLAll2AllManager._buffer
         assert buf is not None
         if DeepEPLLAll2AllManager._mask is None:
@@ -359,6 +459,7 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         return DeepEPLLAll2AllManager._mask
 
     def query_fault(self) -> torch.Tensor:
+        # 将当前活跃掩码与上次恢复基线 _last_mask 逐元素比对，只要任意位置发生变化即返回 True 触发上层容错处理。
         current = self.query_active_mask()
         if DeepEPLLAll2AllManager._last_mask is None:
             DeepEPLLAll2AllManager._last_mask = torch.zeros_like(current)
@@ -366,6 +467,7 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         return has_fault
 
     def clean_buffers(self) -> None:
+        # 故障恢复清理：将本地 RDMA 接收缓冲区整片清零（消除超时中断留下的半截脏数据），清空底层故障计数掩码并重置 _last_mask 基线。
         buf = DeepEPLLAll2AllManager._buffer
         if buf is None:
             return
@@ -376,6 +478,8 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         DeepEPLLAll2AllManager._last_mask = None
 
 
+# 进程级持久化的 NIXL EP 缓冲区状态封装：在弹性扩缩容过程中，外层 NixlEPAll2AllManager 实例会随新旧 EP 组反复重建，
+# 但底层的 RDMA 内存池按最大扩容上限一次性预分配并长期存活于此结构中，靠 connected_ep_size 和 active_ep_size 追踪动态连接状态。
 @dataclass
 class _NixlEPBufferState:
     buffer: Any
@@ -390,12 +494,15 @@ class NixlEPAll2AllManager(All2AllManagerBase):
     This backend supports elastic EP with dynamic rank connection/disconnection.
     """
 
+    # 基于 NIXL EP RDMA 核函数的通信管理器（backend="nixl_ep"），专为支持在线弹性扩缩容（Elastic EP）与容错隔离设计。
+    # 类属性 _buffer 跨多个 Manager 实例持久复用同一个底层 RDMA Buffer，避免每次扩缩容重新分配和注册大块网卡锁定内存。
     _buffer: _NixlEPBufferState | None = None
     _lock = threading.RLock()
     _mask: torch.Tensor | None = None
     _last_mask: torch.Tensor | None = None
 
     def __init__(self, cpu_group, tcp_store_group=None):
+        # 初始化 NIXL EP 管理器并无条件开启容错标志；若上层未传入无状态 tcp_store_group，则从 cpu_group 底层 Store 包装出一个带前缀的隔离 Store。
         if tcp_store_group is None:
             tcp_store_group = StatelessProcessGroup(
                 rank=cpu_group.rank(),
@@ -416,6 +523,9 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         token_hidden_size: int,
         num_experts_per_rank: int,
     ) -> None:
+        # 首次调用 get_handle 时执行一次性物理缓冲区分配：
+        # 若开启了弹性 EP，直接按未来允许扩容到的最大 DP 规模（elastic_ep_max_dp_size）计算 max_num_ep_ranks 预留充足的 RDMA 空间，
+        # 但初始阶段仅对当前实际在线的 [0 .. self.world_size - 1] 节点建立 RDMA 连接并激活。
         from nixl_ep import Buffer  # type: ignore[import-not-found]
 
         parallel_config = get_current_vllm_config().parallel_config
@@ -455,6 +565,8 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         )
 
     def _connect_to_ep_size(self, ep_size: int, *, make_active: bool) -> None:
+        # 增量建立从 connected_ep_size 到 ep_size 之间新增节点的底层 RDMA 连接。
+        # 当 make_active=False（预备扩容阶段）时，底层连接建立后保持掩码屏蔽，线上正在跑的旧组通信不会向新节点收发数据。
         assert NixlEPAll2AllManager._buffer is not None
         state = NixlEPAll2AllManager._buffer
         if ep_size <= state.connected_ep_size:
@@ -468,6 +580,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
             state.active_ep_size = ep_size
 
     def _disconnect_to_ep_size(self, ep_size: int) -> None:
+        # 缩容时断开编号在 [ep_size .. connected_ep_size - 1] 区间内的待下线节点连接，并同步收窄 connected_ep_size 与 active_ep_size。
         assert NixlEPAll2AllManager._buffer is not None
         state = NixlEPAll2AllManager._buffer
         if ep_size >= state.connected_ep_size:
@@ -480,6 +593,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         state.active_ep_size = min(state.active_ep_size, ep_size)
 
     def _unmask_connected_ranks(self, target_ep_size: int) -> None:
+        # 将此前已建连但处于屏蔽状态的新扩容节点掩码逐个清为 False（解除屏蔽），同步设备流后正式将其纳入活跃通信集合。
         assert NixlEPAll2AllManager._buffer is not None
         state = NixlEPAll2AllManager._buffer
         state.buffer.set_tcp_store_group(self.tcp_store_group.store)
@@ -493,6 +607,8 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         state.active_ep_size = target_ep_size
 
     def _stage_ep_size(self) -> None:
+        # 扩缩容第一阶段内部逻辑：扩容时提前与新增 standby 节点建连但保持屏蔽（make_active=False）；
+        # 缩容时在此阶段绝不能提前断连，否则会打断线上旧组尚未跑完的推理步，留到 commit_ep_size 再断。
         assert NixlEPAll2AllManager._buffer is not None
         state = NixlEPAll2AllManager._buffer
         target_ep_size = self.world_size
@@ -508,6 +624,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
 
     def commit_ep_size(self) -> None:
         """Commit the staged EP size to the active communication set."""
+        # 扩缩容第二阶段提交：若为缩容则正式断开多余节点，若尚未建连则直接建连并激活，最后解除所有目标节点的掩码完成切换。
         with NixlEPAll2AllManager._lock:
             assert NixlEPAll2AllManager._buffer is not None
             state = NixlEPAll2AllManager._buffer
@@ -522,6 +639,8 @@ class NixlEPAll2AllManager(All2AllManagerBase):
 
     @contextmanager
     def mask_remote_ranks(self) -> Iterator[None]:
+        # 在进入上下文前将除自身以外的所有远端节点掩码置为 True（屏蔽远端收发），退出时在 finally 中恢复为 False。
+        # 供 elastic_execute 在本地单卡独立执行 dummy_run 扩容工作区和重录 CUDA Graph 时隔离远端网络副作用。
         peers = [rank for rank in range(self.world_size) if rank != self.rank]
         assert NixlEPAll2AllManager._buffer is not None
         buffer = NixlEPAll2AllManager._buffer.buffer
@@ -571,6 +690,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
     def destroy(self):
         # NOTE(yongji): NIXLEPAll2AllManager instance is recreated during
         # scale-up/down, so we cannot destroy the persistent buffer here.
+        # 扩缩容切换销毁旧 EP 组时，不能销毁仍被新组继续复用的全局 _buffer，只需解绑旧组即将失效的 TCPStore 引用即可。
         assert NixlEPAll2AllManager._buffer is not None
         buffer = NixlEPAll2AllManager._buffer.buffer
         buffer.set_tcp_store_group(None)
@@ -580,6 +700,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         return 0
 
     def query_active_mask(self) -> torch.Tensor:
+        # 查询完整预分配容量下的设备掩码缓冲区，并切片返回当前实际已激活范围 [:active_ep_size] 内的节点状态。
         state = NixlEPAll2AllManager._buffer
         assert state is not None
         if NixlEPAll2AllManager._mask is None:
@@ -592,6 +713,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
     def query_fault(self) -> torch.Tensor:
         current = self.query_active_mask()
         last = NixlEPAll2AllManager._last_mask
+        # 若刚经历过扩缩容导致 active_ep_size 变化（last.shape != current.shape），自动按新长度重建全零正常基线。
         if last is None or last.shape != current.shape:
             NixlEPAll2AllManager._last_mask = torch.zeros_like(current)
             last = NixlEPAll2AllManager._last_mask
@@ -616,6 +738,8 @@ class FlashInferNVLinkTwoSidedManager(All2AllManagerBase):
     All2All communication based on flashinfer all2allv/two-sided NVLink kernels.
     """
 
+    # 基于 FlashInfer（源自 TRT-LLM MnnvlMoe）双边 NVLink / MNNVL 核函数的 All-to-All 管理器。
+    # 构造时仅记录组信息，真正的 512MB 大页对称 Fabric 工作区延迟到算子首次调用 ensure_alltoall_workspace_initialized 时分配。
     # This type lint could be removed after all of the work in
     # https://github.com/vllm-project/vllm/issues/26533 done.
     rank: int
@@ -641,6 +765,7 @@ class FlashInferNVLinkTwoSidedManager(All2AllManagerBase):
         gpus_per_node: int,
     ):
         """Initialize workspace"""
+        # 通过 CustomCommunicator 包装 EP 组的 cpu_group 交换 MNNVL 多节点 NVLink 句柄，分配数据工作区与路由准备区。
         if self.initialized:
             return
 
@@ -725,6 +850,7 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
     used by flashinfer_nvlink_two_sided.
     """
 
+    # 基于 FlashInfer 单边 NVLink 核函数（MoeAlltoAll）的通信管理器，支持异构层工作区自动向上扩容以及进程快照卸载/恢复。
     rank: int
     world_size: int
 
@@ -758,6 +884,8 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
         x_sf_bytes_per_token: int,
     ):
         """Initialize (or grow) the MoeAlltoAll workspace."""
+        # 由 FlashInferNVLinkOneSidedPrepareAndFinalize.__init__ 在构建每个 MoE 层时调用，初始化或按需扩容共享的 MoeAlltoAll 工作区。
+        # 先把单 token 分发载荷（激活字节 + 缩放因子字节 + int32 topk_ids + float32 topk_weights）与合并载荷（BF16 激活）传入计算所需总工作区字节数。
         total_dispatch_payload_size_per_token = (
             x_bytes_per_token
             + x_sf_bytes_per_token
@@ -780,6 +908,8 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
         # or silently corrupt routing. All ranks see the same MoE layers in
         # the same order with identical shapes, so the skip / rebuild
         # branches are taken consistently across ranks.
+        # 若此前层已经初始化过：校验 top_k 和 num_experts 跨层严格一致；若当前层所需字节数和 token 上限均未超过已分配大小，则直接复用返回，
+        # 否则销毁旧工作区并取两者的最大值重新集体分配对称 MNNVL 显存（例如主模型为 NVFP4 而 MTP 预测头为精度更高更宽的 BF16 层时触发扩容）。
         if self.initialized:
             assert top_k == self.top_k, (
                 "FlashInfer one-sided MoeAlltoAll does not support "
@@ -837,6 +967,7 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
 
         # Release cached allocator blocks before FlashInfer reserves the
         # symmetric MNNVL fabric workspace.
+        # 在向驱动申请大块连续的对称 MNNVL 物理显存前，先清空 PyTorch 缓存分配器的空闲块以降低物理显存不足风险。
         torch.accelerator.empty_cache()
 
         self.moe_alltoall = MoeAlltoAll(
@@ -865,6 +996,8 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
         # Scope barrier to the EP group: with PP, different EP groups can
         # rebuild a different number of times if their MoE layers have
         # different shape sequences, so a world-level barrier would deadlock.
+        # 必须在当前 EP 组范围（self.cpu_group）内做同步屏障而非全局 WORLD 屏障：因为开启 PP 时不同 Stage 含有的异构 MoE 层可能不同，
+        # 重建工作区的次数不一致，使用全局屏障会导致不需要重建的 Stage 卡死。
         dist.barrier(group=self.cpu_group)
 
     def combine_into(
@@ -874,6 +1007,7 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
         output: torch.Tensor,
     ) -> None:
         """Combine into ``output``, with a fallback for older FlashInfer."""
+        # 执行单边 NVLink 合并并将结果写入预分配的 output 张量；兼容尚未支持直接传入 output 参数的旧版 FlashInfer。
         assert self.moe_alltoall is not None
         if self._combine_supports_output:
             self.moe_alltoall.combine(
@@ -906,11 +1040,13 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
                 self.initialized = False
 
     def checkpoint_prepare(self) -> None:
+        # 进程快照导出前释放 MoeAlltoAll 内部的跨进程 MNNVL 映射句柄。
         if self.initialized:
             assert self.moe_alltoall is not None
             self.moe_alltoall.checkpoint_prepare()
 
     def checkpoint_restore(self) -> None:
+        # 进程快照恢复后通过 EP 组控制面重新交换并绑定 MNNVL 共享工作区映射。
         if self.initialized:
             assert self.moe_alltoall is not None
             from vllm.distributed.device_communicators.mnnvl_compat import (
@@ -921,6 +1057,7 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
 
 
 class MoriAll2AllManager(All2AllManagerBase):
+    # 面向 AMD ROCm 平台（MI300X gfx942 / MI350 gfx950）的 MoRI SHMEM 通信管理器，支持高吞吐与低延迟两种跨机核函数。
     def __init__(self, cpu_group, all2all_backend: str):
         assert has_mori(), (
             "MoRI kernels not found. Please follow https://github.com/ROCm/mori/blob/main/README.md"
@@ -936,6 +1073,7 @@ class MoriAll2AllManager(All2AllManagerBase):
         self._all2all_backend = all2all_backend
         self.handle_cache = Cache()
 
+        # 将本 EP 组的 cpu_group 以名字 "mori" 注册到 PyTorch c10d 全局表，供 MoRI C++ SHMEM 运行时按组名完成对称内存集体握手。
         torch._C._distributed_c10d._register_process_group("mori", cpu_group)
         mori.shmem.shmem_torch_process_group_init("mori")
 
@@ -952,6 +1090,7 @@ class MoriAll2AllManager(All2AllManagerBase):
         num_local_experts: int,
         num_experts_per_token: int,
     ):
+        # 根据单机/跨机拓扑（self.internode）与 AMD GPU 架构型号（gfx942 vs gfx950），选择对应的 MoRI 核函数类型及线程块/RDMA 块配比。
         import mori  # type: ignore[import-not-found]
 
         from vllm.platforms.rocm import on_gfx942, on_gfx950
@@ -1028,6 +1167,8 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
     Uses NCCL Gin backend with analytical SM calculation.
     """
 
+    # 基于 DeepEP v2 统一 ElasticBuffer 与 NCCL GIN（GPU-Initiated Networking）后端的管理器（backend="deepep_v2"）。
+    # 依赖 NCCL >= 2.30.4 的设备端直发网络能力，可根据专家总数和 top-k 解析计算出理论所需的通信 SM 上限。
     def __init__(self, cpu_group, tcp_store_group=None, device_group=None):
         assert has_deep_ep_v2(), (
             "DeepEP v2 (ElasticBuffer) not available. Requires DeepEP >= 2.0 "
@@ -1046,6 +1187,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         num_topk: int,
         use_fp8_dispatch: bool,
     ) -> dict:
+        # 优先使用绑定了 NCCL 通信器的 _device_group 供 DeepEP v2 提取底层 ncclComm_t。
         return dict(
             group=self._device_group
             if self._device_group is not None
@@ -1061,6 +1203,9 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         )
 
     def _check_gin_support(self, group) -> None:
+        # 校验底层 NCCL 通信器是否支持 GPU 直发网络（GIN，通常需要具备 IBGDA 支持的 InfiniBand 网卡与驱动）。
+        # 由于 PyTorch ProcessGroupNCCL 默认在首次通信时才懒创建底层 ncclComm_t，这里必须先做一次 1 元素 all_reduce 触发初始化，
+        # 否则直接调 ncclCommQueryProperties 会因通信器指针为空而误判为不支持。
         from vllm.utils.nccl import query_nccl_gin_type
 
         # ProcessGroupNCCL creates communicators lazily. Initialize this exact
@@ -1084,6 +1229,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             )
 
     def get_handle(self, kwargs):
+        # 校验一次 GIN 支持后创建或复用 deep_ep.ElasticBuffer，并调用 get_theoretical_num_sms 记录通信所需 SM 数供 DBO 查询。
         import deep_ep  # type: ignore[import-not-found]
 
         num_experts = kwargs.pop("num_experts", 256)

@@ -70,6 +70,11 @@ bool _is_weak_contiguous(torch::stable::Tensor& t) {
 void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                 torch::stable::Tensor& out, fptr_t _reg_buffer,
                 int64_t reg_buffer_sz_bytes) {
+  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（C++ Torch Custom Op 入口与 Eager/Graph 缓冲区路由）
+  // 明确结论：由 `CustomAllreduce.all_reduce()` 调用，根据 `_reg_buffer` 是否为 0 自动切换“Eager 拷贝中转”与“CUDA Graph 原地零拷贝直读”：
+  //   - 当 `_reg_buffer != 0`（Eager 模式）：校验 `input_size <= reg_buffer_sz_bytes` 后，在当前计算流 `stream` 上发一条异步 D2D `cudaMemcpyAsync`
+  //     把未注册的 `inp` 拷入构造期已跨进程映射好 IPC 的 `_reg_buffer`，再把 `_reg_buffer` 传给下方 `fa->allreduce`；
+  //   - 当 `_reg_buffer == 0`（CUDA Graph Capture 模式）：跳过 `cudaMemcpyAsync`，直接把 `inp.mutable_data_ptr()` 原址传给 `fa->allreduce`！
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   const torch::stable::accelerator::DeviceGuard device_guard(
       inp.get_device_index());
@@ -156,6 +161,14 @@ void register_graph_buffers(fptr_t _fa,
 
 std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
     int64_t size) {
+  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（CUDA IPC 物理显存分配与 64B 跨进程句柄导出）
+  // 硬件/OS 驱动层交互全流程：
+  //   1) 临时将当前线程的 Stream Capture 模式切换为 `cudaStreamCaptureModeRelaxed`，防止外部正处于捕图状态时拒绝调用 `cudaMalloc`；
+  //   2) CUDA 上调 `cudaMalloc` 向 `nvidia.ko` 申请独立物理 HBM 段；ROCm 上必须调 `hipExtMallocWithFlags(..., hipDeviceMallocUncached)` 分配绕过二级缓存的
+  //      细粒度一致性（Fine-grained Uncached）显存，否则 MI200/MI300 上跨卡自旋轮询 `Signal` 标志位会一直命中陈旧的本地 L2 Cache 死循环卡死！
+  //   3) 清零同步后调 `cudaIpcGetMemHandle` 生成 64 字节 `cudaIpcMemHandle_t` 放入 CPU `ByteTensor` 返回 Python 经 Gloo 广播；
+  //   4) 对端进程收到这 64 字节后调下方 `open_mem_handle -> cudaIpcOpenMemHandle(..., cudaIpcMemLazyEnablePeerAccess)`：
+  //      内核驱动在调用方 GPU 的 MMU 页表中直接插入指向源 GPU HBM 物理页的 NVLink / PCIe BAR1 P2P 页表项（PTE），返回本卡可直接解引用的设备虚拟地址 `ipc_ptr`！
   int device_index;
   STD_CUDA_CHECK(cudaGetDevice(&device_index));
   const torch::stable::accelerator::DeviceGuard device_guard(device_index);

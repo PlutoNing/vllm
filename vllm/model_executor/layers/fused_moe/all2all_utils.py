@@ -105,13 +105,30 @@ if current_platform.is_cuda_alike():
         )
 
 
+""" 
+逻辑上已经形成了这样的对象关系：
+standby_ep_group
+    # GroupCoordinator 对象
+    │
+    └── device_communicator
+          # CudaCommunicator 对象
+          │
+          └── all2all_manager
+                # NixlEPAll2AllManager 对象
+函数就是沿着这个对象关系向下查找。
+"""
 def get_ep_all2all_manager(
     ep_group: GroupCoordinator | None = None,
 ) -> Any:
+    # 获取专家并行组（默认全局 _EP，也可传入弹性扩容的 standby_ep_group）内部挂载的 All2AllManagerBase 实例。
+    # 供 MoE 层构建 PrepareAndFinalize 组件、Worker 异步容错轮询以及弹性扩缩容执行器统一获取当前活跃的 All2All 管理器。
+    # 没有指定通信组，就获取当前线上 EP 组
     if ep_group is None:
         ep_group = get_ep_group()
+    # 取出该组对应的设备通信器
     device_communicator = ep_group.device_communicator
     assert device_communicator is not None
+    # 取出 MoE 专用通信管理器
     all2all_manager = device_communicator.all2all_manager
     assert all2all_manager is not None
     return all2all_manager
@@ -159,6 +176,53 @@ def maybe_roundup_layer_hidden_size(
     return hidden_size
 
 
+""" 
+“工厂函数”，作用是：根据当前 MoE 的并行配置，创建负责跨 GPU 分发和回收数据的通信组件。
+MoE 计算大致分三步：
+Prepare / Dispatch：根据路由结果，把每个 Token 发到对应 Expert 所在的 GPU。
+Expert 计算：各 GPU 上的 Expert 处理收到的 Token。
+Finalize / Combine：把计算结果发回原 GPU，并按原 Token 顺序合并。
+这个函数会根据配置选择不同实现：
+
+没有启用专用 All-to-All 通信内核
+如果不允许新接口，直接返回 None。
+否则可能使用普通、兼容性更好的 Naive/AG-RS 实现。
+启用了专用通信内核
+根据硬件和配置，选择 DeepEP、MoRI、FlashInfer、NixlEP 等高性能实现。
+从 all2all_manager 获取可跨层复用的底层通信资源。
+最终返回对应的 FusedMoEPrepareAndFinalize 对象。
+一句话概括：
+它是 MoE 层的“跨卡物流方案选择器”，决定 Token 怎么发送到其他 GPU 的 Expert，以及计算完成后怎么收回来。
+====================================================================================
+一般在模型加载/初始化每个 MoE 层时调用一次，不是每生成一个 Token 都调用。
+
+调用关系大致是：
+
+
+Transformer Block
+  └─ MoE/MLP 层初始化
+      └─ 选择专家计算后端
+          └─ maybe_make_prepare_finalize()
+              └─ 创建 PrepareAndFinalize
+它主要是“选择并组装执行方案”：
+
+选择 DeepEP、FlashInfer、MoRI 或普通 AG/RS 等通信实现
+获取或初始化通信 buffer/handle
+创建 PrepareAndFinalize 对象
+交给 FusedMoEKernel 保存
+它不会在此时真正发送 Token。真正的通信发生在每次 MoE 层前向计算中：
+
+
+Router 计算 Top-K Expert
+        ↓
+prepare：把 Token 分发到 Expert 所在 GPU
+        ↓
+专家 GEMM 计算
+        ↓
+finalize：把结果收回并按原 Token 合并
+不过它也不只是保存配置：get_handle() 可能会初始化、注册或复用底层通信缓冲区，但不会执行本轮 Token 的 All-to-All。
+
+"""
 def maybe_make_prepare_finalize(
     moe: FusedMoEConfig,
     quant_config: FusedMoEQuantConfig | None,
@@ -167,6 +231,11 @@ def maybe_make_prepare_finalize(
     use_monolithic: bool = False,
     all2all_manager: Any | None = None,
 ) -> FusedMoEPrepareAndFinalize | None:
+    # 为单个 FusedMoE 层构造匹配的跨卡分发与合并算子组件（PrepareAndFinalize），是模型算子层对接 All2AllManagerBase 的核心工厂函数。
+    # 根据 MoE 并行配置分流：
+    #   - 若未启用专用 All2All 核函数（或显式选了 ag_rs），且存在多卡 DP，回退到基于 AgRsAll2AllManager.dispatch/combine 的 Naive 实现；
+    #   - 若启用了专用硬件核函数（DeepEP HT/LL/v2、MoRI、FlashInfer NVLink、NixlEP），调用 all2all_manager.get_handle(all_to_all_args)
+    #     取出跨层缓存共享的底层 C++/RDMA 通信缓冲区句柄，注入对应的 PrepareAndFinalize 实例中供前向计算直接驱动硬件收发。
     if not moe.moe_parallel_config.use_all2all_kernels:
         if not allow_new_interface:
             return None
@@ -202,6 +271,8 @@ def maybe_make_prepare_finalize(
 
     prepare_finalize: FusedMoEPrepareAndFinalize | None = None
 
+    # 各硬件后端分支：将本层的最大 token 数、hidden_dim、专家数等拼成字典传入 all2all_manager.get_handle()，
+    # 同构 MoE 层在 Manager 内部命中 Cache 弱值字典复用同一份通信缓冲区，异构层则按各自形状分配独立缓冲区（或如 FlashInfer One-Sided 原地向上扩容）。
     if moe.use_deepep_ht_kernels:
         assert moe.dp_size == all2all_manager.dp_world_size
 

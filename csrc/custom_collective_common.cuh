@@ -56,6 +56,14 @@ using FlagType = uint32_t;
 // waiting for counter. We use alternating counter array to avoid this
 // possibility.
 struct Signal {
+  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（`Signal` 128B GPU L2 缓存行对齐与双缓冲计数器防超车账本）
+  // 硬件微架构解析：
+  //   1) 为什么三个数组都强制 `alignas(128)`？因为 NVIDIA/AMD GPU 的 L2 Cache Sector / Cache Line 粒度是 128 字节！
+  //      强制 128B 对齐确保 `start`、`end` 与本卡私有推进计数 `_flag` 绝不共处同一条 L2 缓存行，彻底杜绝跨 NVLink 原子写引发的缓存行乒乓失效（False Sharing）；
+  //   2) 为什么必须拆成 `start[36][16]` 和 `end[36][16]` 两套独立矩阵，而不能只用一套计数器？
+  //      代入快慢卡对比场景算账：假设 GPU 0 跑得极快，已经跑完第 k 次 AllReduce 的 `end` 栅栏、甚至立刻冲进了第 k+1 次 AllReduce 的 `start` 栅栏，
+  //      往对端 GPU 1 的槽位写入了 `counter + 1`；此时如果只有一套数组，跑得慢、还卡在第 k 次栅栏自旋等待 `== counter` 的 GPU 1 读到的瞬间变成了 `counter + 1 != counter`，
+  //      GPU 1 就会永远错过相等条件陷入死循环！拆成 `start` 与 `end` 两块物理隔离矩阵后，相邻两次栅栏读写不同地址，哪怕快卡领先半圈也绝不会踩坏慢卡正在轮询的字！
   alignas(128) FlagType start[kMaxBlocks][kMaxCustomCollectiveRanks];
   alignas(128) FlagType end[kMaxBlocks][kMaxCustomCollectiveRanks];
   alignas(128) FlagType _flag[kMaxBlocks];  // incremental flags for each rank
@@ -160,6 +168,12 @@ DINLINE O downcast(array_t<float, O::size> val) {
 #if !defined(USE_ROCM)
 
 static DINLINE void st_flag_release(FlagType* flag_addr, FlagType flag) {
+  // [CUDA-COMM-DEEPDIVE: STEP16-CUSTOM-AR-CPP-CUDA-KERNEL-INTERNALS]（PTX 系统级内存序穿透 L1/L2 Cache vs CPU 睡眠对比）
+  // 硬件内存序解析：在 Volta (`__CUDA_ARCH__ >= 700`) 及更新架构上，必须带 `.sys`（System Scope，覆盖跨 NVLink/PCIe 的所有其他 GPU 与 CPU）：
+  //   - `st.release.sys.global.u32`：保证当前 GPU Block 在此之前写往共享 `tmp_buf` 的所有归约结果全部排空对全系统可见后，对端卡才能看到 `flag` 更新；
+  //   - `ld.acquire.sys.global.u32`：保证当前 GPU 读到对端写来的 `flag` 后，后续读取对端 HBM 数据时强制失效本地陈旧 L1 Cache，拿到最新值！
+  //   - 忙轮询 vs 阻塞睡眠对比：`barrier_at_start`/`barrier_at_end` 中的 `while (ld_flag != flag);` 在 GPU SM 寄存器上做百纳秒级死循环自旋（无任何 OS 内核调度介入，跨 NVLink 往返仅 ~1us），
+  //     这也是为什么 Grid 上限死锁在 `kMaxBlocks = 36`（远小于 H100 的 132 个 SM）——既防止所有块无法同时驻留 SM 引发栅栏死锁，又避免过多 SM 并发轰击 NVLink 总线造成拥塞！
   #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   asm volatile("st.release.sys.global.u32 [%1], %0;" ::"r"(flag),
                "l"(flag_addr));

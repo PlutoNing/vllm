@@ -635,6 +635,10 @@ class CudaPlatformBase(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        # [CUDA-COMM-DEEPDIVE: STEP01-PLATFORM-COMM-DISPATCH]（CUDA 分支）
+        # 明确结论：在所有 NVIDIA GPU（PCIe / NVLink / NVSwitch / 多机 MNNVL）上，100% 返回 `CudaCommunicator` 全限定类名字符串。
+        # 之所以返回字符串而非直接 `import CudaCommunicator`，是为了打破 `platforms -> distributed -> platforms` 的循环导入死结，
+        # 交由 `GroupCoordinator.__init__` 在真正需要建组时按需反射加载。
         return (
             "vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator"  # noqa
         )
@@ -645,6 +649,9 @@ class CudaPlatformBase(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
+        # 明确结论：NVIDIA 平台无条件返回 `True`，允许 Worker 启动时默认保持 `parallel_state._ENABLE_CUSTOM_ALL_REDUCE = True`
+        # （除非用户显式传 `--disable-custom-all-reduce`）；至于具体拓扑（如 >2 卡纯 PCIe）能不能跑通，延后到
+        # `CustomAllreduce.__init__` 中结合 NVLink 拓扑和双子进程 CUDA IPC P2P 实测再做精细门禁过滤（见 `STEP11`）。
         return True
 
     @classmethod

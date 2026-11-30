@@ -190,12 +190,12 @@ def init_attn_backend(
     active_layer_names: set[str] | None = None,
     draft_layer_names: set[str] | None = None,
 ) -> tuple[list[list[AttentionGroup]], AttentionCGSupportInfo, list[int]]:
-    """【Model Runner V2 架构下的 Attention 后端与 MetadataBuilder 初始化入口】
-    与 V1 `GPUModelRunner.initialize_kv_cache` 职责对应，分三阶段完成：
-      - Phase 1: 遍历每个 `KVCacheGroup`，按 `(backend.full_cls_name(), spec, num_heads_q)` 聚合生成 `AttentionGroup`。
-      - Phase 2: 调用 `prepare_kernel_block_sizes` 协商每个组的底层算子块大小。
-      - Phase 3: 调用 `group.create_metadata_builders` 实例化各组的 `AttentionMetadataBuilder`（并共享 Workspace 缓冲区），
-                 最后通过 `get_attn_cg_support` 计算全模型最低的 CUDA Graph 支持等级。
+    """按已选 attention backend 建组，并初始化页表几何与元数据构建器。
+
+    每层 Attention 在模型构造时已选择 backend；这里按 backend、KV spec 和
+    本 rank Q-head 数聚合，使共享元数据的层只构建一次。随后为每个 KV group
+    选择所有 backend 都接受的 kernel block size，并创建 metadata builder。
+    ROCm Qwen2 具体落到 ROCM_ATTN、AITER 等哪条路径由前面的平台选择决定。
     """
     # Phase 1: discover attention groups for each kv cache group.
     attn_groups: list[list[AttentionGroup]] = []
@@ -344,6 +344,12 @@ def init_kv_cache(
     *,
     block_tables: "BlockTables | None" = None,
 ) -> dict[str, Any]:
+    """分配 KV backing、处理共享层，并把视图绑定到模型 Attention。
+
+    GPUModelRunner 在 backend/kernel block size 确定后调用。普通 Qwen2 走
+    ``allocate_kv_cache``；HiSparse 有专用分配路径。返回字典既供 runner
+    保存，也供 connector 注册实际存储。绑定完成后每层前向可直接原地读写。
+    """
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         if vllm_config.attention_config.hisparse_config is not None:
@@ -388,6 +394,12 @@ def init_kv_cache(
 def build_slot_mappings_by_layer(
     slot_mappings: torch.Tensor, kv_cache_config: KVCacheConfig
 ) -> dict[str, torch.Tensor]:
+    """把按 KV group 生成的写槽映射共享给该 group 内的所有层。
+
+    Qwen2 所有 decoder 层共用一张块表，因此每层都引用同一个 slot mapping
+    Tensor；各层写入的是自己的 KV cache view，但物理页号/页内偏移一致。
+    这里只建立 Python 映射，不复制设备 Tensor。
+    """
     slot_mappings_by_layer: dict[str, torch.Tensor] = {}
     kv_cache_groups = kv_cache_config.kv_cache_groups
     for slot_mapping, kv_cache_group in zip(slot_mappings, kv_cache_groups):
@@ -422,6 +434,13 @@ def build_attn_metadata(
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
 ) -> dict[str, Any]:
+    """把通用 batch 页表/长度信息转换成各 backend 的 attention metadata。
+
+    每个 KV group 先获得自己的紧凑 block table 和 slot mapping，再封装成
+    CommonAttentionMetadata 交给该组 builder。一个 AttentionGroup 内的层
+    共享 builder 返回对象。ROCm backend 后续从这里取得读历史 KV 的页表和
+    写新 KV 的 slot mapping；函数不读写实际 KV 内容。
+    """
     seq_lens = seq_lens[:num_reqs]
     if dcp_local_seq_lens is not None:
         dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]

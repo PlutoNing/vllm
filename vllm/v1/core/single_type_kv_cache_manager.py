@@ -49,15 +49,12 @@ logger = init_logger(__name__)
 
 
 class SingleTypeKVCacheManager(ABC):
-    """
-    【单类型 KV Cache 页表规则管理器】
-    在 V0 中，滑动窗口、Mamba、Cross-Attention 硬塞在同一个 BlockManager 分支判断里；
-    v0.30 将每种注意力机制的“块何时分配、滑出窗口如何置空 (`null_block`)、前缀如何命中”抽成独立子类：
-      - `FullAttentionManager`   : 标准因果注意力，所有历史块一直保留到请求结束。
-      - `SlidingWindowManager`   : 滑出窗口的历史老块自动释放（`ref_cnt -= 1`），原页表位置替换为 `null_block(0)` 占位。
-      - `MambaManager`           : 管理线性注意力/SSM 递推状态槽位及 `align` 模式边界快照检查点。
-    An abstract base class for a manager that handle the kv cache management
-    logic of one specific type of attention layer.
+    """一种 KVCacheSpec 对应的请求页表与缓存规则。
+
+    每个实例管理一个 group 的 ``request_id -> [KVCacheBlock]`` 映射，但块号
+    来自 coordinator 共享的 BlockPool。子类决定前缀如何命中、哪些历史块
+    可释放以及一段 token 需要多少块。普通 Qwen2 使用
+    FullAttentionManager：所有历史 KV 一直保留到请求结束。
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
@@ -87,39 +84,39 @@ class SingleTypeKVCacheManager(ABC):
         needs_kv_cache_zeroing: bool = False,
         max_admission_blocks_per_request: int | None = None,
     ) -> None:
-        """
-        Initializes the SingleTypeKVCacheManager.
+        """绑定本 group 的块几何、共享池和请求级账本。
+
+        coordinator 构造时调用一次，此时尚无请求。``req_to_blocks`` 是控制面
+        页表真值，``num_cached_block`` 是已发布到 prefix hash 表的连续块数。
+        这些结构由 EngineCore 调度线程串行修改；GPU 在途访问的生命周期由
+        Scheduler 栅栏管理，不在这里加锁。
+
         Args:
-            kv_cache_spec: The kv_cache_spec for this manager.
-            block_pool: The block pool.
-            kv_cache_group_id: The id of the kv cache group of this manager.
-            scheduler_block_size: The scheduling granularity (LCM of all group
-                block sizes); a multiple of this manager's ``block_size``.
-            needs_kv_cache_zeroing: Whether worker-side KV cache zeroing needs
-                newly allocated block IDs from this manager.
-            max_admission_blocks_per_request: Recycling-aware per-request
-                block cap used by `get_num_blocks_to_allocate`. Only set for
-                spec types that recycle blocks across chunks (SWA,
-                chunked-local); `None` (the default) means no cap, which is
-                correct for full-attention-style specs that hold every
-                block until the request finishes.
+            kv_cache_spec: 本 group 的块大小、布局和注意力语义。
+            block_pool: 所有 group 共享的控制面块池。
+            kv_cache_group_id: 参与 hash key 的稳定 group 编号。
+            scheduler_block_size: 所有 group 的公共调度粒度。
+            needs_kv_cache_zeroing: 新块是否需要通知 worker 先清零。
+            max_admission_blocks_per_request: 可回收布局的完整请求准入上限；
+                FullAttention 为 None，因为它必须保留全部历史块。
         """
         self.scheduler_block_size = scheduler_block_size
-        # Hybrid fine-grained lookup may lower this after all participating
-        # managers have been validated by the coordinator.
+        # 混合细粒度命中在 coordinator 验证所有组兼容后可下调该值；单组
+        # Qwen2 保持等于实际 block_size。
         self.cache_hit_alignment_tokens = scheduler_block_size
-        # The block size for this manager; used for actual block allocation.
         self.block_size = kv_cache_spec.block_size
         self.dcp_world_size = dcp_world_size
         self.pcp_world_size = pcp_world_size
+        # DCP 把一个逻辑页的 token 范围分散到多个 rank，控制面有效块跨度
+        # 随 world size 扩大；普通单卡 9070 XT 的 dcp_world_size 为 1。
         if dcp_world_size > 1:
             self.block_size *= dcp_world_size
         self.kv_cache_spec = kv_cache_spec
         self.block_pool = block_pool
         self.enable_caching = enable_caching
         self._max_admission_blocks_per_request = max_admission_blocks_per_request
-        # Record newly allocated block ids only when worker-side zeroing will
-        # consume them and this manager holds a spec type that gets zeroed.
+        # 仅注意力页且后端声明需要清零时记录新块；环形 buffer 会自行覆盖，
+        # 无需把其块号送往 worker 清零。
         self._record_new_block_ids = (
             needs_kv_cache_zeroing
             and isinstance(kv_cache_spec, AttentionSpec)
@@ -127,15 +124,12 @@ class SingleTypeKVCacheManager(ABC):
         )
         self.new_block_ids: list[int] = []
 
-        # Mapping from request ID to blocks to track the blocks allocated
-        # for each request, so that we can free the blocks when the request
-        # is finished.
+        # 列表下标就是逻辑 token 块下标；滑窗等子类释放旧块时放 null_block
+        # 占位，以保持后续下标不移动。
         self.req_to_blocks: defaultdict[str, list[KVCacheBlock]] = defaultdict(list)
 
-        # {req_id: The number of cached blocks for this given request}
-        # This is used to track the number of cached blocks for each request.
-        # This is only used to track the RUNNING requests, we do not track the
-        # data for preempted ones.
+        # 记录请求从头开始已有多少块完成哈希发布。free/preempt 时删除，
+        # 恢复请求会重新查 prefix cache，而不是沿用旧计数。
         self.num_cached_block: dict[str, int] = {}
 
         self.kv_cache_group_id = kv_cache_group_id
@@ -190,30 +184,28 @@ class SingleTypeKVCacheManager(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
     ) -> int:
-        """
-        Get the number of blocks needed to be allocated for the request.
+        """预测本 group 采用命中并补足槽位后会消耗多少 free queue 项。
+
+        这是 allocate_new_blocks 的容量检查镜像，不能修改状态。running 请求
+        已有页表，只需计算目标块数减现有块数；新/恢复请求还要扣掉本地命中
+        与窗口已跳过区间。候选命中若 ``ref_cnt==0``，采用时也会从 free
+        queue 摘除，所以必须计入消耗，不能只算真正新建的块。
 
         Args:
-            request_id: The request ID.
-            num_tokens: The total number of tokens that need a slot (including
-                tokens that are already allocated).
-            new_computed_blocks: The new computed blocks just hitting the
-                prefix caching.
-            total_computed_tokens: Include both local and external computed
-                tokens.
-            num_local_computed_tokens: The number of local prefix-cache computed
-                tokens.
-            num_tokens_main_model: The number of tokens for the main model (aka target
-                model in spec decode). w/o spec decode, it is num_tokens;
-                with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `_max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            request_id: 用于查现有页表和 running 标记。
+            num_tokens: 本步后需要覆盖的累计槽位长度。
+            new_computed_blocks: 本 group 的本地命中候选。
+            total_computed_tokens: 本地加 connector 的已算前缀长度。
+            num_local_computed_tokens: 仅本地已算前缀长度。
+            num_tokens_main_model: 排除 lookahead 的主模型长度。
+            apply_admission_cap: 是否应用可回收布局的完整准入上限。
 
         Returns:
-            The number of blocks to allocate.
+            本 group 将从共享 free queue 移除的块数。
         """
 
+        # FullAttention 下就是 ceil(累计槽位 / block_size)。例如 33/16
+        # 向上取整为 3，尾块即使只写一个 token 也必须占一整页。
         num_required_blocks = cdiv(num_tokens, self.block_size)
         if apply_admission_cap and self._max_admission_blocks_per_request is not None:
             # Recycling-aware specs (SWA, chunked-local) cap the per-request
@@ -231,21 +223,20 @@ class SingleTypeKVCacheManager(ABC):
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
 
         if request_id in self.num_cached_block:
-            # Fast-path: a running request won't have any new prefix-cache hits.
+            # running 请求不在中途重新做 prefix lookup，候选应为空。推测解码
+            # 拒绝 token 后目标块数可能小于已预留块数，max(..., 0) 不回收尾页。
             assert len(new_computed_blocks) == 0
-            # NOTE: With speculative decoding, request's blocks may be allocated
-            # for draft tokens which are later rejected. In this case,
-            # num_required_blocks may be smaller than num_req_blocks.
             return max(num_required_blocks - num_req_blocks, 0)
 
+        # FullAttention 的 skipped=0；滑窗/Mamba 子类会把已不可达的整块前缀
+        # 从实际需求中扣除。
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
         # Number of whole blocks that are skipped by the attention window.
         # If nothing is skipped, this is 0.
         num_skipped_blocks = num_skipped_tokens // self.block_size
-        # We need blocks for the non-skipped suffix. If there are still
-        # local-computed blocks inside the window, they contribute to the
-        # required capacity; otherwise, skipped blocks dominate.
+        # 需求减去“已跳过”与“已有本地块”两者中覆盖更远者，得到真正需要
+        # 新建的尾块数。普通冷 Qwen2 两者均 0，因此等于 num_required_blocks。
         num_new_blocks = max(
             num_required_blocks - max(num_skipped_blocks, num_local_computed_blocks),
             0,
@@ -256,15 +247,14 @@ class SingleTypeKVCacheManager(ABC):
         # `req_to_blocks`, so only skip the remainder from `new_computed_blocks`.
         num_skipped_new_computed_blocks = max(0, num_skipped_blocks - num_req_blocks)
 
-        # If a computed block is an eviction candidate (in the free queue and
-        # ref_cnt == 0), it will be removed from the free queue when touched by
-        # the allocated request, so we must count it in the free-capacity check.
+        # ref_cnt==0 的命中块仍挂在 free queue，采用时 touch 会占掉一个“空闲”
+        # 名额；把它计入才能保证预测后不会在实际新分块时突然耗尽。
         num_evictable_blocks = self._get_num_evictable_blocks(
             new_computed_blocks[num_skipped_new_computed_blocks:]
         )
         if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
-            # Reserve the extra block that allocate_new_blocks pulls for the
-            # partial-hit CoW redirect.
+            # 命中停在物理块内部时，共享尾块不可继续原位写；预留一个私有
+            # CoW 目标页。单组 Qwen2 的 hash 粒度等于块大小，不会部分命中。
             num_new_blocks += 1
         return num_new_blocks + num_evictable_blocks
 
@@ -275,22 +265,21 @@ class SingleTypeKVCacheManager(ABC):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
     ) -> None:
-        """
-        Add the locally cached (prefix-hit) blocks to the request:
-        1. Touch the computed blocks (paired with adding them to `req_blocks`)
-           so their ref_cnt exactly tracks the referencing requests.
-        1.5. (Optional) For sliding window, skipped blocks are padded with nulls.
-        2. Add the remaining computed blocks.
+        """把 prefix lookup 候选正式变成请求持有的页表前缀。
+
+        只在新/恢复请求容量检查成功后调用，此前候选没有引用保护。先丢弃
+        已在注意力窗口外的候选，再 touch 剩余块使其不能被分配器驱逐，最后
+        按逻辑位置写入 req_to_blocks。普通 Qwen2 没有 skipped/null，命中
+        ``n`` 块后页表直接以这 ``n`` 块开头。
 
         Args:
-            request_id: The request ID.
-            new_computed_blocks: The new computed blocks just hitting the
-                prefix cache.
-            num_local_computed_tokens: The number of local computed tokens.
-            num_external_computed_tokens: The number of external computed tokens.
+            request_id: 首次在本 manager 建账的请求。
+            new_computed_blocks: 本 group 的连续命中候选。
+            num_local_computed_tokens: 本地有效前缀长度。
+            num_external_computed_tokens: 紧随其后的外部有效前缀长度。
         """
-        # The coordinator only calls this for first-time allocations (running
-        # requests are short-circuited there), so the request has no blocks yet.
+        # coordinator 已排除 running 请求，因此这里必须从空页表开始，避免
+        # 重复 touch 导致 ref_cnt 泄漏。
         req_blocks = self.req_to_blocks[request_id]
         assert len(req_blocks) == 0
         num_total_computed_tokens = (
@@ -303,7 +292,8 @@ class SingleTypeKVCacheManager(ABC):
             # num_skipped_blocks > len(new_computed_blocks).
             new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
 
-        # Touch the computed blocks to make sure they won't be evicted.
+        # touch 对 ref_cnt==0 的缓存块先从 free queue O(1) 摘除，再把每个块
+        # ref_cnt 加 1；仍被其他请求持有的共享块只增加计数。
         if self.enable_caching:
             self.block_pool.touch(new_computed_blocks)
         else:
@@ -311,13 +301,11 @@ class SingleTypeKVCacheManager(ABC):
                 "Computed blocks should be empty when prefix caching is disabled"
             )
 
-        # Skip blocks are padded with null blocks.
+        # null 占位保持“列表下标 == 逻辑块下标”，但 null 本身不维护 ref_cnt。
         req_blocks.extend([self._null_block] * num_skipped_blocks)
-        # Add the remaining computed blocks.
         req_blocks.extend(new_computed_blocks)
-        # All cached hits (including skipped nulls) are already cached; mark
-        # them so cache_blocks() will not try to re-cache blocks that already
-        # have a block_hash set.
+        # 命中块已经在 hash 表中，记录计数可让后续 cache_blocks 只处理新填满
+        # 的尾块，避免对已有 block_hash 再 set。
         self.num_cached_block[request_id] = len(req_blocks)
         if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
             # Record the partial tail for the CoW redirect in
@@ -370,19 +358,19 @@ class SingleTypeKVCacheManager(ABC):
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:
-        """
-        Allocate new blocks for the request to give it at least `num_tokens`
-        token slots.
+        """从共享池补足请求页表到 ``ceil(num_tokens / block_size)``。
+
+        KVCacheManager 已用 get_num_blocks_to_allocate 做过容量门禁。普通
+        Qwen2 没有 partial hit，直接从 BlockPool 取差额、追加到页表并返回
+        差量。若仍落在现有尾块内则返回空列表，worker 页表无需更新。
 
         Args:
-            request_id: The request ID.
-            num_tokens: The total number of tokens that need a slot (including
-                tokens that are already allocated).
-            num_tokens_main_model: The number of tokens for the main model (aka target
-                model in spec decode). w/o spec decode, it is num_tokens;
-                with spec decode, it is num_tokens - num_lookahead_tokens.
+            request_id: 已采用本地/外部命中前缀的请求。
+            num_tokens: 含 lookahead 的累计槽位长度。
+            num_tokens_main_model: 主模型累计长度，供特殊子类覆盖使用。
+
         Returns:
-            The new allocated blocks.
+            本次新加入页表的块，普通路径顺序与页表尾部一致。
         """
         cow_blocks: list[KVCacheBlock] = []
         if request_id in self._partial_hit_reqs:
@@ -402,6 +390,8 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return cow_blocks
         else:
+            # get_new_blocks 会把块从 free queue 摘除、惰性清旧 hash，并把
+            # ref_cnt 从 0 置为 1；追加后 req_to_blocks 成为完整控制面页表。
             new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
@@ -481,23 +471,23 @@ class SingleTypeKVCacheManager(ABC):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
-        """
-        Cache the blocks for the request.
+        """把从上次发布位置到当前完整边界的新块登记进 BlockPool。
+
+        ``num_cached_block`` 保证只处理增量。``num_tokens // block_size``
+        明确忽略未满尾块：其内容还会继续写，不能作为稳定跨请求前缀。
+        FullAttention 的 reachable mask 为 None，故所有非 null 完整块都会
+        计算/绑定链式 hash；稀疏子类可用 mask 跳过永远不可命中的块。
 
         Args:
-            request: The request.
-            num_tokens: The total number of tokens that need to be cached
-                (including tokens that are already cached).
-            retention_interval: Sparse local-checkpoint granularity. ``None``
-                keeps dense checkpointing; ``0`` keeps only the latest replay
-                boundary; a positive multiple of ``scheduler_block_size`` keeps
-                a tail once per that-sized segment. Only SWA acts on it.
-            replay_boundaries: Positions a later request replaying this prompt
-                can resume at, from ``get_replay_boundaries``.
+            request: 提供 token/hash 和请求页表。
+            num_tokens: 已有有效 KV 的累计 token 数。
+            retention_interval: 稀疏布局保留检查点的间隔。
+            replay_boundaries: 后续请求可能恢复的 token 边界。
         """
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
         num_full_blocks = num_tokens // self.block_size
 
+        # 没跨过新的整块边界时是 decode 热路径，直接返回。
         if num_cached_blocks >= num_full_blocks:
             return
 
@@ -528,6 +518,8 @@ class SingleTypeKVCacheManager(ABC):
             block_mask=block_mask,
         )
 
+        # 即使稀疏 mask 跳过部分块，也推进扫描边界；这些逻辑位置今后不应
+        # 每步重复尝试登记。
         self.num_cached_block[request.request_id] = num_full_blocks
 
     @classmethod
@@ -558,17 +550,17 @@ class SingleTypeKVCacheManager(ABC):
         return None
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        """
-        Pop the request's bookkeeping and return its blocks without yet
-        returning them to the block pool. The caller is responsible for
-        eventually passing the returned blocks to `block_pool.free_blocks`,
-        freeing them in reverse order (so that tail blocks are evicted first).
+        """移除请求级 bookkeeping，但保留每个块当前的引用计数。
+
+        Scheduler 在 GPU 步骤仍可能写块时用它做延迟释放。页表、已缓存块计数
+        和部分命中临时状态会立刻删除，防止请求再次被当作 running；物理块
+        仍不在 free queue，直到调用方过栅栏后逆序交给 BlockPool。
 
         Args:
-            request_id: The request ID.
+            request_id: 逻辑上已结束或被抢占的请求。
 
         Returns:
-            The request's blocks in allocation order.
+            原页表中的块，顺序仍是从序列头到尾。
         """
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
@@ -577,13 +569,15 @@ class SingleTypeKVCacheManager(ABC):
         return req_blocks
 
     def free(self, request_id: str) -> None:
-        """
-        Free the blocks for the request.
+        """删除请求账本，并按序列尾到头降低块引用计数。
+
+        逆序很重要：BlockPool 会把同一次释放中更早出现的无哈希块放到更靠前
+        的复用位置，而带哈希块按 LRU 放队尾。让尾块先进入候选可在压力下
+        优先淘汰更长、更专用的后缀，尽量保留共享概率更高的前缀。
 
         Args:
-            request_id: The request ID.
+            request_id: 已确认可归池的请求。
         """
-        # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
     @abstractmethod
@@ -724,23 +718,36 @@ class SingleTypeKVCacheManager(ABC):
         self._remove_blocks_in_range(request_id, 0, num_skipped_blocks)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
-        """
-        Get the number of tokens that will be skipped for attention computation.
+        """返回注意力已永久不再访问的前缀 token 数。
+
+        基类策略为 0，也就是 FullAttention/Qwen2 的全部历史始终可见；滑窗、
+        Mamba 等子类覆盖它，``remove_skipped_blocks`` 再把完整跳过块归池。
 
         Args:
-            num_computed_tokens: The number of tokens that have been computed.
+            num_computed_tokens: 已完成且可安全推进窗口的 token 长度。
 
         Returns:
-            The number of tokens that will be skipped for attention computation.
+            从序列头开始可跳过的 token 数。
         """
-        # The default behavior is to not skip any tokens.
         return 0
 
     def new_step_starts(self) -> None:
+        """进入新调度步；基类没有跨步临时状态需要推进。
+
+        FullAttention/Qwen2 继承此空实现。细粒度 Mamba 子类会覆盖它，用新步
+        边界解除同一步 CoW/搬迁尚未执行时的命中限制。
+        """
         return None
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
+    """标准全注意力页表规则；Qwen2 的直接实现。
+
+    每个新 token 都可能读取从序列开头到当前位置的全部 KV，因此运行期间
+    不能释放任何历史真实块。prefix cache 命中必须是从 block 0 开始连续的
+    链式 hash；第一个 miss 后停止。块只在请求结束/抢占时整体归还。
+    """
+
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @classmethod
@@ -756,6 +763,13 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """按链式 block hash 从头扫描最长连续的全注意力缓存前缀。
+
+        Unitary Qwen2 传入一个 group ID，hash/block 粒度通常同为 16。每命中
+        一项只把 KVCacheBlock 放进候选列表，不 touch；容量门禁成功后才由
+        add_local_computed_blocks 增加引用。链式 hash 含父 hash，所以出现
+        miss 后任何后续块都不能绕过该缺口作为连续前缀。
+        """
         assert isinstance(
             kv_cache_spec, FullAttentionSpec | ChunkedLocalAttentionSpec
         ), (
@@ -793,8 +807,8 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(len(kv_cache_group_ids))
         )
-        # Phase 1: longest run of cached full blocks from the start. A missing
-        # block implies every later block misses too (chained hashes).
+        # 普通 Qwen2 只执行这一阶段。max_length // block_size 保证不会越过
+        # “prompt 最后一个 token 必须重算”的上限。
         for block_hash in itertools.islice(full_block_hashes, max_length // block_size):
             cached_block = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
             if not cached_block:
@@ -849,6 +863,12 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        """发布全注意力完整块，并按需登记一个细粒度 prompt 尾入口。
+
+        普通 Qwen2 单组中 block_size 等于 hash_block_size，调用基类发布每个
+        完整页后立即返回。只有混合布局把 hash 粒度设得更小时，才进一步把
+        prompt 末端的块内边界注册为 partial entry，供后续 CoW 命中。
+        """
         super().cache_blocks(
             request,
             num_tokens,
@@ -891,6 +911,12 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         )
 
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
+        """保守统计所有持块请求共同引用的连续页表前缀。
+
+        取任一请求从头扫描，块引用数等于本 manager 持块请求数时，说明每个
+        请求都引用同一物理页；遇到第一个不满足项后，后续不可能再构成合法
+        连续公共前缀。结果供 cascade attention 优化，不影响语义正确性。
+        """
         blocks = self.req_to_blocks[running_request_id]
         num_common_blocks = 0
         for block in blocks:
@@ -2610,21 +2636,22 @@ def get_manager_for_kv_cache_spec(
     role: str | None = None,
     **kwargs,
 ) -> SingleTypeKVCacheManager:
-    """
-    Get the appropriate manager for a given KVCacheSpec.
+    """根据 KVCacheSpec 注册表实例化对应的页表规则 manager。
 
-    Uses the KVCacheSpecRegistry to look up the manager class, supporting
-    both built-in and custom specs registered via @register_kv_cache_spec
-    and KVCacheSpecRegistry.register.
+    coordinator 初始化每个 group 时调用。内建 FullAttentionSpec 映射到
+    FullAttentionManager，因此普通 Qwen2 在这里确定主路径；平台也可以注册
+    自定义 spec/manager。只有会跨 chunk 回收页的布局需要计算准入上限，
+    全注意力必须按 max_model_len 的最坏历史长度保留全部块。
 
     Args:
-        kv_cache_spec: The KVCacheSpec instance
-        max_in_flight_tokens: The max tokens scheduled but not yet settled
-            (one batch per concurrent step); see `VllmConfig.max_in_flight_tokens`
-        max_model_len: The maximum context length the model could serve
+        kv_cache_spec: 当前 group 的布局规格。
+        max_in_flight_tokens: 并发步骤中可能尚未结算的最大 token 数。
+        max_model_len: 服务允许的最大上下文长度。
+
     Returns:
-        An instance of the appropriate SingleTypeKVCacheManager subclass
+        已绑定共享 BlockPool 等 ``kwargs`` 的具体 manager。
     """
+    # role 可让同一种 spec 在 HiSparse 等场景选择不同职责的 manager。
     manager_class = KVCacheSpecRegistry.get_manager_class(kv_cache_spec, role)
     assert manager_class is not None, (
         f"No manager registered for KVCacheSpec {type(kv_cache_spec)}"

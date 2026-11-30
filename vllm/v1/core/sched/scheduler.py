@@ -292,16 +292,12 @@ class Scheduler(SchedulerInterface):
                     "acceptance rates."
                 )
 
-        # 【控制面核心组件初始化】：实例化 KVCacheManager（内含 KVCacheCoordinator + BlockPool），
-        # 若开启了 CPU Offloading 或 PD 分离（self.connector 非空），将 kv_cache_manager 绑定给 Connector 协同管块。
-        # [ROCM-TP2-QWEN2: STEP15-SCHEDULER-KVCACHE-BLOCKPOOL-READY]
-        # 【`EngineCoreProc` 调度器与全局唯一页表总账本落成】
-        # 粒度与拓扑边界（务必厘清 1:2 关系）：
-        #   - 控制面只有 **1 个** `AsyncScheduler`、**1 个** `KVCacheManager`、**1 个** `BlockPool`（运行在 `EngineCoreProc` CPU 进程）；
-        #   - 数据面有 **2 个** Worker 进程（TP0 和 TP1），每张显卡各自拥有一块形状相同的物理 KV 显存池；
-        #   - 控制面每次从 `BlockPool` 分出一个 `block_id = k`，TP0 用自己卡上的第 `k` 块存 `kv_head 0,1`，TP1 用自己卡上的第 `k` 块存 `kv_head 2,3`，
-        #     因此两张卡状态完全对称，`EngineCore` 只需管一份页表就能同时指挥两张 GPU！
-        # Create the KV cache manager.
+        # 建立 EngineCore 中唯一的 KV 页表总账本。它只保存 CPU 元数据；
+        # 每个 worker 已按同一 KVCacheConfig 分配本地 GPU 页池，并用相同
+        # block_id 解释 SchedulerOutput。单张 9070 XT 时是一份控制面账本
+        # 对一份 ROCm 显存池；TP>1 时仍只管一套 ID，各 rank 在本地同号页
+        # 存自己负责的 KV heads。enable_caching 只控制跨请求 prefix cache，
+        # 关闭它也不会关闭当前请求的 KV cache。
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
@@ -537,6 +533,13 @@ class Scheduler(SchedulerInterface):
     def _get_local_prefix_cache_hit(
         self, request: Request
     ) -> tuple[KVCacheBlocks, int, int, bool]:
+        """在 waiting 请求准入前查询本地可复用 KV 前缀。
+
+        普通 Qwen2/无 connector 直接取得所有 group 共同有效的命中，并把
+        ``hit_diverged`` 置 False。只有支持混合布局分歧命中的 connector
+        才用扩展查询，让远端状态有机会补齐本地落后的 Mamba group。
+        返回块仍是候选，allocate_slots 成功前不持有引用。
+        """
         connector = self.connector
         if connector is not None and connector.supports_divergent_local_hybrid_hits:
             return self.kv_cache_manager.get_computed_blocks_for_connector(request)
@@ -568,14 +571,15 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        # 【V1 统一调度循环（消除 V0 Prefill/Decode 阶段硬隔离）】
-        # 无论请求处于 Prefill、Chunked Prefill 还是 Decode，统一简化为追赶公式：
-        #   本步需算词数 = 目标总词数 `num_tokens_with_spec` - 已算词数 `num_computed_tokens`
-        # 执行顺序：
-        #   1. 先遍历 `self.running`（含正在 Decode 的老请求 & 续算 Chunked Prefill 的请求），
-        #      调用 `kv_cache_manager.allocate_slots` 分块；若空闲块不足，从队尾循环 `_preempt_request` 抢占腾块。
-        #   2. 若本步未发生抢占且还有 token 预算，再遍历 `self.waiting` 接纳新请求：
-        #      先查本地 GPU `BlockPool` 前缀命中 -> 再查 `KVConnector`（CPU Offload / 远端 PD）命中 -> `allocate_slots` 分块。
+        """生成一个调度步，并同步推进请求进度与 KV 控制面页表。
+
+        prefill、chunked prefill 和 decode 共用“目标 token 数减已算 token 数”
+        的追赶模型。先给 running 请求扩容；不足时可抢占低优先级请求。随后
+        waiting 请求先查本地/外部前缀，再调用 allocate_slots 做容量门禁和
+        分块。最终 SchedulerOutput 把新请求全量页表、老请求块差量发给 worker。
+        """
+        # 当前方法不区分独立 prefill/decode 阶段；请求状态和 token 差值决定
+        # 本步工作。因此同一个批次可以同时包含续算 prompt 和单 token decode。
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -675,18 +679,12 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            # [ROCM-TP2-QWEN2: STEP36-DECODE1-SCHEDULE-RUNNING-ZERO-ALLOC]
-            # 【Decode 第 1 步（及后续每步 Decode）在 `self.running` 循环中的精确算账】
-            # 代入 `req_0` 刚排完 Prefill（20 词）紧接着第 2 拍重入 `schedule()` 时的真实变量值（异步调度 `AsyncScheduler` 下）：
-            #   - 此刻 GPU 还在算 Prefill，CPU 尚未收到 `tok_20`，所以 `request.num_tokens_with_spec` 仍是 `20`；
-            #   - 但上一拍末尾 `AsyncScheduler._update_after_schedule` 已经把 `request.num_computed_tokens` 设为 `20`、
-            #     并把 `request.num_output_placeholders` 设为了 `1`！
-            #   - 代入上方公式：`num_new_tokens = 20 + 1 - 20 = 1`！（而当上一拍 `tok_20` 稍后回到 CPU 核销后，`num_tokens_with_spec` 变 `21`、
-            #     `num_output_placeholders` 减 1 再加新一步的 1 仍精准接力，永远算出每步 Decode `num_new_tokens == 1`！）
-            #   - 随后走到下方 `self.kv_cache_manager.allocate_slots(request, num_new_tokens=1)`：
-            #     * Decode 第 1~12 步（总需槽位 `21..32 <= 已分2块*16=32`）：`Block 2` 还有空槽，无需向 `BlockPool` 拿新块，返回空 `KVCacheBlocks(((),))`！
-            #     * Decode 第 13 步（总需槽位 `33 > 32`）：`Block 2` 满载，从 `BlockPool` 弹出 `Block 3` 返回 `KVCacheBlocks(([Block 3],))`！
-            #     * 极端显存耗尽时 `allocate_slots` 返回 `None`：进入下方 `while True` 抢占分支，从 `self.running` 队尾弹出请求调 `_preempt_request` 释放其块救急！
+            # 以异步、20-token prompt、block_size=16 的普通 Qwen2 为例：
+            # prefill 调度后 num_computed_tokens 乐观推进到 20，真实首个输出尚未
+            # 返回时 placeholder=1，于是 20+1-20=1，可直接流水调度 decode。
+            # 累计槽位 21～32 仍落在第二页，allocate_slots 返回空差量；准备
+            # 位置 32（累计 33 个槽位）时才从 BlockPool 追加一页。实际页号
+            # 由当时 free/LRU 队列决定，并不保证连续。
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(
@@ -943,19 +941,10 @@ class Scheduler(SchedulerInterface):
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
 
-                # Get already-cached tokens.
-                # [ROCM-TP2-QWEN2: STEP19-PREFILL-SCHEDULE-WAITING-ADMISSION]
-                # 【新请求 `req_0`（20 个词）首步 Prefill 准入关卡：三级查缓存 -> 算词预算 -> 分物理块 -> 迁入 `self.running`】
-                # 走到此处说明：① 本步 `self.running` 未发生抢占（`not preempted_reqs`）；② 并发数未超 `max_num_seqs` 且 `token_budget > 0`。
-                # 顺着下方代码看 `req_0` 的完整生命周期跃迁：
-                #   1) `request.num_computed_tokens == 0` 命中下方 `if`：调 `_get_local_prefix_cache_hit(req_0)` -> `kv_cache_manager.get_computed_blocks`（见 `STEP20`），
-                #      首次冷启动返回 `num_new_local_computed_tokens = 0`（若此前跑过同前缀请求，前 16 词块直接 O(1) 命中返回 `16`，Prefill 只需算剩 4 词！）；
-                #   2) 算本步需算词数：`num_new_tokens = min(20 - 0, token_budget)` = `20`（若 Prompt 长达 10000 词而剩余 `token_budget=2048`，
-                #      此处自动截断为 `2048` 形成 Chunked Prefill 第一片，剩余 7952 词留在下一拍 `self.running` 里续算！）；
-                #   3) 调 `self.kv_cache_manager.allocate_slots(req_0, 20, ...)` 分得 `[Block 1, Block 2]`；
-                #   4) 从 `waiting` 队列弹出 `req_0`，置 `req_0.status = RequestStatus.RUNNING` 追加进 `self.running`，
-                #      并在构造 `SchedulerOutput` 时因 `self.use_v2_model_runner == True` 把完整 `req._all_token_ids`（20词）和 `block_ids=([1, 2],)`
-                #      打包进 `NewRequestData`（整个请求生命周期**只传这一次完整 Token 列表和全量页表**，后续所有 Decode 步只传差量！）。
+                # 新/抢占恢复请求在真正占块前先探测前缀。冷启动命中 0；若
+                # block_size=16 且 20-token prompt 的前 16 token 已缓存，则可
+                # 从位置 16 开始，只计算剩余 4 个。lookup 返回的块尚未 touch，
+                # 若后续 token/块预算不允许入场，不会占用引用或 free 容量。
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
                     (
@@ -1197,6 +1186,9 @@ class Scheduler(SchedulerInterface):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
+                # 这是 waiting 准入的提交点：函数先做完整容量预测，成功后才
+                # touch 本地命中、为外部命中/新计算分块。返回 None 时请求仍
+                # 留在 waiting；已安全移除的滑窗旧块无需回滚。
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens,
@@ -1246,6 +1238,8 @@ class Scheduler(SchedulerInterface):
                         request, num_new_local_computed_tokens
                     )
 
+                # 分块成功后才从 waiting 队列移除，保证队列状态与块所有权
+                # 同步：从这里开始，请求要么等待异步 KV 到达，要么进入 running。
                 request = request_queue.pop_request()
                 if load_kv_async:
                     # If loading async, allocate memory and put request
@@ -1296,6 +1290,8 @@ class Scheduler(SchedulerInterface):
 
                 if self.lora_config and request.lora_request:
                     scheduled_loras.add(request.lora_request.lora_int_id)
+                # 新/恢复请求必须给 worker 一份完整页表，而不是 allocate_slots
+                # 返回的“本步新块差量”；命中前缀块也必须出现在初始表中。
                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
                     request_id
                 )
@@ -1361,7 +1357,9 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.get_num_common_prefix_blocks(any_request_id)
                 )
 
-        # Construct the scheduler output.
+        # 把控制面块对象降为整数页表协议。V2 worker 对新请求和抢占恢复请求
+        # 都需要完整页表并覆盖旧行；持续 running 请求则由下方 cached data
+        # 只携带本步新增块。这样普通 decode 未跨页时 new_block_ids 可为 None。
         if self.use_v2_model_runner:
             scheduled_new_reqs.extend(scheduled_resumed_reqs)
             scheduled_resumed_reqs.clear()
@@ -1518,23 +1516,17 @@ class Scheduler(SchedulerInterface):
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
     ) -> None:
-        """【v0.30 抢占机制 —— 彻底废除 V0 的同步 `swap_out` 整序列换出】
-        V0 抢占时会把整条序列阻塞拷贝到 CPU `swap_space`；v0.30 的做法轻快得多：
-          1. 直接调 `_free_request_blocks(request)` 把它的块引用计数归零放回 `BlockPool` 队尾（保留块上 Prefix Hash！）。
-          2. 将 `request.num_computed_tokens` 重置为 0，放回 `waiting` 队列头部（`prepend_request`）。
-          3. 恢复调度时的三级兜底：
-             - 若部分老块还没被别的请求覆写 -> 本地 GPU Prefix Cache 直接 O(1) 零拷贝命中找回！
-             - 若开启了 `kv_offloading_size` -> 从异步备份在 CPU 内存里的二级缓存（`OffloadingConnector`）拉回！
-             - 最坏都被挤掉了 -> 走 Chunked Prefill 极速重算（GPU Tensor Core 重算往往比 PCIe 同步换入更快）。
-        Preempt a request and put it back to the waiting queue.
+        """释放 running 请求的页表、重置计算进度并放回 waiting 队首。
 
-        NOTE: The request should be popped from the running queue outside of this
-        method.
+        调用方已把请求从 running 队列移除。块完整内容的 hash 会尽量留在
+        BlockPool，恢复时可重新 prefix lookup；若期间被覆写，则从 0 重算，
+        connector 是否能从外部恢复取决于配置。异步在途输出被标为 stale，
+        不能再推进已重置的 KV 计数；某些重置/交接场景还必须直接丢弃它。
 
-        drop_stale_output: drop (rather than deliver) any in-flight output; used
-        by reset_prefix_cache, whose same-step resume would otherwise deliver
-        tokens out of order, and for connectors with a pending KV hand-off,
-        which the preemption's block free would leave without valid KV.
+        Args:
+            request: 当前状态必须为 RUNNING 的被抢占请求。
+            timestamp: 统计事件时间。
+            drop_stale_output: 是否丢弃而不是交付在途采样结果。
         """
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
@@ -1667,6 +1659,13 @@ class Scheduler(SchedulerInterface):
         spec_decode_tokens: dict[str, list[int]],
         req_to_new_blocks: dict[str, KVCacheBlocks],
     ) -> CachedRequestData:
+        """构造 worker 已缓存请求状态之后所需的最小差量。
+
+        running 请求的 token/采样参数已驻留 worker，本步通常只需更新控制面
+        已算长度；只有跨块边界时才发送新增 block IDs。MRV1、PP 等特殊路径
+        还可能补 token IDs。``allow_none=True`` 把所有 group 均无新块压成
+        None，worker 据此跳过页表写入。
+        """
         req_ids: list[str] = []
         new_token_ids: list[list[int]] = []
         new_block_ids: list[tuple[list[int], ...] | None] = []
@@ -1700,6 +1699,8 @@ class Scheduler(SchedulerInterface):
             if not self.use_v2_model_runner:  # noqa: SIM102
                 if req_id not in self.prev_step_scheduled_req_ids:
                     all_token_ids[req_id] = req.all_token_ids.copy()
+            # 对 running 请求，req_to_new_blocks 保存 allocate_slots 的差量；
+            # resumed 请求在 MRV1 中用 resumed_req_ids 告诉 worker 覆盖旧表。
             new_block_ids.append(
                 req_to_new_blocks[req_id].get_block_ids(allow_none=True)
             )
@@ -2079,18 +2080,10 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
             num_output_tokens_before = len(request._output_token_ids)
 
-            # Check for stop and update request status.
-            # [ROCM-TP2-QWEN2: STEP40-DECODE-CROSS-BLOCK-BOUNDARY-AND-HASH]（续：采样结果核销、满块打 Hash 与 EOS 释放归池）
-            # 当 `Worker_TP0` 的后台拷贝线程把 `ModelRunnerOutput`（含新采出的 `tok_20` 或后续 `tok_31` 等）送回 `EngineCore`：
-            #   1) 下方 `self._update_request_with_output`（实际走子类 `AsyncScheduler._update_request_with_output`）：
-            #      - 把新 Token 追加进 `request._output_token_ids`，并将 `request.num_output_placeholders -= 1` 核销在途占位符；
-            #      - 检查停止条件：若命中 Qwen2 `<|im_end|>` (`eos_token_id`) 或生成长度达到 `max_tokens`，置 `stopped = True`；
-            #      - 调 `kv_cache_manager.cache_blocks(request, num_computed_tokens - num_output_placeholders)`：
-            #        在 Decode 第 1~11 步（已确认总词数 `21..31 < 32`）因 `Block 2` 未满 16 词直接跳过；
-            #        一旦到达 **Decode 第 12 步**（吐出第 12 个生成词，加上 20 个 Prompt 词刚好凑满 `32 == 2 * 16`！），当场算出 `Block 2` 的链式前缀哈希插入 `BlockPool`！
-            #   2) 若 `stopped == True`：下方调 `self._free_request_blocks(request)` -> `kv_cache_manager.free(request)`，
-            #      把 `[Block 3(未满回队头), Block 2(带Hash回队尾), Block 1(带Hash回队尾)]` 引用计数清零归还 `BlockPool`，并将 `req_id` 记入 `self.finished_req_ids` 通知双卡下一拍清理槽位！
-            #   3) 封装 `EngineCoreOutput(request_id='0', new_token_ids=[tok_x], finish_reason=...)` 推入 ZMQ 输出队列发回主进程 `LLMEngine.step()`（见 `STEP41`）。
+            # 真实采样结果在这里并入 Request，并检查 EOS/长度等停止条件。
+            # AsyncScheduler 的覆盖实现还会核销 placeholder，并用已确认 token
+            # 长度补发布刚填满的 KV 块。若请求停止，后面的释放路径会保留完整
+            # 块 hash、优先回收未满尾块，并通知 worker 删除请求级常驻状态。
             if new_token_ids:
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -2407,10 +2400,15 @@ class Scheduler(SchedulerInterface):
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
     ) -> tuple[list[int], bool]:
-        # is_stale is only used by the AsyncScheduler override.
-        # Append generated tokens and check for stop. Note that if
-        # a request is still being prefilled, we expect the model runner
-        # to return empty token ids for the request.
+        """把 worker 的真实采样 token 并入 Request，并在首个停止点截断。
+
+        每追加一个 token，Request 会同步扩展 ``all_token_ids`` 并增量生成新
+        完整块的 hash，随后检查 EOS、stop token、max_tokens/max_model_len。
+        一旦停止，不再接纳本批后续 token。同步 Scheduler 只做这些状态更新；
+        AsyncScheduler 覆盖方法还负责 placeholder 与 KV hash 发布。
+        """
+        # is_stale 只由 AsyncScheduler 覆盖实现消费；仍在 prefill 的请求按
+        # 契约不应返回采样 token。
         stopped = False
         for num_new, output_token_id in enumerate(new_token_ids, 1):
             request.append_output_token_ids(output_token_id)
@@ -2661,6 +2659,11 @@ class Scheduler(SchedulerInterface):
         self._pause_state = pause_state
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
+        """判断请求最近一次 GPU/connector 写入是否已越过释放栅栏。
+
+        同步路径无需延迟；异步 connector 可能不与模型计算流排序，必须等
+        ``processed_step_seq`` 追上请求最后调度步后才能复用块号。
+        """
         # We must defer freeing blocks if an async kv connector may
         # write to them immediately (not ordered with GPU stream).
         return not self.defer_block_free or (
@@ -2668,8 +2671,11 @@ class Scheduler(SchedulerInterface):
         )
 
     def _free_request_blocks(self, request: Request):
-        """Free the request's KV blocks, deferring the return to the block
-        pool when an in-flight GPU step may still write them.
+        """拆除请求 KV 账本，并在必要时延迟物理块号复用。
+
+        安全时直接走 KVCacheManager.free，引用归零块立即进入 free/LRU 队列。
+        若 GPU/connector 仍可能写入，则只 pop manager 账本，保持 ref_cnt，
+        连同栅栏序号入 deferred_frees；输出处理确认步骤完成后再逆序归池。
         """
         if self._request_blocks_can_be_freed(request):
             self.kv_cache_manager.free(request)
@@ -2690,11 +2696,10 @@ class Scheduler(SchedulerInterface):
         self.deferred_frees.append((fence_seq, blocks[::-1]))
 
     def _drain_deferred_frees(self):
-        """Return deferred blocks whose fence step has completed.
+        """把栅栏已完成的延迟块逆序归还各自 BlockPool。
 
-        Fences are appended in near-monotonic order (a CoW retention fence
-        can lead request-free fences by one step), so stop at the first
-        pending one; any satisfied entry behind it is merely freed later.
+        队列近似按 fence 递增；遇到第一个未完成项即停止，即使后方偶有已满足
+        项也只是晚一拍释放，不影响正确性。逆序确保请求尾块具有更高驱逐优先级。
         """
         while self.deferred_frees:
             fence, _ = self.deferred_frees[0]

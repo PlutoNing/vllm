@@ -174,37 +174,43 @@ def init_none_hash(hash_fn: Callable[[Any], bytes]):
 
 @dataclass(slots=True)
 class KVCacheBlock:
-    """KV-cache block metadata."""
+    """一个控制面物理 KV 页的全部生命周期元数据。
 
-    # Block ID, ranging from 0 to num_gpu_blocks - 1.
+    ``block_id`` 是 worker GPU 池中的页号；对象本身只在 EngineCore CPU
+    进程存在。``ref_cnt`` 统计请求/临时任务的持有者，降到 0 才可进入
+    free queue。hash 表示页内容可作为跨请求前缀复用；链表指针仅在空闲或
+    可驱逐时有效。``slots=True`` 减少大量固定块对象的内存与属性开销。
+    """
+
+    # 取值 [0, num_gpu_blocks)；同一个 ID 在各 TP worker 指向各自本地同号页。
     block_id: int
-    # Reference count.
+    # 活动请求和异步保活任务的引用数；它不是 Python 对象引用计数。
     ref_cnt: int = 0
-    # Deferred frees may contain blocks from multiple pools.
+    # 延迟释放可混合多个池，回指 owner 以便 BlockPool.free_blocks 分流。
     pool: "BlockPool | None" = field(
         default=None, repr=False, compare=False, kw_only=True
     )
-    # The hash key (block hash + group id) of the block, only available
-    # when the block is full and cached.
+    # 主 hash key = 链式内容 hash + group_id。普通 Qwen2 仅完整页有值；
+    # 细粒度混合布局还可能在反向表中给同一页挂多个附加 partial hash。
     _block_hash: BlockHashWithGroupId | None = None
-    # Number of prefix tokens covered by _block_hash. For full blocks this is
-    # the full block boundary; partial entries can end inside a cache block.
+    # 主 hash 表示的累计 token 边界，不能仅用页号或页大小反推 partial entry。
     _block_hash_num_tokens: int | None = None
 
-    # Used to construct a doubly linked list for free blocks.
-    # These two attributes should only be manipulated by FreeKVCacheBlockQueue.
+    # 侵入式空闲/LRU 链表指针；活动块两者都为 None，只允许队列类修改。
     prev_free_block: "KVCacheBlock | None" = None
     next_free_block: "KVCacheBlock | None" = None
 
-    # Whether the block is a null block that should never be cached.
+    # null block 是保留页号哨兵，不能发布 hash，也不能回到普通 free queue。
     is_null: bool = False
 
     @property
     def block_hash(self) -> BlockHashWithGroupId | None:
+        """返回主前缀 hash；None 表示当前不能通过主入口跨请求命中。"""
         return self._block_hash
 
     @property
     def block_hash_num_tokens(self) -> int | None:
+        """返回主 hash 所覆盖的累计 token 长度。"""
         return self._block_hash_num_tokens
 
     def set_block_hash(
@@ -212,6 +218,11 @@ class KVCacheBlock:
         block_hash: BlockHashWithGroupId,
         num_tokens: int | None = None,
     ) -> None:
+        """首次给物理页绑定主 hash 与对应 token 边界。
+
+        插入 BlockHashToBlockMap 前由 BlockPool 调用。已有 hash 时拒绝覆盖，
+        因为静默改键会留下指向旧内容的索引；晋升/驱逐必须先 reset。
+        """
         assert self.block_hash is None and self._block_hash_num_tokens is None, (
             "The block already has a hash. This should not happen."
         )
@@ -219,13 +230,16 @@ class KVCacheBlock:
         self._block_hash_num_tokens = num_tokens
 
     def reset_hash(self):
-        """Reset the block hash when the block is evicted."""
+        """在物理页即将覆写或全局重置时清除主 hash 元数据。
+
+        调用方必须先从 BlockHashToBlockMap 删除所有指向该页的 key；本方法
+        只清块对象本身，不维护反向索引或引用计数。
+        """
         self._block_hash = None
         self._block_hash_num_tokens = None
 
     def __repr__(self) -> str:
-        # Use block_id instead of KVCacheBlock object to avoid calling __repr__
-        # on KVCacheBlock object recursively.
+        """输出有限深度调试信息，避免沿双向链表递归打印。"""
         prev_block_id = self.prev_free_block.block_id if self.prev_free_block else None
         next_block_id = self.next_free_block.block_id if self.next_free_block else None
         return (
@@ -244,48 +258,37 @@ class KVCacheBlockCopy(NamedTuple):
 
 
 class FreeKVCacheBlockQueue:
-    """【零 Python 对象分配的 O(1) 侵入式双向链表空闲/LRU 队列】
-    直接复用 `KVCacheBlock.prev_free_block / next_free_block` 指针，配合哨兵头尾节点消除分支判断：
-      - 队头（head 侧）：优先弹出的块（未满无哈希块 prepend 到最前优先复用；其次是最久未访问的 LRU 缓存块）。
-      - 队尾（tail 侧）：刚释放的带哈希缓存块 append 到队尾，最大化驻留时间等待后续请求 Prefix Cache 命中。
-      - 任意中间节点被 Prefix Cache `touch()` 命中时，O(1) 从链表中间摘除！
-    This class organizes a list of KVCacheBlock objects to a doubly linked
-    list of free blocks. We implement this class instead of using Python
-    builtin deque to support removing a block in the middle of the queue
-    in O(1) time. To close the performance gap to the builtin deque which is
-    implemented in C++, this class does not allocate any Python objects when
-    manipulating the linked list. Instead, this class manipulates the
-    prev_free_block and next_free_block attributes of the given blocks.
+    """空闲容量与 prefix-cache 驱逐候选共用的侵入式双向链表。
 
-    The queue is ordered by block ID in the beginning. When a block is allocated
-    and then freed, it will be appended back with the eviction order:
-    1. The least recent used block is at the front (LRU).
-    2. If two blocks have the same last accessed time (allocated by the
-       same sequence), the one with more hash tokens (the tail of a block
-       chain) is at the front.
-    Note that we maintain this order by reversing the block order when free
-    blocks of a request. This operation is outside of this class.
+    deque 无法 O(1) 删除中间的 prefix 命中块，因此链表指针直接放在
+    KVCacheBlock 上。队头是下一批分配/驱逐对象：无 hash 私有尾块会被
+    prepend，缓存块按 LRU 留在后方；命中 ref_cnt==0 的缓存块时可从中间
+    remove。真假头尾哨兵让插入删除无需为空表单独分支，热路径不创建节点。
+
+    同一请求释放时上层先反转块顺序，使更长的序列尾部比公共前缀更早被
+    驱逐；本类只保持调用方给定的相对顺序，不理解 token 语义。
 
     Args:
-        blocks: A list of KVCacheBlock objects.
+        blocks: 初始全部空闲块；通常按 block_id 升序。
     """
 
     def __init__(self, blocks: list[KVCacheBlock]) -> None:
+        """把固定块对象原地串链，并建立永不出队的头尾哨兵。
+
+        初始化后每个真实在队块都有非空 prev/next；活动块两指针均为 None。
+        ``num_free_blocks`` 与真实节点数必须始终同步，BlockPool 的容量判断
+        直接依赖它。
+        """
         self.num_free_blocks = len(blocks)
 
-        # Initialize doubly links of consecutive blocks
+        # 先连接真实节点，保持输入顺序。
         for i in range(self.num_free_blocks):
             if i > 0:
                 blocks[i].prev_free_block = blocks[i - 1]
             if i < self.num_free_blocks - 1:
                 blocks[i].next_free_block = blocks[i + 1]
 
-        # Create a fake head and a tail block for the doubly linked list to
-        # reduce branching in the code
-        #
-        # The implementation guaranteed that the fake head and tail
-        # are NEVER got popped, so we could safely assume each real blocks
-        # in the queue has prev and next blocks.
+        # block_id=-1 的对象只作链表哨兵，不属于任何物理池，也不会返回调用方。
         self.fake_free_list_head = KVCacheBlock(block_id=-1)
         self.fake_free_list_tail = KVCacheBlock(block_id=-1)
         if self.num_free_blocks > 0:
@@ -301,10 +304,13 @@ class FreeKVCacheBlockQueue:
             self.fake_free_list_tail.prev_free_block = self.fake_free_list_head
 
     def popleft(self) -> KVCacheBlock:
-        """Pop the first free block and reduce num_free_blocks by 1.
+        """摘下队头一个驱逐优先级最高的真实块。
+
+        BlockPool 初始化用它保留 null block，也可用于单块分配。摘下后清空
+        节点指针，明确标记其已不在 free queue，并同步减少计数。
 
         Returns:
-            The first free block.
+            原队头块。
         """
         if (
             self.fake_free_list_head.next_free_block is self.fake_free_list_tail
@@ -326,25 +332,26 @@ class FreeKVCacheBlockQueue:
                 "which doesn't have a valid next_free_block"
             )
 
-        # Connect fake_head and the next block of first_block (i.e. second block
-        # or fake tail).
+        # 让 head 直接跨过首节点；即使它是最后一个真实节点，next 仍是 tail。
         self.fake_free_list_head.next_free_block = first_block.next_free_block
         first_block.next_free_block.prev_free_block = self.fake_free_list_head
 
-        # Remove the block from the linked list.
         first_block.prev_free_block = first_block.next_free_block = None
 
         self.num_free_blocks -= 1
         return first_block
 
     def popleft_n(self, n: int) -> list[KVCacheBlock]:
-        """Pop the first n free blocks and reduce num_free_blocks by n.
+        """一次摘下队头连续 n 个块，供批量分配。
+
+        先验证计数，再单趟收集并清每个节点指针，最后只重接一次 head，减少
+        Python 属性写入。返回顺序保持原驱逐顺序。
 
         Args:
-            n: The number of blocks to pop.
+            n: 要摘取的块数；0 返回新空列表且不改链表。
 
         Returns:
-            A list of n free blocks.
+            原队头起始的 n 个块。
         """
         if n == 0:
             return []
@@ -352,50 +359,50 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks -= n
 
         curr_block = self.fake_free_list_head.next_free_block
-        # Pop n blocks from the head of the list
         ret = []
         for _ in range(n):
             assert curr_block is not None
             ret.append(curr_block)
             last_block = curr_block
             curr_block = curr_block.next_free_block
-            # Reset prev_free_block and next_free_block of all popped blocks
             last_block.prev_free_block = None
             last_block.next_free_block = None
 
         if curr_block is not None:
-            # The queue is not empty, connect the fake head to
-            # the new first block.
+            # n 可等于全部真实节点数，此时 curr_block 正是 fake tail。
             self.fake_free_list_head.next_free_block = curr_block
             curr_block.prev_free_block = self.fake_free_list_head
         return ret
 
     def remove(self, block: KVCacheBlock) -> None:
-        """Remove a block in the free list and reduce num_free_blocks by 1.
+        """O(1) 摘除一个已知的中间节点。
+
+        prefix cache 命中一个 ``ref_cnt==0`` 块时调用，使它从可驱逐容量转为
+        活动引用。非空 prev/next 是“当前在队”的结构不变量，违反说明调用方
+        重复 touch/free 或链表已损坏。
 
         Args:
-            block: The block to remove.
+            block: 当前确实位于本队列中的真实块。
         """
         if block.prev_free_block is None or block.next_free_block is None:
             # This should not happen if the block is from the free list.
             # It indicates a bug in the caller's logic.
             raise RuntimeError(f"remove() called on an invalid block: {block}")
 
-        # Link the previous block to the next block.
         block.prev_free_block.next_free_block = block.next_free_block
-        # Link the next block to the previous block.
         block.next_free_block.prev_free_block = block.prev_free_block
 
-        # Remove the block from the linked list.
         block.prev_free_block = block.next_free_block = None
         self.num_free_blocks -= 1
 
     def append(self, block: KVCacheBlock) -> None:
-        """Put a block back into the free list and increase
-        num_free_blocks by 1.
+        """把单块放到队尾，使其最后才被分配/驱逐。
+
+        适合刚释放且仍带有效 prefix hash 的块；连接完成后该块重新计入可用
+        容量。调用方必须保证块当前不在任何 free queue。
 
         Args:
-            block: The block to append.
+            block: 要加入尾部的真实块。
         """
         if self.fake_free_list_tail.prev_free_block is None:
             raise RuntimeError(
@@ -414,7 +421,11 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks += 1
 
     def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
-        """Put a list of blocks at the front of the free list."""
+        """按给定顺序把一批块插到队头。
+
+        BlockPool 用它归还无 hash 块，让这些没有缓存价值的页优先被覆写。
+        批量接链只修改边界和相邻节点；空输入保持计数不变。
+        """
         if len(blocks) == 0:
             return
 
@@ -435,10 +446,13 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks += len(blocks)
 
     def append_n(self, blocks: list[KVCacheBlock]) -> None:
-        """Put a list of blocks back into the free list
+        """按给定顺序把一批缓存块接到队尾。
+
+        刚释放的可命中页由此获得最长驻留机会；上层传入顺序已经编码同批块
+        的驱逐优先级，本函数不重新排序。
 
         Args:
-            blocks: The blocks to append.
+            blocks: 当前都不在队列中的块。
         """
         if len(blocks) == 0:
             return
@@ -460,10 +474,10 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks += len(blocks)
 
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
-        """Get all free blocks in the free list. Mainly used for testing.
+        """按驱逐顺序复制出所有真实节点，主要用于测试不变量。
 
         Returns:
-            A list of free blocks.
+            不含头尾哨兵的块列表；链表本身不变。
         """
         ret = []
         if self.fake_free_list_head.next_free_block is None:
@@ -483,7 +497,11 @@ class FreeKVCacheBlockQueue:
         self,
         cursor: KVCacheBlock | None,
     ) -> Iterator[KVCacheBlock]:
-        """Iterate free blocks in eviction order after the cursor."""
+        """从 cursor 之后按驱逐顺序惰性遍历，None 表示从队头开始。
+
+        调用期间不应修改链表，否则节点 next 指针可能失效。迭代在 fake tail
+        前停止，永不把哨兵暴露给调用方。
+        """
         if cursor is None:
             curr_block = self.fake_free_list_head.next_free_block
         else:
@@ -646,20 +664,21 @@ def hash_block_tokens(
     curr_block_token_ids: Sequence[int],
     extra_keys: tuple[Any, ...] | None = None,
 ) -> BlockHash:
-    """Computes a hash value corresponding to the contents of a block and
-    the contents of the preceding block(s). The hash value is used for
-    prefix caching. We use LRU cache for this function to avoid recomputing
-    hash values for the same block contents.
+    """计算“父前缀 + 当前整块 token + 隔离附加键”的链式 hash。
+
+    parent hash 让第 i 块的 key 同时承诺前面所有块内容，因此 prefix lookup
+    一旦中间 miss 就不能跳到后块继续命中。extra_keys 区分 LoRA、多模态
+    占位、cache_salt 和 prompt embeddings，防止 token ID 相同但实际计算
+    条件不同的请求误共享 KV。首块用进程初始化的 NONE_HASH 作父节点。
+
     Args:
-        hash_function: The hash function used to compute block hash.
-        parent_block_hash: The hash of the parent block. None
-            if this is the first block.
-        curr_block_token_ids: A list of token ids in the current
-            block. The current block is assumed to be full.
-        extra_keys: Extra keys for the block.
+        hash_function: 配置选择的 SHA-256/xxhash 等序列化 hash 函数。
+        parent_block_hash: 前一整块的链式 hash；首块为 None。
+        curr_block_token_ids: 当前完整 hash 粒度内的 token ID。
+        extra_keys: 改变 KV 语义的额外隔离信息。
+
     Returns:
-        The hash value of the block and the token ids in the block.
-        The entire tuple is used as the hash key of the block.
+        截止当前块末端的链式前缀 hash。
     """
     if not parent_block_hash:
         parent_block_hash = NONE_HASH
@@ -818,30 +837,33 @@ def get_request_block_hasher(
     hash_block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
 ) -> Callable[[Request], list[BlockHash]]:
-    """
-    Returns a function which computes the list of un-computed block hashes
-    of a request.
+    """创建一个只为 Request 新增完整块计算 hash 的增量闭包。
 
-    Hashes are computed at ``hash_block_size`` granularity and chained over the
-    full prefix, so each hash uniquely fingerprints the prefix ending at its
-    boundary. Coarser group block sizes and partial-cache boundaries reuse
-    these hashes directly (see ``BlockHashListWithBlockSize``).
+    Request 初始化和每次追加真实输出 token 后调用闭包。已有
+    ``request.block_hashes`` 的长度直接决定起点，所以不会重算历史；未满
+    ``hash_block_size`` 的尾部暂不产生 hash。普通 Qwen2 单组中 hash 粒度
+    等于 KV block size，列表第 i 项正好标识前 i+1 个物理页的完整前缀。
     """
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
+        """计算从第一个未哈希边界到当前最后一个完整边界的新增 hash。
+
+        返回值由 Request.update_block_hashes 追加到原列表；函数自身不修改
+        Request。每轮用前一个 hash 作为父节点，保证一次新增多个完整块时链条
+        连续。
+        """
+        # 已有 m 个 hash 就从 m * hash_block_size 开始，而不是扫描 token 0。
         start_token_idx = len(request.block_hashes) * hash_block_size
         num_tokens = request.num_tokens
 
         if start_token_idx + hash_block_size > num_tokens:
-            # Early stop when there no new full blocks created.
+            # decode 大多数步没有跨页边界，直接返回空列表。
             return []
 
         curr_mm_idx = 0
         if start_token_idx > 0:
-            # Set curr_mm_idx = -1 to indicate the last mm input.
-            # Note that since we reach to this branch only when the block is
-            # completed with generated tokens, we only need to consider the
-            # last mm input.
+            # 后续完整块通常由生成 token 填满，只可能与最后一个多模态输入
+            # 相交；-1 让附加键扫描从末项开始，避免每次从头遍历。
             curr_mm_idx = -1
 
         prev_block_hash_value = (
@@ -851,15 +873,14 @@ def get_request_block_hasher(
         while True:
             end_token_idx = start_token_idx + hash_block_size
             if end_token_idx > num_tokens:
-                # We only hash full blocks
+                # 未满尾块仍会继续写，不能发布稳定 hash。
                 break
 
-            # MM and LoRA requests need extra keys for block-hash computation.
+            # 纯文本 Qwen2 通常返回 None；LoRA/MM/salt/embed 请求会加入隔离键。
             extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
                 request, start_token_idx, end_token_idx, curr_mm_idx
             )
 
-            # Compute the hash of the current block
             block_tokens = request.all_token_ids[start_token_idx:end_token_idx]
             block_hash = hash_block_tokens(
                 caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys

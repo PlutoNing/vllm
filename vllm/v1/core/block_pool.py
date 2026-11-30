@@ -31,26 +31,15 @@ logger = init_logger(__name__)
 
 
 class BlockHashToBlockMap:
-    """
-    Cache of blocks that are used for prefix caching. It caches blocks
-    from hash directly to a block or multiple blocks
-    (i.e. {block_hash: KVCacheBlocks})
-    - Mostly block_hash maps to a single KVCacheBlock, and KVCacheBlocks
-        would simply be a KVCacheBlock.
-    - Otherwise, KVCacheBlocks is a dict from {block_id: KVCacheBlock}
+    """从“链式前缀 hash + group_id”定位一个或多个物理块。
 
-    A cached block is a full block with a block hash that can be used
-    for prefix caching.
-    The cached block may be used by running requests or in the
-    free_block_queue that could potentially be evicted.
+    常见情况一个 key 只有一个块，值直接存 KVCacheBlock，避免为每项再创建
+    dict；只有相同内容被不同请求各自计算过时才升级为 ``block_id -> block``
+    的字典。这里故意不做物理块去重：请求页表一旦发给 worker 应保持只追加，
+    不能在块填满后悄悄改成另一个相同内容的 block ID。
 
-    NOTE #1: We currently don't de-duplicate the blocks in the cache,
-    meaning that if a block becomes full and is cached, we don't check
-    if there is already an identical block in the cache. This is because
-    we want to make sure the allocated block IDs won't change so that
-    block tables are append-only.
-    NOTE #2: The union type is introduced in order to reduce GC costs
-    from the inner dict.
+    索引中的块既可能仍被请求引用，也可能 ``ref_cnt==0`` 挂在 free queue
+    等待惰性驱逐。命中前必须由 manager ``touch``，不能只凭查表结果假定所有权。
     """
 
     def __init__(self):
@@ -59,8 +48,10 @@ class BlockHashToBlockMap:
         ] = {}
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
-        """
-        Gets any block with the given block hash key.
+        """返回 key 下任意一个等价块，不改变其引用计数。
+
+        多副本内容等价，prefix lookup 不关心选哪个 block ID；真正采用发生在
+        容量检查后的 ``BlockPool.touch``。不存在时返回 None。
         """
         blocks = self._cache.get(key)
         if blocks is not None:
@@ -72,8 +63,10 @@ class BlockHashToBlockMap:
         return None
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
-        """
-        Checks whether the key maps to the given block ID.
+        """判断指定物理块是否已经登记在该 hash key 下。
+
+        partial hash 与 full hash 晋升路径用它避免重复插入；纯查询，不改变
+        单值/字典表示。
         """
         blocks = self._cache.get(key)
         if blocks is None:
@@ -86,8 +79,10 @@ class BlockHashToBlockMap:
         return False
 
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
-        """
-        Inserts the KVCacheBlock to the cache
+        """登记块；遇到同 key 第二个物理副本时把值升级为字典。
+
+        调用方必须先设置块自身 hash 元数据。本函数只维护反向索引，不调整
+        ref_cnt 或 free queue；重复 block_id 会覆盖为同一对象。
         """
         blocks = self._cache.get(key)
         if blocks is None:
@@ -104,8 +99,10 @@ class BlockHashToBlockMap:
             self._unexpected_blocks_type(blocks)
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
-        """
-        Checks if block_hash exists and pop block_id from the cache
+        """仅删除 key 下指定 block_id，并在仍有副本时保留其余映射。
+
+        BlockPool 驱逐一个物理块时调用。单值 ID 不匹配会把原值放回，避免
+        意外删除别的块；返回值用于确认该映射确实存在。
         """
         blocks = self._cache.pop(key, None)
         if blocks is None:
@@ -141,32 +138,24 @@ class BlockHashToBlockMap:
 
 
 class BlockPool:
-    """【vLLM v0.30 物理块号分配与零开销 Prefix Caching 核心池】
-    核心设计精髓：
-      1. 块号 `0` 永久弹出作为 `self.null_block`（`is_null=True`），专供滑动窗口过期块、Mamba 空洞块、
-         Padding 行占位，无需在显存中为被跳过的历史区间浪费真实物理块。
-      2. 所有空闲块 + `ref_cnt == 0` 的缓存块统一串在侵入式双向链表 `FreeKVCacheBlockQueue` 中（全程零对象分配，O(1) 摘除/插入）。
-      3. 【惰性驱逐（Lazy Eviction）】：块被 `free_blocks` 释放时**不抹除哈希、不清显存**，仅仅 `ref_cnt` 归零挂到队尾；
-         若下次请求（或刚被抢占的同一请求恢复调度）命中它，直接 `touch()` 从空闲队列 O(1) 摘回、`ref_cnt += 1` 零成本满血复活！
-         只有当显存真正耗尽、`get_new_blocks()` 从队头弹出该块分给别人覆写时，才调用 `_maybe_evict_cached_block()` 擦除旧哈希！
+    """控制面物理块号分配器与 prefix-cache 索引。
 
-    BlockPool that manages KVCacheBlocks.
-    It provides methods to allocate, free and cache the kv cache blocks. The
-    free_block_queue stores the free blocks in eviction order to enable
-    allocation, free, and cache eviction. The cached_block_hash_to_block
-    maps between block hash and cached block to support finding cached blocks
-    by their block hash.
+    ``blocks[k]`` 对应每个 worker 本地 KV 显存池中的第 k 页；本类不持有
+    显存。一个侵入式双向链表同时保存普通空闲块和 ``ref_cnt==0`` 的缓存
+    驱逐候选，因而可 O(1) 从队头分配、从中间 touch 命中块。
+
+    释放完整块时保留 hash 和 GPU 内容，并把它放到队尾；只有块号即将分给
+    新内容时才惰性删除旧 hash。这样空闲容量与前缀缓存使用同一批页，无需
+    预留固定缓存区。block 0 被保留为 null/padding 哨兵，不再分给普通请求；
+    它仍对应池中的保留 ID，不能理解成“完全没有 GPU 存储”。
 
     Args:
-        num_gpu_blocks: The number of blocks in the pool.
-        enable_caching: Whether to enable prefix caching.
-        hash_block_size: The block size of which the block hashes are computed.
-            The actual block size usually equals hash_block_size, but in cases
-            where different KV cache groups have different block sizes, the
-            actual block size can be a multiple of hash_block_size.
-        enable_kv_cache_events: Whether to enable kv cache events.
-        metrics_collector: Optional metrics collector for tracking block residency.
-        medium: Storage medium reported in KV cache events.
+        num_gpu_blocks: worker 容量分析得到的总页数，包含 null block。
+        enable_caching: 是否启用跨请求前缀索引。
+        hash_block_size: Request 计算链式 hash 的 token 粒度。
+        enable_kv_cache_events: 是否为外部消费者记录存储/删除事件。
+        metrics_collector: 可选的块驻留指标收集器。
+        medium: 事件中报告的存储介质。
     """
 
     def __init__(
@@ -178,30 +167,32 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         medium: str = MEDIUM_GPU,
     ):
+        """预创建固定数量的块元数据、空闲链表、hash 索引和 null block。
+
+        KVCacheCoordinator 初始化时调用一次。所有真实块对象从此不再创建或
+        销毁，只在链表、请求页表和 hash 表之间移动引用。初始链表按 block ID
+        排序，随后顺序由“无哈希优先复用、缓存块 LRU 驱逐”策略维护。
+        """
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
         self.medium = medium
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
-        # All kv-cache blocks.
+        # 每个元数据对象都回指本池，支持延迟释放列表混合多个池时分流。
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx, pool=self) for idx in range(num_gpu_blocks)
         ]
-        # Free block queue that constructs and manipulates a doubly linked
-        # list of free blocks (including eviction candidates when caching is
-        # enabled).
-        # [ROCM-TP2-QWEN2: STEP15-SCHEDULER-KVCACHE-BLOCKPOOL-READY]（续：`BlockPool` 零分配双向链表与 `Block 0` 空块哨兵）
-        # 初始化完成后：`self.blocks[0]` 被立即从 `free_block_queue` 弹出作为永久 `self.null_block`（供 Padding 行与滑窗过期块安全指向，防 GPU 访存越界）；
-        # 真正可分给 `req_0` 的空闲物理块从 `Block 1` 开始按序排列在双向链表队头，因此首次冷启动 Prefill 20 词必定分到 `[Block 1, Block 2]`！
+
+        # 链表初始含全部块。紧接着摘掉 ID 0 作为永久 null；若期间没有其他
+        # 分配，第一次请求会从 ID 1 开始取得块，但运行中绝不能依赖连续 ID。
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
-        # Cache for block lookup
+        # 正向 hash 索引和按 block_id 收集附加 partial hash 的反向索引。
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
 
-        # To represent a placeholder block with block_id=0.
-        # The ref_cnt of null_block is not maintained, needs special care to
-        # avoid freeing it.
+        # null block 只作为页表空洞/图填充的合法 ID；不进入正常 ref_cnt 和
+        # free queue 生命周期，释放代码也绝不能把它重新排队。
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
 
@@ -216,16 +207,18 @@ class BlockPool:
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
-        """Get the cached block by the block hash for each group in
-        `kv_cache_group_ids`, or None if cache miss for any group.
-        If there are duplicated blocks, we return the first block in the cache.
+        """按同一个前缀 hash 同时查询指定 group 的物理块候选。
+
+        hash key 会附加 group_id，防止不同布局误共享。只要任一 group 缺失就
+        返回 None，保证返回边界对这些 group 全部可用；有重复物理副本时任选
+        一个。返回块尚未 touch，可能 ``ref_cnt==0`` 且仍在 free queue。
 
         Args:
-            block_hash: The hash value of the block.
-            kv_cache_group_ids: The ids of the KV cache groups.
+            block_hash: 包含从序列起点到当前块的链式内容 hash。
+            kv_cache_group_ids: 必须在该边界同时命中的 group。
 
         Returns:
-            The cached blocks if exists, or None.
+            与 group_ids 顺序一致的候选块；任一 miss 时为 None。
         """
         cached_blocks = []
         for group_id in kv_cache_group_ids:
@@ -236,6 +229,7 @@ class BlockPool:
                 block_hash_with_group_id
             )
             if not block:
+                # 不返回部分结果，调用方只能采用所有请求 group 都有效的边界。
                 return None
             cached_blocks.append(block)
         return cached_blocks
@@ -250,30 +244,24 @@ class BlockPool:
         kv_cache_group_id: int,
         block_mask: list[bool] | None = None,
     ) -> None:
-        """Cache a list of full blocks for prefix caching.
-        This function takes a list of blocks that will have their block hash
-        metadata to be updated and cached. Given a request, it updates the
-        metadata for each block and caching it in the
-        `cached_block_hash_to_block`.
-        The block hashes values are computed by the Request object immediately
-        when it is created and when new tokens are appended.
+        """把请求页表中新填满的一段块发布到 prefix hash 索引。
+
+        SingleTypeKVCacheManager 传入上次已发布块数和当前完整块数，本函数只
+        处理半开区间 ``[num_cached_blocks, num_full_blocks)``。Request 已按
+        token 块预计算链式 hash；这里把 hash 绑定到物理块并插入反向索引，
+        不复制 GPU KV 数据，也不改变 ref_cnt。普通 Qwen2 的 mask 为 None，
+        因而每个完整真实块都可成为后续请求的命中入口。
 
         Args:
-            request: The request to cache the blocks.
-            blocks: All blocks in the request.
-            num_cached_blocks: The number of blocks that are already cached.
-            num_full_blocks: The number of blocks that are full and should
-                be cached after this function.
-            block_size: Number of tokens in each block.
-            kv_cache_group_id: The id of the KV cache group.
-            block_mask: Optional mask aligned with
-                ``blocks[num_cached_blocks:num_full_blocks]``. When provided,
-                blocks where the mask is False are skipped (treated like null
-                blocks). Used by groups whose ``find_longest_cache_hit`` only
-                consults a subset of blocks (e.g. SWA tail-window), so blocks
-                that can never serve a hit stay out of the prefix-cache hash
-                map.
+            request: 提供 token、预计算 hash 及事件附加键。
+            blocks: 本 group 的完整请求页表。
+            num_cached_blocks: 已扫描/发布到的逻辑块下标。
+            num_full_blocks: 当前完整块的结束下标。
+            block_size: 本 group 每页覆盖的 token 数。
+            kv_cache_group_id: 加入 hash key 的 group 编号。
+            block_mask: 可选的逐新块可达掩码；False 的稀疏块不发布。
         """
+        # decode 未跨整块边界时直接返回，这是最常见的热路径。
         if num_cached_blocks >= num_full_blocks:
             return
         new_full_blocks = blocks[num_cached_blocks:num_full_blocks]
@@ -282,26 +270,26 @@ class BlockPool:
             request.block_hashes, self.hash_block_size, block_size
         )
 
+        # resolve 后第 i 项标识“截至第 i 个 group 块末端”的完整前缀。
         new_block_hashes = block_hashes[num_cached_blocks:]
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
         for i, blk in enumerate(new_full_blocks):
-            # Some blocks may be null or masked out when enabling sparse attention
-            # like sliding window attention, or Mamba models with prefix-caching
-            # in align mode. We skip null blocks here.
+            # null 没有真实可复用内容；稀疏 mask=False 表示该位置即使有内容，
+            # lookup 规则也永远不会用到，插表只会浪费索引和驻留空间。
             if blk.is_null or (block_mask is not None and not block_mask[i]):
                 continue
             block_hash = new_block_hashes[i]
+            # 记录 hash 代表的累计 token 边界，统计/partial 晋升不能只靠块号算。
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
-            # Update and added the full block to the cache.
             block_hash_with_group_id = make_block_hash_with_group_id(
                 block_hash, kv_cache_group_id
             )
             if blk.block_hash is not None:
-                # The only valid case where a "new full block" already has a
-                # hash is partial->full promotion of the same cache block.
+                # 普通完整块第一次到这里应无 hash；已有 hash 的合法情况是同一
+                # 页先注册过块内 partial 边界，现在填满并晋升为 full 边界。
                 assert (
                     blk.block_hash_num_tokens is not None
                     and blk.block_hash_num_tokens < num_hash_tokens
@@ -674,27 +662,33 @@ class BlockPool:
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
-        """Get new blocks from the free block pool.
+        """从 free queue 队头取得块号，并把每块变为一个请求的独占引用。
 
-        Note that we do not check block cache in this function.
+        调用者通常已做容量预测，这里仍防御性检查。队头可能是无哈希空块，
+        也可能是最应驱逐的缓存块；后一种只有在确定要复用其 block ID 时才
+        删除旧 hash，这就是惰性驱逐。函数不主动按新请求内容查 prefix
+        cache；命中采用必须走 ``get_cached_block`` + ``touch``。
 
         Args:
-            num_blocks: The number of blocks to allocate.
+            num_blocks: 要从空闲计数中扣除的页数。
 
         Returns:
-            A list of new block.
+            按队列顺序取得、``ref_cnt==1`` 的块。
         """
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
+        # popleft_n 只改链表和计数，不创建新块对象。
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
+            # connector/offload 可能仍把 ref_cnt==0 的块当只读源；块号真正
+            # 复用前通知它停止读取。
             self._notify_reuse(ret)
 
-        # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
             for block in ret:
+                # 只有此刻才从 prefix 索引删除旧内容；释放时刻仍保留可命中性。
                 self._maybe_evict_cached_block(block)
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
@@ -736,15 +730,17 @@ class BlockPool:
         self.free_block_queue.append_n(released)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
-        """
-        If a block is cached in `cached_block_hash_to_block`, we reset its hash
-        metadata and evict it from the cache.
+        """删除指向一个物理块的所有 full/partial hash，并清空块 hash 元数据。
+
+        get_new_blocks 即将覆写旧内容、显式 connector 驱逐和全局清理路径会
+        调用。只改前缀索引，不改 ref_cnt/链表；因此正在使用的块也可被
+        “取消缓存”而继续服务原请求。返回值表示是否真的存在 hash。
 
         Args:
-            block: The block to evict.
+            block: 其旧内容不应再被新请求命中的物理块。
 
         Returns:
-            True if the block is evicted, False otherwise.
+            至少删除一个 hash 时为 True。
         """
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
@@ -759,16 +755,17 @@ class BlockPool:
         return True
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
-        """Touch a block increases its reference count by 1, and may remove
-        the block from the free queue. This is used when a block is hit by
-        another request with the same prefix.
+        """让新请求正式共享一组 prefix-cache 命中块。
+
+        lookup 阶段只取得候选；容量门禁成功后才调用这里。若块 ``ref_cnt=0``，
+        它仍是 free queue 中的驱逐候选，必须先 O(1) 摘链再加引用；若已有
+        请求持有，则只增加计数。hash 与 GPU 内容保持不变。
 
         Args:
-            blocks: A list of blocks to touch.
+            blocks: 即将加入新请求页表的连续命中块。
         """
         for block in blocks:
-            # ref_cnt=0 means this block is in the free list (i.e. eviction
-            # candidate), so remove it.
+            # null 不应来自 hash lookup；判断保留了底层哨兵的特殊生命周期。
             if block.ref_cnt == 0 and not block.is_null:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
@@ -780,14 +777,18 @@ class BlockPool:
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
-        """Free a list of blocks. The blocks should be ordered by their
-        eviction priority, where the first block will be evicted first.
+        """释放请求引用，并按是否可命中把归零块放到不同队列端。
+
+        输入顺序已经表达驱逐优先级；SingleType manager 会按请求尾到头传入。
+        每块先 ``ref_cnt -= 1``，只有降到 0 才重新成为可分配容量。无 hash
+        尾块 prepend 到队头以 LIFO 方式尽快覆写；带 hash 完整块 append 到
+        队尾，形成 LRU 式最长驻留。仍被其他请求共享的块不入队。
 
         Args:
-            ordered_blocks: A list of blocks to free ordered by their eviction
-                priority.
+            ordered_blocks: 从最应先驱逐到最应后驱逐的块迭代器。
         """
-        # Identify blocks with hash (LRU cache) and without it (never match APC)
+        # 延迟释放可能把多个 pool 的块拼在一起；先按 owner 分流，避免把块
+        # 挂进错误链表。
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
@@ -798,15 +799,14 @@ class BlockPool:
             block.ref_cnt -= 1
             if block.ref_cnt == 0 and not block.is_null:
                 if block.block_hash is None or not self.enable_caching:
-                    # LIFO reuse of non-cached blocks for better GPU locality.
+                    # 不可命中的页没有保留价值；优先复用也改善近期显存局部性。
                     blocks_to_evict_first.append(block)
                 else:
-                    # FIFO reuse of cached blocks for LRU eviction behavior.
+                    # hash 保持有效，放队尾让后续同前缀请求有更长命中窗口。
                     blocks_to_evict_last.append(block)
 
-        # Blocks to reuse first are prepended to the front of the free queue.
+        # 批量接口保持输入相对顺序，不在热路径逐块调整链表哨兵。
         self.free_block_queue.prepend_n(blocks_to_evict_first)
-        # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
@@ -831,14 +831,17 @@ class BlockPool:
             self._maybe_evict_cached_block(block)
 
     def reset_prefix_cache(self) -> bool:
-        """Reset prefix cache. This function may be used in RLHF
-        flows to invalid prefix caching after the weights are updated,
-        or used for resetting prefix caching status for benchmarking.
+        """在没有活动请求时清除所有 hash、指标和外部读取观察者。
+
+        权重变化后旧 KV 失效，不能只保留物理内容。重置要求除永久 null block
+        外所有块都已回到 free queue；否则清掉运行请求的 hash/观察者会破坏
+        生命周期，函数返回 False。成功后块仍为空闲，不重新创建链表。
 
         Returns:
-            bool: True if the prefix cache is successfully reset,
-            False otherwise.
+            安全完成重置时为 True；仍有在用块时为 False。
         """
+        # num_gpu_blocks 包含已从 free queue 永久摘除的 null block，所以正常
+        # 空闲状态的“非空闲块数”恰好为 1。
         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
         if num_used_blocks != 1:  # The null block is always marked as used
             logger.warning(
@@ -848,7 +851,7 @@ class BlockPool:
             )
             return False
 
-        # Remove all hashes so that no new blocks will hit.
+        # 先断开全局索引，使重置期间不可能再查到旧内容。
         self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block.clear()
         if self._reuse_watchers:
@@ -856,7 +859,7 @@ class BlockPool:
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
             )
 
-        # Remove all hashes from all blocks.
+        # 再清每块正向元数据，恢复 hash 索引与块对象的一致性。
         for block in self.blocks:
             block.reset_hash()
 
@@ -871,21 +874,20 @@ class BlockPool:
         return True
 
     def get_num_free_blocks(self) -> int:
-        """Get the number of free blocks in the pool.
+        """返回 free queue 中可立即分配或驱逐的页数。
 
-        Returns:
-            The number of free blocks.
+        其中既含无内容空块，也含 ``ref_cnt==0``、仍可 prefix 命中的缓存块；
+        两者都能被 get_new_blocks 使用，所以都是可分配容量。
         """
         return self.free_block_queue.num_free_blocks
 
     def get_usage(self) -> float:
-        """Get the KV cache usage.
+        """返回被活动引用占用、暂时不能分配的真实页比例。
 
-        Returns:
-            The KV cache usage (between 0.0 and 1.0).
+        分母排除永久 null block，分子由 free queue 反推。已缓存但 ref_cnt==0
+        的页算空闲，因为压力来临时可立即惰性驱逐；因此这不是“仍含有效缓存
+        内容”的比例，而是调度容量使用率。
         """
-
-        # Subtract 1 to account for null block.
         total_gpu_blocks = self.num_gpu_blocks - 1
         if not total_gpu_blocks:
             return 0

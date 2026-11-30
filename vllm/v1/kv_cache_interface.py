@@ -154,11 +154,15 @@ class SparseCacheRole(str, Enum):
 
 @dataclass(frozen=True)
 class KVCacheSpec:
-    """
-    A base class for specifying the KV cache format of one layer.
+    """一个 KV cache group 的块几何与存储语义基类。
+
+    控制面 manager 用 ``block_size`` 把 token 长度换算为页数；worker 用具体
+    子类的 heads、state bytes 和布局计算每页 VRAM 大小。普通 Qwen2 的
+    FullAttentionSpec 表示每 token 的 K/V，且所有 decoder 层可归为同一
+    group。对象冻结，保证 Scheduler 与 worker 共享的几何不会运行中漂移。
     """
 
-    # number of tokens in a block
+    # 一个控制面 manager 页覆盖的 token 数。
     block_size: int
 
     @property
@@ -352,21 +356,16 @@ def create_kv_cache_views(
     kv_cache_tensor: KVCacheTensor,
     kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
-    """【把一维字节大仓库 `raw` 切成每一层的 4D 格子视图 `[B, H, N, C]`】
-    具象数字例子（假设模型 2 层，`num_blocks=10` 个物理块，`num_kv_heads=2`，每块装 `block_size=4` 个词，`head_dim=128`，bf16）：
-      - 每一层拿到的 `cache_logical` 逻辑形状都是 `[10, 2, 4, 256]`：
-        * 维度 0 (`B=10`) : 物理块编号（Block 0 ~ Block 9，好比 10 个房间）
-        * 维度 1 (`H=2`)  : KV 头编号
-        * 维度 2 (`N=4`)  : 每个房间里的 4 个词座位（offset 0 ~ 3）
-        * 维度 3 (`C=256`): 前 128 个数存 Key 向量，后 128 个数存 Value 向量！
-      - 注意：虽然逻辑形状固定写成 `[B, H, N, C]`，但 `compute_layout_strides` 会根据决议出的 `layout`
-        （例如 FlashAttention 默认选 `LBNHC` 即 `NHD`）设置底层物理步长，使得后续 `.transpose(1, 2)` 变成
-        `[10, 4, 2, 256]` 时在物理显存上恰好是完全连续的！
+    """把 flat int8 backing 零拷贝切成每层逻辑 ``[B,H,N,C]`` 视图。
 
-    View a flat int8 buffer as one 4D ``[B, H, N, C]`` view per layer.
+    B 是 kernel block ID，因而 Scheduler 下发的物理 block ID 最终索引这一
+    维；H/N/C 的物理顺序由 ``layout`` 转换为 stride，而不要求 backing
+    真按逻辑轴连续。第 l 层第 b 页地址为 tensor offset 加
+    ``l*layer_stride + b*block_stride``。
 
-    Block ``b`` of layer ``l`` starts at the tensor offset plus its layer and
-    block stride contributions.
+    manager block 若拆成多个 kernel block，B 维按 ratio 扩大；只有每个
+    manager 页在 backing 中致密且无层间 padding 时才能等距拆分，否则拒绝
+    构造，避免控制面页号与内核页号产生错误地址。
     """
     num_layers = len(kv_cache_tensor.layers)
     layer_stride = kv_cache_tensor.layer_stride
@@ -376,9 +375,8 @@ def create_kv_cache_views(
     )
     ratio = shape_bytes[0] // num_blocks
     if ratio > 1:
-        # Kernel blocks subdivide a manager block into `ratio` equal pieces, so
-        # they sit a constant stride apart only if a block is one dense page: no
-        # padding at its end, and no other layer's page before the next block.
+        # 一个 manager 页拆成 ratio 个 kernel 页后，它们必须等距连续；若
+        # block stride 跨过 padding/其他层，简单乘页号会错误寻址。
         dense_page_size = prod(compute_layer_kv_cache_shape_bytes(spec, 1)[1:])
         if block_stride != dense_page_size:
             raise ValueError(
@@ -406,6 +404,7 @@ def create_kv_cache_views(
     )
     dtype = getattr(spec, "dtype", None)
 
+    # as_strided 只创建元数据 view，不分配或复制 KV backing。
     view_5d = torch.as_strided(
         raw,
         size=logical_shape,
@@ -1405,9 +1404,11 @@ class KVCacheGroupRole(str, Enum):
 
 @dataclass
 class KVCacheGroupSpec:
-    """
-    Represents a group of model layers that share the same KV cache block table.
-    These layers are regarded as one layer in the KV cache manager.
+    """共享一张逻辑 block table 的模型层集合。
+
+    group 内每层有独立 KV 数据视图，但同一 token 使用相同物理 block ID 和
+    页内 offset，所以控制面可把整组当作一个 manager。普通 Qwen2 所有
+    decoder self-attention 层通常在唯一 FullAttention group 中。
     """
 
     # The names of model layers in this group
@@ -1427,13 +1428,12 @@ class KVCacheGroupSpec:
 
 @dataclass
 class KVCacheConfig:
-    """
-    【EngineCore 显存压测后生成、同时驱动 Scheduler 控制面与 Worker 数据面的核心契约】
-    包含三大件：
-      1. `num_blocks`       : 显存池总共切出了多少个物理块（传给 `BlockPool`）。
-      2. `kv_cache_tensors` : Worker 端如何在单块 `int8` 显存上用 `as_strided` 切出每层视图。
-      3. `kv_cache_groups`  : 哪些层共用同一张页表（纯 Llama 只有 1 组；Gemma3/Jamba 等混合模型有多组）。
-    The KV cache configuration of a model.
+    """显存容量分析后生成的控制面与数据面共同契约。
+
+    ``num_blocks`` 决定 Scheduler BlockPool 和每个 worker 物理池的同号页数；
+    ``kv_cache_tensors`` 描述 backing 的 offset/stride；``kv_cache_groups``
+    描述哪些层共享页表及块语义。若三者任一端理解不一致，block ID 会指向
+    错误显存，因此运行期只传 ID，不再重复推导布局。
     """
 
     num_blocks: int

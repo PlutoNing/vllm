@@ -306,17 +306,17 @@ def chunked_prefill_paged_decode(
     is_block_table_ptr: bool = False,
     causal: bool = True,
 ):
-    """【ROCM_ATTN 核心前向调度器：无需重排 Batch 的“Prefill + Decode 两棒接力”机制】
-    对比 `FLASH_ATTN`（单内核全包）和 `FLASHINFER`（先在 CPU 重排切片再调两个内核），本函数展示了第三种工程范式——**GPU 侧按 `query_len` 原地掩码过滤接力**：
-      - **第一棒（处理所有 `query_len > 1` 的 Prefill / Chunked Prefill 请求）**：
-        只要当前混合 Batch 中 `max_query_len > 1`，就启动 Triton 内核 `context_attention_fwd(..., skip_decode=True)`。
-        注意 `skip_decode=True`：该内核每个 CTA 处理一个序列时先读 `query_start_loc`，发现 `q_len == 1` 就立刻 `return` 不动 `output`！
-      - **第二棒（处理所有 `query_len == 1` 的 Decode 请求）**：
-        检查当前配置是否满足 AMD 手写 HIP C++ PagedAttention 内核的硬约束 (`use_rocm_custom_paged_attention` + 紧凑布局 + 2的幂次块大小)：
-          * **满足 (Fast Path)**：分配每 256 个 KV token 一段的 Split-KV 临时归约缓冲区 (`tmp_output`, `exp_sums`, `max_logits`)，
-            调用 `ops.paged_attention_rocm`（`csrc/rocm/attention.cu`，内部同样利用 `query_start_loc` 自动跳过 `q_len > 1` 的 Prefill 行！）。
-          * **不满足 (Fallback Path)**：例如开启了滑动窗口、Sinks、非标 `head_size` 或混合模型大 `block_size`（如 544/2048），
-            自动回退到上方的 `kernel_paged_attention_2d(..., filter_by_query_len=True)`，用 Triton 完美兼容任意步长与逻辑子块寻址！
+    """在一个混合 batch 中分别处理多 token prefill 与单 token decode。
+
+    若存在 query_len>1 的请求，先启动 context_attention_fwd，并用
+    ``skip_decode=True`` 让它跳过 decode 行。随后 decode 路径根据 dtype、
+    head/block size、GQA 比例、滑窗和物理 stride 等运行时条件选择原生 HIP
+    paged attention 或 Triton fallback；两者都按 query_start_loc 跳过
+    prefill 行，因此无需在 CPU 重排 batch。
+
+    ``block_table`` 是 Scheduler block ID 经 worker gather 后的设备页表；
+    kernel 对每个历史逻辑页查出物理页，再从 key_cache/value_cache 读取。
+    是否走 HIP 快路径与具体 Qwen2 变体及配置有关，9070 XT 上也不能静态保证。
     """
     if sm_scale is None:
         sm_scale = 1.0 / (query.shape[2] ** 0.5)
@@ -326,12 +326,8 @@ def chunked_prefill_paged_decode(
     if sliding_window is None or sliding_window <= 0:
         sliding_window = 0
 
-    # [ROCM-TP2-QWEN2: STEP31-ROCM-PREFILL-TRITON-ATTN-READ]（续：第一棒——Prefill / 混合批次中所有 `q_len > 1` 请求走 Triton FlashAttention）
-    # 明确结论：
-    #   - 在 `req_0` 的 **Prefill 步**（`max_query_len == 20 > 1`）：命中下方 `if` 启动 Triton `context_attention_fwd(..., skip_decode=True)`！
-    #     它在 AMD GPU 片上 LDS + VGPR 中按 `block_table = [[1, 2]]` 搬出 `Block 1`（16词）与 `Block 2`（4词），利用 GQA 7:1 头映射
-    #     （TP0 的 Q0~Q6 共享读 KV0，Q7~Q13 共享读 KV1）和下三角 Causal Mask 流式做 Online Softmax，把 `[20, 14, 128]` 结果写入 `output`！
-    #   - 在纯 **Decode 步**（`max_query_len == 1`）：下方 `if max_query_len > 1:` 直接为 `False` **零开销跳过**，直奔下方第二棒！
+    # 20-token prefill 时 max_query_len=20，会进入 context kernel；纯单 token
+    # decode 时为 1，完全跳过该调用。混合 batch 中 kernel 自行过滤 decode 行。
     if max_query_len > 1:
         context_attention_fwd(
             q=query,
@@ -365,8 +361,7 @@ def chunked_prefill_paged_decode(
     num_queries_per_kv = num_query_heads // num_kv_heads
     head_size = query.shape[2]
 
-    # Conversion of FP8 Tensor from uint8 storage to
-    # appropriate torch.dtype for interpretation by Triton
+    # FP8 backing 可能以 uint8 持有；view 只改变解释类型，不移动 KV 数据。
     if "fp8" in kv_cache_dtype:
         assert key_cache.dtype in [torch.uint8, current_platform.fp8_dtype()]
         assert value_cache.dtype in [torch.uint8, current_platform.fp8_dtype()]
@@ -400,23 +395,15 @@ def chunked_prefill_paged_decode(
         sinks,
     )
     has_native_layout = has_native_kv_cache_layout(key_cache, value_cache)
-    # Force Triton for non-standard blocks like Qwen3's 544 and for
-    # stride-padded hybrid layouts. The latter use reshape_and_cache_flash
-    # during cache update, so keep decode on the matching stride-aware path.
+    # 原生 HIP 内核要求 2 的幂次块和紧凑布局；若 KV 写入已因 stride/padding
+    # 走 Triton，读取也必须走相同的 stride-aware 语义。
     is_pow2 = block_size > 0 and (block_size & (block_size - 1) == 0)
     if not is_pow2 or not has_native_layout:
         use_custom = False
 
-    # [ROCM-TP2-QWEN2: STEP39-ROCM-DECODE-HIP-PAGED-ATTENTION]
-    # 【第二棒——Decode 步 100% 命中 `use_custom == True` 进入 AMD 手写 HIP C++ PagedAttention！】
-    # 先核对 `Qwen2-7B` (`TP=2`) 能否通过 `vllm/platforms/rocm.py -> use_rocm_custom_paged_attention` 严苛审核：
-    #   - `sliding_window == 0`（默认关闭滑窗）、`dtype` 为 FP16/BF16、`head_size == 128`、`block_size == 16`、`kv_cache_dtype == "auto"`、`sinks is None`；
-    #   - 最容易踩坑的 GQA 比例检查：`num_queries_per_kv = 14 // 2 = 7`！无论在 CDNA (`1 <= 7 <= 16`) 还是 RDNA4 `gfx1201` (`3 <= 7 <= 16`) 上**全部完美达标**！
-    #   - 因此 `use_custom == True`！分配每 256 个历史 KV 词一段的 Split-KV 归约缓冲 `tmp_output` / `exp_sums` / `max_logits`，
-    #     直调 `ops.paged_attention_rocm` -> `csrc/rocm/attention.cu:paged_attention`！
-    #   - （注：在刚跑完第一棒的纯 Prefill 步，代码虽也会顺着往下调一次 `ops.paged_attention_rocm`，但核函数第一行读 `query_start_loc=[0, 20]`
-    #      发现 `q_len == 20 > 1` 会立即 `return` 空跑退出，绝不会改写第一棒算好的 `output`！）
     if use_custom:
+        # 每 256 个历史 token 一个 split-KV partition；临时输出与 softmax
+        # 统计供 HIP 内核归约长上下文。内核按 query_start_loc 跳过 prefill 行。
         _PARTITION_SIZE_ROCM = 256
         max_num_partitions = (
             max_seq_len + _PARTITION_SIZE_ROCM - 1
@@ -462,12 +449,8 @@ def chunked_prefill_paged_decode(
             " falling back to Triton implementation."
         )
         real_block_size = value_cache.shape[3]
-        # The standard model directly uses the original block_size.
-        # Non-standard 544 uses 32 to accommodate integer division logic.
-        # Cap at 128 to avoid exceeding GPU shared memory limits
-        # (e.g. hybrid Mamba models inflate block_size to 2048).
-        # The kernel handles TRITON_BLOCK_SIZE != PHYSICAL_BLOCK_SIZE
-        # via the l_block_idx/internal_offsets addressing logic.
+        # Triton tile 最多 128 token，非 2 次幂物理页使用 32-token 逻辑 tile；
+        # kernel 再用 l_block_idx/internal_offsets 映射回真实物理页和页内偏移。
         MAX_TRITON_BLOCK_SIZE = 128
         TRITON_BLOCK_SIZE = min(block_size, MAX_TRITON_BLOCK_SIZE) if is_pow2 else 32
         if is_block_table_ptr:

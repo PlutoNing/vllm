@@ -579,24 +579,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
-        """【v0.30 NVIDIA GPU 默认执行器：GPUModelRunner V2 初始化 KV Cache 全流程】
-        核心完成 4 件事：
-          1. `init_attn_backend`：按层分组实例化 `AttentionMetadataBuilder`，决议 `kernel_block_sizes` 与 CUDA Graph 等级。
-          2. 构造 `self.block_tables = BlockTables(...)`：预分配持久化页表缓冲区（`StagedWriteTensor` + `UvaBackedTensor`）与 `slot_mappings`。
-          3. `init_kv_cache` -> `allocate_kv_cache` + `bind_kv_cache_to_layers`：分配唯一整块 `int8` 显存，按层切出 4D 视图挂到 `layer.kv_cache`。
-          4. 若启用了 `KVConnector`（CPU Offloading / NIXL / Mooncake），把 `kv_caches_dict` 注册给 `ActiveKVConnector` 做异步 DMA/RDMA 传输。
+        """在每个 GPU worker 上建立物理 KV 池、页表和 attention 元数据。
+
+        Engine 完成显存容量分析后调用。先按每层已选择的 backend 聚合
+        AttentionGroup 并协商 kernel block size，再创建设备常驻 BlockTables，
+        最后一次性分配 KV 显存并把各层视图绑定到 Attention 模块。此路径同时
+        服务 CUDA 与 ROCm；9070 XT 最终选 ROCM_ATTN、AITER 或其他 backend
+        取决于运行配置和平台能力，不能在这里固定假设。
         """
-        # GPUWorker finalizes the PD interleave before KV cache initialization.
-        # [ROCM-TP2-QWEN2: STEP13-ALLOCATE-KVCACHE-AND-BLOCKTABLES]
-        # 【纠偏与实锤：ROCm + Qwen2 同样走这个 `GPUModelRunner` V2 初始化 KV Cache 与 HIP Graph 管理器！】
-        # 注意上方已有旧注释写了“NVIDIA GPU 默认执行器”，这里必须以真实代码为准挑明：
-        # 在 v0.30 中，`VllmConfig.use_v2_model_runner` 对 ROCm + Qwen2 返回 `True`，所以 TP0 和 TP1 真实执行的就是本方法！
-        # 下方按顺序落地三件核心资产：
-        #   1) `init_attn_backend`：将 Qwen2 全部 28 层聚合为 1 个 `AttentionGroup`（后端为 `RocmAttentionBackend`），
-        #      实例化 `RocmAttentionMetadataBuilder`（汇报 `_cudagraph_support = AttentionCGSupport.ALWAYS`）；
-        #   2) `self.block_tables = BlockTables(...)`：在每张 GPU 上预分配形状 `[max_num_reqs, max_num_blocks]` 的常驻页表与 `slot_mappings`；
-        #   3) `self.cudagraph_manager = ModelCudaGraphManager(...)` + `init_kv_cache(...)`：决议出 `FULL_AND_PIECEWISE` 图模式，
-        #      随后跳入 `vllm/v1/worker/utils.py -> allocate_kv_cache` 一次性包下整块 VRAM 并将 28 个视图挂上各层 `layer.kv_cache`！
+        # GPUWorker 已在进入这里前固定 PD/CP 拓扑；深拷贝后可在 worker 内按
+        # backend 要求调整布局，而不污染 Scheduler 持有的配置。
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
@@ -621,8 +613,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec
             )
             slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
-            # Let each cache type account for CP. Attention KV is DCP-sharded,
-            # while Mamba/GDN recurrent state is replicated across DCP ranks.
+            # 每种 cache 自己计入 CP：attention KV 可跨 DCP rank 分片，而递归
+            # 状态通常复制。Qwen2 单卡时就是 ceil(max_model_len/block_size)。
             max_num_blocks = spec.max_num_blocks_per_req(
                 self.vllm_config, block_table_max_model_len
             )
@@ -646,7 +638,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_attn_layer_names = None
         if isinstance(self.speculator, DraftModelSpeculator):
             draft_attn_layer_names = self.speculator.draft_attn_layer_names
-        # Metadata builders select attention kernels that need JIT warmup.
+        # 实际 backend 早已由各 Attention 层选择；这里按
+        # (backend, spec, Q-head 数) 聚组并构造 metadata builder，同时协商
+        # 每组所有 backend 都支持的 kernel block size。
         with self.jit_warmup_registry.activate():
             (
                 self.attn_groups,
@@ -758,7 +752,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # to its own attention support.
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-        # Capture warmup providers that depend on allocated KV-cache strides.
+        # 物理分配在页表几何和图模式确定后进行。init_kv_cache 将大块显存切为
+        # 各 layer view 并绑定；控制面 block_id 的第一维正是这些 view 的页维。
         with self.jit_warmup_registry.activate():
             kv_caches_dict = init_kv_cache(
                 self.compilation_config.static_forward_context,
@@ -1135,9 +1130,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.postprocess_sampled(**outputs)
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
-        """【增量状态同步 ①：新请求（Prefill 首步）入场】
-        v0.30 不再每步重传全量 `block_table`！只有新请求首步才会通过 `scheduled_new_reqs` 传完整初始 `block_ids`，
-        这里以 `overwrite=True` 暂存写入该请求槽位对应的 `self.block_tables` 行。
+        """为新/恢复请求建立 worker 常驻状态并覆盖写入完整 KV 页表。
+
+        SchedulerOutput 已包含 token、采样配置和完整 block IDs。runner 分配稳定
+        ``req_index``，写各子系统状态，并用 ``overwrite=True`` 从页表列 0
+        暂存整行。真正设备写稍后与其他请求差量一起 apply，后续 decode 不再
+        重传完整 prompt/页表。
         """
         for new_req_data in scheduler_output.scheduled_new_reqs:
             assert new_req_data.prefill_token_ids is not None
@@ -1196,17 +1194,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.sampler.apply_staged_writes()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        """【增量状态同步 ②：在跑老请求（Decode / 续算 Chunked Prefill）增量追加块号】
-        Decode 大多数步老块未满，`req_new_block_ids` 为 `None`（零页表拷贝！）；
-        只有当老块恰好填满、跨越 `block_size` 边界新分了块时，才以 `overwrite=False` 把新 `block_id` 追加到该请求页表行末尾！
+        """把持续运行请求的计算进度和 KV 页表差量合入 worker 状态。
+
+        普通 decode 未跨块边界时 ``new_block_ids`` 为 None，只更新已算长度；
+        跨边界时以 ``overwrite=False`` 追加新页号。显式 table_updates 用于
+        完整替换并优先于差量。随后先清零新页、再执行 partial-hit CoW，
+        保证前向读写看到初始化完成的目标页。
         """
-        # Add new blocks and update num_computed_tokens for the existing requests.
-        # [ROCM-TP2-QWEN2: STEP37-DECODE1-GPU-LAST-TOKEN-CHAINING]（关卡 1：Decode 步增量页表同步——未满块 vs 跨块边界对比）
-        # 代入 `req_0`（`block_size=16`，Prefill 已分 `[Block 1, Block 2]` 共 32 个槽位，已用 20 个槽位）：
-        #   - Decode 第 1~12 步（算第 21~32 个词）：`Block 2` 未满，`Scheduler` 发来的 `reqs.new_block_ids` 为 `[None]`，
-        #     下方 `if req_new_block_ids is not None` 为 `False` -> **零页表写入、零 H2D 拷贝**，仅更新 CPU 侧 `num_computed_tokens_np` 上界！
-        #   - Decode 第 13 步（算第 33 个词，跨越 32 槽边界！）：`Scheduler` 新分 `Block 3`，发来 `reqs.new_block_ids = [([3],)]`，
-        #     命中下方 `if` 调 `self.block_tables.append_block_ids(0, ([3],), overwrite=False)`，把 `3` 暂存并在 `apply_staged_writes` 刷入页表第 2 列（变成 `[1, 2, 3]`）！
         reqs = scheduler_output.scheduled_cached_reqs
         table_updates = scheduler_output.block_table_updates or {}
         for req_id, block_ids in table_updates.items():
@@ -1394,7 +1388,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
 
         # Get prefill tokens if any.
-        # [ROCM-TP2-QWEN2: STEP24-TRITON-PREPARE-PREFILL-INPUTS]
         # 【GPU 原地拼装一维扁平输入三连击：Prefill 填词 -> 算位置与序列长 -> 串接上一步采样词与 Logits 索引】
         # 彻底告别旧版在 CPU 拼大数组每步 H2D 传 `input_ids` 和 `positions` 的瓶颈！看清下方三个 Triton 核函数的分工：
         #   1) `if batch_req_state.has_prefill: prepare_prefill_inputs(...)`：
@@ -1515,23 +1508,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def prepare_attn(
         self, input_batch: InputBatch
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        """【每步前向算 Attention 前：用两个 Triton 小核函数准备“读页表”与“写槽位”】
-        1. `gather_block_tables`   : 按本步活跃请求的 `idx_mapping`，从全局持久化页表中收集出紧凑的 `input_block_tables`（供读历史 KV）。
-        2. `compute_slot_mappings` : 根据每个输入词的句内位置 `positions` 算出 `slot_id = block_id * block_size + offset`（供写新算出的 KV）。
+        """准备 attention 读取历史 KV 的紧凑页表和写入新 KV 的槽位。
+
+        gather 按本步 batch 顺序从稳定请求页表收集行；slot mapping 按每个
+        token 的绝对序列位置查页表并算物理槽。两者都是设备端小内核，结果
+        随后按 layer/group 交给实际 attention backend。
         """
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
 
-        # [ROCM-TP2-QWEN2: STEP25-TRITON-GATHER-BLOCKTABLE-AND-SLOTMAP]
-        # 【Attention 前置寻址准备：双卡各自生成完全镜像一致的“读页表”与“写槽位”】
-        # 代入 `req_0` 在 Prefill 步（20 词，页表 `[1, 2]`）与 Decode 第 1 步（1 词 `pos=20`，页表仍为 `[1, 2]`）的实际输出：
-        #   1) `gather_block_tables` -> 输出 `block_tables = (tensor([[1, 2, 0, ...]], dtype=int32),)`（供 `ROCM_ATTN` 读全量历史+新 KV）；
-        #   2) `compute_slot_mappings` -> 公式 `slot_id = block_id * 16 + (pos % 16)`：
-        #      - Prefill 步（`positions=[0..19]`）：输出 `[16, 17, ..., 31, 32, 33, 34, 35]`（前 16 词进 `Block 1`，后 4 词进 `Block 2` 的 `0~3` 槽）；
-        #      - Decode 第 1 步（`positions=[20]`）：`20 // 16 = 1` 查得 `Block 2`，`20 % 16 = 4` -> 输出 `[36]`（进 `Block 2` 的第 4 槽）；
-        #      - Decode 第 13 步（`positions=[32]`，页表刚追加 `Block 3` 变成 `[1, 2, 3]`）：`32 // 16 = 2` 查得 `Block 3`，`32 % 16 = 0` -> 输出 `[48]`！
-        #      - 所有超出真实词数的 HIP Graph Padding 尾部槽位全部填 `PAD_SLOT_ID = -1`，确保写缓存核函数遇到 `-1` 直接 `return` 不踩脏显存！
-        # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
+        # 例如 block_size=16、页表 [7, 3]、decode position=20：读表仍提供
+        # [7, 3] 作为历史页，写槽为 3*16+4=52。图 padding 槽位统一为 -1，
+        # KV 写内核据此跳过；实际页号不要求连续。
         block_tables = self.block_tables.gather_block_tables(
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
@@ -1694,19 +1682,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        """执行一个 SchedulerOutput 对应的设备前向阶段。
+
+        真实请求先删除结束状态、建立新请求、追加老请求页表差量，再一次性把
+        staged writes 刷入设备。随后构造输入、紧凑块表、slot mappings 和
+        attention metadata，调用模型；每层 backend 用 slot mapping 写新 KV，
+        用块表读取历史 KV。采样是否在本调用完成取决于 runner/流水配置。
+        """
         if not dummy_run:
-            # [ROCM-TP2-QWEN2: STEP23-RUNNER-ADD-REQ-AND-CG-DISPATCH]
-            # 【Worker 执行前向第一阶段 `execute_model`：状态同步 -> 图档位匹配 -> 执行/回放模型 -> 暂存 `ExecuteModelState` 返回 `None`】
-            # 注意 MRV2 最容易看懵的设计：本函数跑完 28 层 Qwen2 后在末尾**直接 `return None`**，并不在这里采样！
-            # 原因是把采样拆到了紧随其后的第二条 RPC `sample_tokens` 中，以便与 `EngineCore` CPU 侧构造 `grammar_output` 并行重叠！
-            # 下方 6 行状态预处理契约：
-            #   - Prefill 首步：`scheduled_new_reqs` 非空，`add_requests` 为 `req_0` 分配 `req_index=0`，将 20 个 prompt 词拷入 GPU，
-            #     并以 `overwrite=True` 把初始页表 `([1, 2],)` 暂存进 `block_tables`，再由 `apply_staged_writes()` 一把刷入显存；
-            #   - Decode 后续步：`scheduled_new_reqs` 为空，`update_requests` 处理 `scheduled_cached_reqs`（未跨块时零动作，跨块时追加新块号）；
-            #   - 随后 `dispatch_cg_and_sync_dp` 决议图模式：
-            #     * Prefill 步（`num_tokens=20, max_query_len=20 > 1, uniform_decode=False`） -> 走下方 `else` 分支 `CUDAGraphMode.PIECEWISE`（或 Eager）；
-            #     * Decode 步（`num_tokens=1, max_query_len=1, uniform_decode=True`） -> 命中 `CUDAGraphMode.FULL`，走下方 `if batch_desc.cg_mode == CUDAGraphMode.FULL:` 单指令 `run_fullgraph` 极速回放！
-            # Update the request states.
+            # 顺序不能颠倒：先处理跨 PP 输出和结束请求，释放 worker 请求槽；
+            # 再加入新请求/更新旧请求，最后统一提交页表写。所有这些都发生在
+            # prepare_attn 和模型前向之前。
             self.update_pp_decode_requests()
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
@@ -1781,6 +1767,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc
             )
+            # 此处产生的数据把 Scheduler 的逻辑 token 位置连接到每层物理
+            # KV 页，是控制面分块与 attention 内核之间的直接接口。
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba "align" pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -2101,14 +2089,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
 
         # Last rank: sample tokens
-        # [ROCM-TP2-QWEN2: STEP33-SAMPLE-TOKENS-LMHEAD-ALLGATHER]
         # 【Worker 执行第二阶段 `sample_tokens`：切最后 1 词算全词表 Logits -> 双卡确定性采样 -> 异步 D2H + GPU 原地状态自更新】
         # 从上一条 RPC 留下的 `self.execute_model_state` 取出 `[N, 3584]` 的 `hidden_states`（Prefill `N=20`，Decode `N=1`）：
         #   1) `self.sample(...)`：先用 `sample_hidden_states = hidden_states[input_batch.logits_indices]` 只抽出每个请求最后 1 个词（`[1, 3584]`）！
         #      再调 `self.model.compute_logits(sample_hidden_states)` -> `ParallelLMHead` 半词表投影 `[1, 76032]` + TP=2 `AllGather` 拼成 `[1, 152064]`，
         #      送入 `self.sampler` 采样得到 `sampled_token_ids [1, 1]`（例如 `tok_20`）；
-        #   2) `async_output = AsyncOutput(...)`（见 `STEP35`）：在独立 `output_copy_stream` 上启动非阻塞 D2H 拷贝并打上 `copy_event`；
-        #   3) `self.postprocess_sampled(...)`（见 `STEP35`）：**刻意排在创建 `AsyncOutput` 之后**（让 DMA 拷贝与后处理核函数并行！），
+        #   2) `async_output = AsyncOutput(...)`：在独立 `output_copy_stream` 上启动非阻塞 D2H 拷贝并打上 `copy_event`；
+        #   3) `self.postprocess_sampled(...)`：刻意排在创建 `AsyncOutput` 之后，让 DMA 拷贝与后处理核函数并行，
         #      在主流发射 `_post_update_kernel` 直接把 `tok_20` 写进 GPU 常驻 `last_sampled_tokens[0]` 并把 `num_computed_tokens.gpu[0]` 加到 `20`（Decode 1 后加到 `21`），
         #      从而让紧随其后的下一步 Decode 直接在 GPU 内部闭环拿到输入词！
         draft_hidden_states = hidden_states

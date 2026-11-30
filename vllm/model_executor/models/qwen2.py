@@ -109,7 +109,7 @@ class Qwen2MLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x):
-        # [ROCM-TP2-QWEN2: STEP32-QWEN2-OPROJ-MLP-ROW-ALLREDUCE]（续：MLP 列切 + 行切契约）
+        # MLP 的列并行/行并行切分与 attention 投影遵循相同 TP 约束。
         # 代入 `Qwen2-7B` (`TP=2`, Prefill `N=20` / Decode `N=1`)：
         #   1) `self.gate_up_proj(x)`（`MergedColumnParallelLinear`, `bias=False`，零跨卡通信）：
         #      输入复制态 `[N, 3584]`，TP0 用前半 Gate(9472)+前半 Up(9472) 权重算出局部 `[N, 18944]`，TP1 用后半权重算出另一半 `[N, 18944]`；
@@ -123,6 +123,13 @@ class Qwen2MLP(nn.Module):
 
 
 class Qwen2Attention(nn.Module):
+    """Qwen2 单层 GQA self-attention 的投影、RoPE 与分页注意力封装。
+
+    本类只计算当前调度步的新 token Q/K/V；历史 K/V 由 ``Attention`` 根据
+    forward context 中的 block table 从持久 KV cache 读取。底层是 ROCm
+    还是 CUDA、使用哪个具体 backend，由 Attention 构造时的平台选择决定。
+    """
+
     def __init__(
         self,
         hidden_size: int,
@@ -138,6 +145,12 @@ class Qwen2Attention(nn.Module):
         qk_norm: bool = False,
         rms_norm_eps: float = 1e-6,
     ) -> None:
+        """按 TP 拆分 Q/KV heads，并构造可绑定 paged KV cache 的 Attention。
+
+        单张 9070 XT 时 tp_size=1，本实例持有全部 Q/KV heads；TP>1 时 Q heads
+        必须均分，KV heads 足够时均分、不足时在 rank 间复制。每个 rank 的
+        KV cache 页号仍与 Scheduler 同步，但页内只存本 rank 负责的 heads。
+        """
         super().__init__()
         self.hidden_size = hidden_size
         tp_size = get_tensor_model_parallel_world_size()
@@ -161,16 +174,9 @@ class Qwen2Attention(nn.Module):
         self.dual_chunk_attention_config = dual_chunk_attention_config
         self.qk_norm = qk_norm
 
-        # [ROCM-TP2-QWEN2: STEP11-QWEN2-TP2-MODEL-SHARDING]
-        # 【Qwen2Attention 在 TP=2 下的头切分账本与 Qwen2 专属 `bias=True` 特征】
-        # 代入 `Qwen2-7B`（总 Q 头 `28`、总 KV 头 `4`、`head_dim=128`、`tp_size=2`）：
-        #   - Q 头切半：`self.num_heads = 28 // 2 = 14`（TP0 管 Q0~Q13，TP1 管 Q14~Q27），`self.q_size = 14 * 128 = 1792`；
-        #   - KV 头切半：因 `total_num_kv_heads(4) >= tp_size(2)`，命中 `if` 分支不复制而直接均分：`self.num_kv_heads = 4 // 2 = 2`
-        #     （TP0 只存和算 KV0~KV1，TP1 只存和算 KV2~KV3；注意若某小模型总 KV 头只有 1 个 `< tp_size=2`，则会走 `else` 分支在两张卡上各复制 1 份 KV 头！）；
-        #   - `self.qkv_proj`（`QKVParallelLinear`）：注意 `bias=True`（这是 Qwen2 与 Llama 最显著的结构差异：Qwen2 的 Q/K/V 线性层带偏置，`o_proj` 不带偏置！），
-        #     加载权重时 `hf_to_vllm_mapper` 自动把 HF 分散的 `q_proj`/`k_proj`/`v_proj` 权重与偏置按当前 `tp_rank` 切片并拼成单个 `[2304, 3584]` 连续矩阵，一次 GEMM 算完 QKV！
-        #   - `self.attn`（`Attention`）：在构造期即调 `RocmPlatform.get_attn_backend_cls` 选定 `RocmAttentionBackend` (`ROCM_ATTN`)，
-        #     并将本层名字（如 `"model.layers.0.self_attn.attn"`）注册进 `vllm_config.compilation_config.static_forward_context` 等待后续绑定 `kv_cache` 视图！
+        # Qwen2 的 Q/K/V 线性层带 bias，合并为一次 QKVParallelLinear；
+        # o_proj 无 bias。Attention 会注册 layer prefix，启动期
+        # bind_kv_cache_to_layers 再把该层持久 KV 视图挂入 forward context。
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
             self.head_dim,
@@ -226,13 +232,13 @@ class Qwen2Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        # [ROCM-TP2-QWEN2: STEP28-QWEN2-LAYER-NORM-QKV-ROPE]（续：单层 Attention 局部无通信计算 -> KV 读写 -> `o_proj` 归约）
-        # 此刻前置状态：双卡输入完全一致的归一化激活 `hidden_states [N, 3584]`（Prefill 时 `N=20`，Decode 时 `N=1`）与位置 `positions [N]`。
-        #   1) `self.qkv_proj`：列并行 hipBLASLt GEMM（含 QKV bias），零通信产出本卡半数头的 `[N, 2304]`，随后 `split` 零拷贝切分为
-        #      `q [N, 1792]`、`k [N, 256]`、`v [N, 256]`（关键事实：Decode 步 `N=1`，这里只算第 21 个新词自己的 Q/K/V，前 20 个老词绝不重算！）；
-        #   2) `self.rotary_emb(positions, q, k)`：调 `_C` HIP `rotary_embedding` 核函数，按 `positions`（Prefill 为 `[0..19]`，Decode 1 为 `[20]`）对本卡 Q、K 施加 RoPE 旋转；
-        #   3) `self.attn(q, k, v)`：跳往 `STEP29 -> STEP30（写本卡 KV Cache）-> STEP31/STEP39（读本卡历史+新 KV 算注意力）`，返回本卡 14 个头的 `attn_output [N, 1792]`；
-        #   4) `self.o_proj(attn_output)`（见 `STEP32`）：行并行局部 GEMM `[N, 1792] @ [1792, 3584]` + **本层第 1 次 TP=2 `AllReduce`**，拼齐全部 28 个注意力头的贡献！
+        """只为本步输入 token 生成 Q/K/V，并复用 paged KV 历史做注意力。
+
+        prefill 时 N 是本 chunk token 数；普通 decode 时 N=1，历史 token 不再
+        经过 QKV 投影。RoPE 使用绝对 positions 旋转当前 Q/K；``self.attn``
+        按 slot mapping 写当前 K/V，再按 block table 读取全部可见历史。最后
+        o_proj 在 TP>1 时归约各 rank 的 Q-head 输出。
+        """
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
@@ -317,7 +323,7 @@ class Qwen2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # [ROCM-TP2-QWEN2: STEP28-QWEN2-LAYER-NORM-QKV-ROPE]
+        # 先归一化再进入本层 attention；残差在 attention/MLP 子层间传递。
         # 【Qwen2DecoderLayer 残差流融合设计：为什么第 0 层 `residual is None`，第 1~27 层不为 `None`？】
         # 看清下方 `if residual is None:` 的算子融合巧思：
         #   - 第 0 层入口：`residual` 为 `None`，先把原始词嵌入存为 `residual`，只做单输入 `rms_norm`；
@@ -440,7 +446,7 @@ class Qwen2Model(nn.Module, EagleModelMixin):
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
-                # [ROCM-TP2-QWEN2: STEP27-QWEN2-VOCAB-PARALLEL-EMBED-ALLREDUCE]
+                # 词表并行 embedding 在 TP>1 时归约各 rank 的局部查表结果。
                 # 【神经网络前向第 1 站：词表并行嵌入 `VocabParallelEmbedding`（触发全模型第 1 次 TP=2 AllReduce）】
                 # Qwen2 纯文本推理 `inputs_embeds is None`，走进 `self.embed_input_ids(input_ids)`：
                 # 输入 `input_ids` 在 TP0 和 TP1 上完全相同（Prefill 为 `[20]`，Decode 1 为 `[1]`），

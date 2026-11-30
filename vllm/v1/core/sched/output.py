@@ -35,6 +35,13 @@ else:
 
 @dataclass
 class NewRequestData:
+    """worker 首次建立请求常驻状态所需的完整快照。
+
+    ``block_ids`` 是 KVCacheManager 当前完整页表，包含 prefix-cache 命中块
+    和新分块；V2 worker 用 overwrite=True 写入整行。请求后续继续运行时
+    改用 CachedRequestData 发送差量，避免每 token 重传完整 prompt 和页表。
+    """
+
     req_id: str
     prompt_token_ids: list[int] | None
     mm_features: list[MultiModalFeatureSpec]
@@ -57,6 +64,12 @@ class NewRequestData:
         prefill_token_ids: list[int] | None = None,
         uses_mrope: bool = False,
     ) -> "NewRequestData":
+        """从 Scheduler Request 冻结 worker 入场所需字段。
+
+        调用时分块已经成功、请求即将进入 running。多模态特征会裁掉已被
+        prefix hit 覆盖的部分；block IDs 已从控制面对象转换为纯整数，不向
+        worker 暴露 ref_cnt/LRU 元数据。
+        """
         return cls(
             req_id=request.request_id,
             prompt_token_ids=request.prompt_token_ids,
@@ -129,6 +142,13 @@ class NewRequestData:
 
 @dataclass
 class CachedRequestData:
+    """worker 已认识的请求在一个调度步中的批量差量。
+
+    ``new_block_ids[i]`` 为 None 表示该请求仍写已有尾页；非空时追加到页表。
+    ``resumed_req_ids`` 表示旧 worker 状态失效，应以收到的完整块表覆盖。
+    各列表按 ``req_ids`` 对齐，便于 worker 一次循环更新常驻状态。
+    """
+
     req_ids: list[str]
     # For request ids not in resumed_req_ids, new_block_ids will be appended to
     # the request's block IDs. For those in the set, new_block_ids will be used as the
@@ -223,13 +243,16 @@ class KVConnectorBlockState:
 
 @dataclass
 class SchedulerOutput:
-    # list of the requests that are scheduled for the first time.
-    # We cache the request's data in each worker process, so that we don't
-    # need to re-send it every scheduling step.
+    """一个调度步从 EngineCore 发往 worker 的完整执行契约。
+
+    KV 路径的核心是新请求完整页表、老请求新增块差量、每请求本步 token 数，
+    以及清零/CoW 等必须在前向前执行的块操作。worker 据此更新常驻 GPU 页表，
+    计算 slot mapping 后交给选定的 ROCm/CUDA attention backend。
+    """
+
+    # 首次/覆盖建立 worker 请求状态的完整数据。
     scheduled_new_reqs: list[NewRequestData]
-    # list of the requests that have been scheduled before.
-    # Since the request's data is already cached in the worker processes,
-    # we only send the diff to minimize the communication cost.
+    # worker 已缓存请求的增量，普通 decode 大多没有页表差量。
     scheduled_cached_reqs: CachedRequestData
 
     # req_id -> num_scheduled_tokens

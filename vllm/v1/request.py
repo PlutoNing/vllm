@@ -57,6 +57,14 @@ class StreamingUpdate:
 
 
 class Request:
+    """EngineCore 内一个推理请求的控制面真值。
+
+    Scheduler、KVCacheManager 和输出处理器共享此对象。与 KV 相关的关键
+    状态是：``_all_token_ids`` 提供 hash 原料，``block_hashes`` 保存完整块
+    的链式前缀 hash，``num_computed_tokens`` 表示调度承诺的进度，异步模式
+    再用 ``num_output_placeholders`` 区分尚未返回真实 ID 的在途输出。
+    """
+
     def __init__(
         self,
         request_id: str,
@@ -79,6 +87,13 @@ class Request:
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
     ) -> None:
+        """从已 token 化的 EngineCore 输入建立请求及其首批 block hash。
+
+        新请求初始状态为 WAITING、已算长度为 0。构造末尾调用
+        ``update_block_hashes``，因此完整 prompt 块在进入 Scheduler 前已经
+        有链式 hash；这只是内容指纹，不代表 GPU KV 已存在。真正的物理块
+        仍由 KVCacheManager 在准入时查找或分配。
+        """
         self.request_id = request_id
         self.client_index = client_index
         self.priority = priority
@@ -266,6 +281,12 @@ class Request:
         self,
         token_ids: int | list[int],
     ) -> None:
+        """把已确认的采样 token 同时追加到输出视图和完整序列。
+
+        Scheduler 收到 worker 真实结果后调用。追加后立即增量计算新填满的
+        block hash；若仍未跨 hash_block_size 边界，hash 列表不变。异步
+        placeholder 不会进入这里，因此不会用未知 token 生成错误前缀键。
+        """
         if isinstance(token_ids, int):
             self._output_token_ids.append(token_ids)
             self._all_token_ids.append(token_ids)
@@ -276,7 +297,12 @@ class Request:
         self.update_block_hashes()
 
     def update_block_hashes(self) -> None:
-        """Compute block hashes for any new full blocks and append them."""
+        """为刚形成的完整 hash 块追加链式前缀 hash。
+
+        ``_block_hasher`` 由 Scheduler 按 KV 配置注入，内部从已有 hash 数量
+        推导起点，只返回增量。关闭 block hashing 时该回调为 None，本函数
+        无操作；这不影响当前请求使用 KV cache，只影响跨请求查找。
+        """
         if self._block_hasher is not None:
             self.block_hashes.extend(self._block_hasher(self))
 

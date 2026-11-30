@@ -223,15 +223,12 @@ def _init_kv_cache_quant(
 
 
 class Attention(nn.Module, AttentionLayerBase):
-    """Attention layer.
+    """模型层与平台 attention backend 之间的统一 paged-KV 桥梁。
 
-    This class takes query, key, and value tensors as input. The input tensors
-    can either contain prompt tokens or generation tokens.
-    The class does the following:
-
-    1. Store the input key and value tensors in the KV cache.
-    2. Perform (multi-head/multi-query/grouped-query) attention.
-    3. Return the output tensor.
+    输入只包含本步 prompt chunk 或 generation token 的 Q/K/V。forward context
+    提供启动期绑定的持久 KV Tensor，以及 runner 本步构造的 block table、
+    slot mapping 和长度元数据。本类先按 backend 契约写当前 K/V，再读取历史
+    页执行 MHA/MQA/GQA，模型实现无需知道 ROCm/CUDA 的具体 kernel。
     """
 
     def __init__(
@@ -340,12 +337,9 @@ class Attention(nn.Module, AttentionLayerBase):
         model_config = vllm_config.model_config
         self.use_mm_prefix = model_config is not None and model_config.is_mm_prefix_lm
 
-        # 【步骤 1：按层动态选择 AttentionBackend】
-        # 在模型加载（`load_model`）构造每一层 `Attention` 时，若模型未硬编码指定 `attn_backend`，
-        # 则调用 `vllm.v1.attention.selector.get_attn_backend(...)`，根据本层的 head_size、dtype、
-        # kv_cache_dtype、是否有 sink / sliding_window / mm_prefix 等特征 + 当前硬件平台动态选出后端类。
-        # During model initialization, the default dtype is set as the model
-        # weight and activation dtype.
+        # 模型未显式指定时，selector 根据当前平台、head size、dtype、KV dtype
+        # 和滑窗等能力逐层选择 backend。因此 ROCm 上不能只凭“Qwen2”断言
+        # 一定是 ROCM_ATTN；AITER 等开关会改变选择。
         dtype = torch.get_default_dtype()
         if attn_backend is None:
             self.attn_backend = get_attn_backend(
@@ -504,14 +498,13 @@ class Attention(nn.Module, AttentionLayerBase):
         output_shape: torch.Size | None = None,
         output_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
-        """
-        The KV cache is stored inside this class and is accessed via
-        `self.kv_cache`.
+        """写入本步 K/V，并调用选定 backend 读取 paged 历史完成注意力。
 
-        Attention metadata (`attn_metadata`) is set using a context manager in
-        the model runner's `execute_model` method. It is accessed via forward
-        context using
-        `vllm.forward_context.get_forward_context().attn_metadata`.
+        GPUModelRunner.execute_model 已在 forward context 中放入本层 KV view
+        和 attention metadata。若 backend 不把 KV 更新融合进 forward，
+        先调用统一 KV update custom op，再把其零长度返回值作为显式数据依赖
+        传给 attention custom op，阻止 torch.compile 把“原地写”重排到读后。
+        输出最后恢复成模型期望的二维 hidden 形状。
         """
         if output_dtype is None:
             output_dtype = query.dtype
@@ -534,9 +527,8 @@ class Attention(nn.Module, AttentionLayerBase):
             # 3D [num_tokens, heads, head_dim] query
             num_tokens = query.shape[0]
             output_shape = torch.Size((num_tokens, self.num_heads * self.head_size_v))
-        # 【预分配当前层的注意力输出空画布 `output`】
-        # 例如 4 个新词、8 个 Q 头、head_dim=128 -> 先建 `[4, 1024]`，下面立刻 `.view` 成 3D `[4, 8, 128]`，
-        # 同時に把刚算出来的 `query` 变成 `[4, 8, 128]`，`key` 和 `value` 变成 `[4, 2, 128]`。
+        # 预分配 backend 原地写入的输出，并把扁平 head 维重解释为三维；
+        # view 不复制数据。GQA 的 Q head 数与 KV head 数可以不同。
         output = torch.empty(output_shape, dtype=output_dtype, device=query.device)
         hidden_size = output_shape[-1]
         # Reshape the query, key, and value tensors.
@@ -569,19 +561,9 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
             )
         else:
-            # 【CUDA / ROCm / CPU 标准执行路径：通过 PyTorch Custom Op 桥接到后端 `self.impl`】
-            # 1) 若后端将 KV Cache 写入与注意力计算解耦 (`forward_includes_kv_cache_update == False`)，
-            #    先调用 `torch.ops.vllm.unified_kv_cache_update` -> `self.impl.do_kv_cache_update(...)`，
-            #    并返回空张量 `kv_cache_dummy_dep` 作为假数据依赖传给下一步，防止 `torch.compile` 重排两个算子的先后顺序！
-            # 2) 调用 `torch.ops.vllm.unified_attention_with_output` -> 从全局 `ForwardContext` 取出
-            #    ModelRunner 预先构建好的本层 `attn_metadata` 和 `self.kv_cache` -> 最终调用 `self.impl.forward(...)`！
-            # Skip this if sharing KV cache with an earlier attention layer.
-            # [ROCM-TP2-QWEN2: STEP29-ATTENTION-CUSTOM-OP-BRIDGE]
-            # 【`torch.compile` 分段图断点桥接：先写 KV Cache (`STEP30`) -> 传 `kv_cache_dummy_dep` 防乱序 -> 再读 KV 算注意力 (`STEP31`/`STEP39`)】
-            # 为什么必须拆成两个 `torch.ops.vllm.*` Custom Op 并传一个 0 字节空张量 `kv_cache_dummy_dep`？
-            #   1) 在 `PIECEWISE` 分段编译模式下，Dynamo/Inductor 遇到 `splitting_ops` 中的 `unified_attention_with_output` 会在此处把计算图切开；
-            #   2) `ROCM_ATTN` 的 `forward_includes_kv_cache_update == False`：若不把 `unified_kv_cache_update` 返回的 `kv_cache_dummy_dep`
-            #      喂给 `unified_attention_with_output` 当显式入参，Inductor 图编译器看不到原位修改 `layer.kv_cache` 的副作用，可能把写缓存重排到读缓存之后导致读出垃圾值！
+            # 编译路径用注册 custom op 跨图边界。共享 KV 的后继层不能再次写
+            # cache；未融合 backend 才单独调用 update。dummy dependency 没有
+            # 数据负载，只向 Dynamo/Inductor 表达“读必须发生在写之后”。
             encoded = _encode_layer_name(self.layer_name)
             if (
                 not self.attn_backend.forward_includes_kv_cache_update
@@ -744,9 +726,11 @@ def unified_kv_cache_update(
     value: torch.Tensor,
     layer_name: LayerNameType,
 ) -> torch.Tensor:
-    """
-    Returns a dummy that is passed to unified_attention to signal a side effect and
-    the data dependency between them to ensure torch.compile preserves ordering.
+    """从 forward context 取本层 cache/slot mapping，并调用 backend 原地写 KV。
+
+    ``layer_slot_mapping`` 已由 Scheduler block table 和 token positions 计算。
+    backend 将当前 key/value 重排到这些绝对物理槽。返回零长度 Tensor 不承载
+    结果，只作为后续 unified_attention 的显式依赖，保证编译器保持写后读顺序。
     """
     layer_name = _resolve_layer_name(layer_name)
     _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
@@ -793,9 +777,12 @@ def unified_attention_with_output(
     output_block_scale: torch.Tensor | None = None,
     kv_cache_dummy_dep: torch.Tensor | None = None,
 ) -> None:
-    # kv_cache_dummy_dep is not used but accepting it creates a data dependency
-    # that ensures torch.compile preserves ordering between KV cache update and
-    # attention forward.
+    """从 forward context 取本层页表元数据，并调用 backend 读取 KV 做注意力。
+
+    ``output`` 由 Attention.forward 预分配并原地写。dummy dependency 的值
+    不参与计算，但其存在把前一个 KV update custom op 排在本调用之前；随后
+    backend 用 metadata.block_table 读取历史页和刚写入的新页。
+    """
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)

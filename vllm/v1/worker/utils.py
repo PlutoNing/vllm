@@ -400,20 +400,21 @@ def allocate_kv_cache(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """【第 0 幕（启动期）：一次性分配整块物理 KV Cache 大仓库，并按层切出零拷贝视图】
-    大白话解释（到底怎么分配显存的？）：
-      1. vLLM 不会在每个请求到来时动态 `malloc` 显存，也不会每层单独申请零碎张量。
-      2. 看下方 `buf = torch.zeros(buf_size, dtype=torch.int8, device=device)`：
-         它在启动阶段直接向 GPU 申请了**一整条巨大的连续字节数组 `buf`**（比如把剩余的 40GB 显存一口气全包下来）！
-      3. 接着循环调用 `create_kv_cache_views(...)`：利用指针偏移（`as_strided`），不拷贝任何数据，
-         为模型的每一层（如 `"model.layers.0.self_attn.attn"`）切出一个 4D 张量视图 `[num_blocks, num_kv_heads, block_size, 2 * head_size]`，
-         最后通过 `bind_kv_cache_to_layers` 挂载到每一层的 `layer.kv_cache` 属性上供推理全程读写。
+    """启动期一次性分配物理 KV backing，并切出每层零拷贝视图。
 
-    Allocate the KV cache and view it as ``[B, H, N, C]`` per layer.
+    请求运行时只分配控制面 block ID，不再逐请求调用 GPU malloc。配置中的
+    KVCacheTensor 描述同一 backing 上各层的 offset/stride；函数先申请一个
+    int8 原始字节 Tensor，再由 create_kv_cache_views 按 backend 已定布局
+    生成每层逻辑视图。不同 cache group 可能按规划叠加到同一 backing 区间。
 
-    Every KVCacheTensor places its layers in the same backing allocation: layer ``l`` of
-    block ``b`` starts at ``offset + l * layer_stride + b * block_stride``. Cache
-    groups overlay each other, so tensors may address the same bytes.
+    Args:
+        kv_cache_config: worker 与 Scheduler 共享的块数和张量布局契约。
+        device: 当前 CUDA/ROCm worker 设备。
+        layout: backend 选择的维度顺序。
+        kernel_block_sizes: 每组 attention 内核实际使用的页宽。
+
+    Returns:
+        layer name 到其 KV/state cache 视图的映射。
     """
     if not kv_cache_config.kv_cache_tensors:
         return {}
@@ -421,28 +422,19 @@ def allocate_kv_cache(
     sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
     assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
     raw_size = sizes.pop()
-    # wvSplitKrc's process-lifetime static workspaces (csrc/rocm/skinny_gemms.cu)
-    # are created lazily on the first qualifying GEMM. Force that now, before
-    # the giant backing allocation below: if one landed in this segment's
-    # rounding tail it would pin the whole segment at engine shutdown.
+    # ROCm skinny GEMM 的进程级 workspace 默认首次使用时才分配。先 warmup，
+    # 避免它落入巨大 KV backing 所在 allocator segment 的尾部，导致引擎
+    # 卸载时该 segment 因小 workspace 仍存活而无法整体归还。
     if current_platform.is_rocm():
-        # [ROCM-TP2-QWEN2: STEP13-ALLOCATE-KVCACHE-AND-BLOCKTABLES]（续：ROCm 整池显存分配的两处硬件级细节）
-        # 1) 为什么要先调 `warmup_rocm_skinny_gemm_workspaces(device)`？
-        #    因为 `csrc/rocm/skinny_gemms.cu` 中 Decode 窄矩阵乘算子 `wvSplitKrc` 会在首次调用时懒分配进程级静态工作区；
-        #    若不提前分配，等它落在这块几十 GiB KV Cache 大内存段的对齐尾巴里，将来 Sleep Mode 或卸载引擎时就会把整段几十 GiB 显存死死钉住无法归还 ROCr！
-        # 2) 为什么要按 `page_size = 4096` 向上取整 `buf_size`？
-        #    ROCm RDMA 传输库 MoRIIO 在将整块 KV Cache 注册为单个 InfiniBand/RoCE Memory Region (`ibv_reg_mr` / `amd_gpu_mem`) 时，硬性要求 4KB 页粒度对齐！
-        # 3) 下方 `buf = torch.zeros(...)` 经 PyTorch HIP Caching Allocator -> ROCr `hsa_amd_memory_pool_allocate` -> `/dev/kfd`
-        #    在当前卡（TP0 为 GPU0，TP1 为 GPU1）一次性包下全部 KV 显存，随后 `create_kv_cache_views` 用 `as_strided` 切出 28 个 `LHBNC` 零拷贝视图 `[num_blocks, 2, 16, 256]`！
         warmup_rocm_skinny_gemm_workspaces(device)
-        # Pad to the page granularity MoRIIO needs to register the shared
-        # backing as a single RDMA memory region. Other platforms keep the
-        # exact-size allocation: NIXL and SimpleCPUOffload rely on
-        # storage.nbytes() matching the logical KV size (see #53974).
+        # MoRIIO 把 backing 注册为单个 RDMA memory region 时要求 4 KiB 对齐。
+        # 其他平台保持精确大小，因为某些 connector 依赖 storage.nbytes()
+        # 等于逻辑 KV 大小。单机 9070 XT 即使不用 RDMA也沿用安全对齐。
         page_size = 4096
         buf_size = ((raw_size + page_size - 1) // page_size) * page_size
     else:
         buf_size = raw_size
+    # 这是实际占用 VRAM 的大分配；后面的每层 cache 都只是其 as_strided 视图。
     buf = torch.zeros(buf_size, dtype=torch.int8, device=device)
 
     kv_caches: dict[str, torch.Tensor] = {}
@@ -468,6 +460,8 @@ def allocate_kv_cache(
         if isinstance(spec, MLAAttentionSpec) and spec.storage_block_size is not None:
             kernel_block_size = spec.storage_block_size
 
+        # num_blocks 与 Scheduler 的 BlockPool 容量一致，因此控制面 block_id
+        # 可直接索引所有层视图的页维；函数只建 view，不复制 backing。
         views = create_kv_cache_views(
             buf,
             spec,
@@ -669,14 +663,13 @@ def bind_kv_cache_to_layers(
     num_attn_module: int = 1,
     kv_cache_groups: Sequence[KVCacheGroupSpec] | None = None,
 ) -> None:
-    """【把切好的每层 4D KV Cache 视图正式挂载到模型各层的 `layer.kv_cache` 属性上】
-    绑定完成后，前向执行时 `torch.ops.vllm.unified_kv_cache_update` 和 `unified_attention_with_output`
-    即可通过 `get_forward_context()` 按 `layer_name` 直接拿到对应层的物理缓存视图进行原地写与分页读。
-    Bind layer caches and share ReplaySSM trackers in model-layer order."""
-    # Bind kv_caches to forward context. Each layer's bind_kv_cache unpacks
-    # its raw allocation into the per-layer view(s) it needs (e.g. Mamba
-    # splits conv/ssm), so the kv_caches dict can hold a single tensor per
-    # layer for the KV connector to register.
+    """把每层 cache 视图绑定到 forward context 中的 Attention 模块。
+
+    此后模型前向按 layer name 取得同一个持久 Tensor：slot mapping 决定新
+    K/V 写到哪个位置，block table 决定历史 K/V 从哪些页读取。各层的
+    ``bind_kv_cache`` 可进一步拆分原始视图（例如 Mamba 的 conv/SSM），
+    而对 Qwen2 就是绑定 paged attention KV 视图。
+    """
     for layer_name, kv_cache in kv_caches.items():
         forward_context[layer_name].bind_kv_cache(kv_cache)
 

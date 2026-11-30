@@ -74,13 +74,12 @@ class RocmAttentionMetadata:
 
 
 class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadata]):
-    """【ROCM_ATTN 元数据构建器】
-    对比 `FlashAttentionMetadataBuilder` 和 `TritonAttentionMetadataBuilder`：
-      1. **轻量极简的 CPU 开销**：没有 FA3 的 AOT `scheduler_metadata` 计算，也没有 FlashInfer 的 `plan()`，
-         在常规非 Cascade 情况下几乎只是把 `CommonAttentionMetadata` 的张量引用直接打包转发！
-      2. **同样不重排 Batch (`reorder_batch_threshold = None`)**：虽然 `ROCM_ATTN` 底层把 Prefill 和 Decode 交给了两个不同的算子，
-         但它**并没有在 CPU 侧把请求重排切开**，而是靠两个算子在 GPU 侧各自读取 `query_start_loc` 动态跳过不属于自己的请求（见 `chunked_prefill_paged_decode`）！
-      3. **支持全图捕获 (`AttentionCGSupport.ALWAYS`)**：注意看下面 `build_for_cudagraph_capture` 的特殊防越界处理。
+    """把通用 batch 页表与长度信息包装成 ROCM_ATTN 元数据。
+
+    常规非 cascade 路径主要转交已有设备 Tensor，不在 CPU 重排 batch。
+    prefill/decode 的区分由 ``max_query_len``、``query_start_loc`` 和 seq_lens
+    留给下游组合算子。builder 声明支持设备图捕获，并在 capture 时把长度
+    改成安全小值，避免仅用于建图的伪输入触发越界或超长编译。
     """
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
 
@@ -123,6 +122,12 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> RocmAttentionMetadata:
+        """构造本步 ROCM_ATTN 读取页表、写槽位和序列边界的只读包装。
+
+        GPUModelRunner 每个 AttentionGroup 每步调用一次，组内所有 Qwen2 层
+        共享结果。``block_table_tensor`` 指定历史 KV 页，``slot_mapping``
+        指定当前 K/V 写槽；函数不启动 KV 读写内核。
+        """
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
 
@@ -149,12 +154,8 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
             suffix_kv_lens = None
             prefix_scheduler_metadata = None
 
-        # [ROCM-TP2-QWEN2: STEP26-BUILD-ROCM-ATTN-METADATA]
-        # 【全模型 28 层共享的唯一一次 `RocmAttentionMetadata` 打包】
-        # 调用频次与开销：每步（无论 Prefill 还是 Decode）在进入 `self.model(...)` 前由 `DefaultModelState.prepare_attn` **只调 1 次**！
-        # Qwen2 标准场景下 `common_prefix_len == 0`（`use_cascade = False`），这里零 GPU 核函数发射、零张量拷贝，
-        # 仅将 `num_actual_tokens`（Prefill 为 `20` / Decode 为 `1`）、`max_query_len`（`20` vs `1`，正是后续区分 Prefill 与 Decode 的核心开关！）、
-        # `query_start_loc`、`seq_lens`、`block_table`、`slot_mapping` 封装进数据类并映射到全部 28 个层名挂上 `ForwardContext`！
+        # 普通单请求 20-token prefill 的 max_query_len=20，单 token decode
+        # 则为 1；页表和 slot mapping 地址保持设备端，不在这里复制。
         attn_metadata = RocmAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
@@ -175,15 +176,12 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
 
 
 class RocmAttentionBackend(AttentionBackend):
-    """【AMD ROCm 平台默认标准注意力后端 (`ROCM_ATTN`)】
-    定位：在未额外开启 AITER MHA/Unified 或常规 CDNA/RDNA 场景下，`RocmPlatform` 的第一顺位标准注意力后端。
-    核心混合架构（HIP C++ Decode + Triton Prefill）：
-      1. **KV Cache 特殊布局 (`LHBNC`)**：通过 `customize_spec` 将 K 和 V 拆成两个独立的连续平面（外层维度为 2），
-         并对 Value Cache 内部做 `x`-packed 向量化重排，以匹配 `csrc/rocm/attention.cu` 中 AMD 手写 HIP PagedAttention 内核的寻址要求
-         （也正因该非对称布局，`supports_kv_connector()` 返回 `False`）。
-      2. **前向分发 (`chunked_prefill_paged_decode`)**：
-         - 纯 Decode 且满足条件（block_size 为 16/32、无滑动窗口、head_size 为 64/128）时，调用极低延迟的 **ROCm C++/HIP 自定义 PagedAttention 内核**；
-         - Prefill / Chunked Prefill 阶段或超参超出 HIP 内核模板范围时，无缝回退到 **Triton Context/Paged Attention 内核**。
+    """ROCm 平台可选的标准 paged-attention backend（ROCM_ATTN）。
+
+    只有运行时 selector 选中本类时，下述路径才适用于 9070 XT；启用 AITER
+    等配置可能选择别的 backend。它把 K/V 组织为适合原生 HIP 内核的布局，
+    支持条件满足时使用 HIP paged decode，不满足时由组合算子回退到
+    stride-aware Triton 路径。控制面 KVCacheManager 不感知这个选择。
     """
     supported_dtypes: ClassVar[list[torch.dtype]] = [
         torch.float16,
@@ -417,17 +415,23 @@ class RocmAttentionImpl(AttentionImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass with FlashAttention.
+        """用块表读取历史 KV，并计算本层 ROCm self-attention。
+
+        因 ``forward_includes_kv_cache_update=False``，Attention 包装层通常已在
+        同一设备 stream 上调用 ``do_kv_cache_update`` 写入当前 token 的 K/V；
+        本函数随后拆出 backend 期望的 K/V cache 视图，并把 query、页表和长度
+        交给 ``chunked_prefill_paged_decode``。后者再按 batch 形态和布局选择
+        prefill/decode 的 HIP 或 Triton 实现。
 
         Args:
-            query: shape = [num_tokens, num_heads, head_size]
-            key: shape = [num_tokens, num_kv_heads, head_size]
-            value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: logical [num_blocks, 2, block_size, num_kv_heads *
-                head_size] under LHBNC (physically K/V-group-first)
-            attn_metadata: Metadata for attention.
+            query: 当前步 ``[num_tokens, num_heads, head_size]``。
+            key: 当前步 ``[num_tokens, num_kv_heads, head_size]``。
+            value: 当前步 ``[num_tokens, num_kv_heads, head_size]``。
+            kv_cache: LHBNC 下逻辑 ``[blocks, 2, block_size, H*D]`` 视图。
+            attn_metadata: 含 block table、slot mapping 和序列长度。
+
         Returns:
-            shape = [num_tokens, num_heads * head_size]
+            写入 ``output`` 的 attention 结果。
         """
         if output_block_scale is not None:
             raise NotImplementedError(
@@ -462,12 +466,9 @@ class RocmAttentionImpl(AttentionImpl):
                 layer,
             )
 
-        # 【ROCM_ATTN 前向核心：1) 拆解 5D K / 4D V 特殊视图 -> 2) 调用两阶段混合接力算子】
-        # 注意：`kv_cache` 绑定进来的逻辑视图是 `[num_blocks, 2, block_size, num_kv_heads * head_size]`，
-        # 先 `.transpose(0, 1)` 变成 `[2, num_blocks, ...]`，再交给 `PagedAttention.split_kv_cache` 重塑为
-        # 5D `key_cache` `[B, H_kv, D//x, N, x]` 与 4D `value_cache` `[B, H_kv, D, N]`。
-        # The bound view is logical [B, 2, N, H*hs]; split_kv_cache expects
-        # the K/V groups first.
+        # 绑定视图把 block 放在最外层；split_kv_cache 要求 K/V group 在前，
+        # 所以先交换前两维，再零拷贝重解释为原生内核所需的 packed K 视图和
+        # 转置 V 视图。这里不移动实际 KV 字节。
         key_cache, value_cache = PagedAttention.split_kv_cache(
             kv_cache.transpose(0, 1), self.num_kv_heads, self.head_size
         )
@@ -489,14 +490,9 @@ class RocmAttentionImpl(AttentionImpl):
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
 
-        # Compute attention and update output up to `num_actual_tokens`.
-        # [ROCM-TP2-QWEN2: STEP31-ROCM-PREFILL-TRITON-ATTN-READ]
-        # 【ROCm 注意力计算入口：拿本卡新 Q 与整座本卡 KV 仓库（老词+刚写入的新词）送入 `chunked_prefill_paged_decode`】
-        # 看准入参形状差异（以 TP0 视角，`num_heads=14, num_kv_heads=2, head_size=128`）：
-        #   - `query[:num_actual_tokens]`：Prefill 为 `[20, 14, 128]`，Decode 1 为 `[1, 14, 128]`；
-        #   - `key_cache`：整块 5D 物理池 `[num_blocks, 2, 16, 16, 8]`（`128 // 8 = 16`）；
-        #   - `value_cache`：整块 4D 转置物理池 `[num_blocks, 2, 128, 16]`；
-        #   - 刚在 `STEP30` 写入的新词 KV 此刻已经躺在同一 CUDA/HIP Stream 前序指令的目标物理块里（硬件顺序保序，无需 CPU 同步）！
+        # block_table 把每个请求的逻辑页下标映射到物理页。刚写入的新 KV 与
+        # 本调用位于同一 HIP stream，流内顺序保证后续 attention 可见，无需
+        # CPU 同步。切片排除设备图 padding token。
         chunked_prefill_paged_decode(
             query=query[:num_actual_tokens],
             key=key[:num_actual_tokens] if key is not None else None,
@@ -530,13 +526,13 @@ class RocmAttentionImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ):
-        """【ROCM_ATTN 的双路径 KV Cache 写入（必须与 Decode 读取路径严格配对！）】
-        开发者避坑示范：写缓存（Cache Write）和读缓存（Attention Forward）必须采用完全一致的物理步长假设！
-          - 路径 1 (`block_size in (16, 32) and has_native_layout`): 常规纯 Attention 模型，物理块紧凑连续，
-            调用极速原生 HIP C++ 算子 `ops.reshape_and_cache` 写入 `x`-packed K / 转置 V。
-          - 路径 2 (其他块大小，或 Attention+Mamba 混合模型导致 KV 块之间存在 Padding 空隙使 `stride(0)` 不紧凑):
-            原生 HIP C++ 算子不支持自定义外层 stride（会写串位破坏内存！），因此自动回退到步长感知的
-            `triton_reshape_and_cache_flash`（同时 `chunked_prefill_paged_decode` 中也会同步回退到 Triton Decode 内核！）。
+        """按 slot mapping 把当前层新 K/V 原地写入 paged KV cache。
+
+        block size 为 16/32 且视图满足原生连续步长时，使用 HIP
+        reshape-and-cache；否则使用能读取任意 stride 的 Triton writer。
+        写路径与 forward 读路径必须解释相同布局，否则 block ID 正确也会写到
+        错误字节。默认 Qwen2 block_size 常为 16，但是否走原生分支仍以运行时
+        ``has_native_layout`` 为准，不能仅凭模型名断定。
         """
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
             return
@@ -544,19 +540,12 @@ class RocmAttentionImpl(AttentionImpl):
             kv_cache.transpose(0, 1), self.num_kv_heads, self.head_size
         )
 
-        # Reshape the input keys and values and store them in the cache.
-        # Get the actual block_size from value_cache
-        # value_cache shape: [num_blocks, num_heads, head_size, block_size]
+        # 从实际 view 而非配置猜测 block size，兼容 kernel block splitting。
         block_size = value_cache.shape[3]
         has_native_layout = has_native_kv_cache_layout(key_cache, value_cache)
 
-        # [ROCM-TP2-QWEN2: STEP30-ROCM-KV-CACHE-WRITE-5DK-4DV]
-        # 【ROCm KV Cache 写入关卡：Qwen2-7B (`block_size=16`) 100% 命中 `if` 快路径调原生 HIP `ops.reshape_and_cache`！】
-        # 明确结论：`Qwen2-7B` 的 `block_size == 16 in (16, 32)` 且非 Mamba 混合模型（`has_native_layout == True`），
-        # 因此 Prefill（写 20 个槽位 `16..35`）与每次 Decode（写 1 个槽位 `36`、`37`...）100% 走进下方 `if` 分支，
-        # 经 `PagedAttention.write_to_paged_cache` 直达 `csrc/libtorch_stable/cache_kernels.cu -> reshape_and_cache_kernel`！
         if block_size in (16, 32) and has_native_layout:
-            # Normal 16, 32 with contiguous blocks: use vLLM native HIP C++ logic.
+            # 原生核按固定 packed K/转置 V 步长寻址，吞吐更高。
             PagedAttention.write_to_paged_cache(
                 key,
                 value,
@@ -568,10 +557,8 @@ class RocmAttentionImpl(AttentionImpl):
                 layer._v_scale,
             )
         else:
-            # Non-standard blocks and hybrid attention/Mamba layouts need the
-            # stride-aware Triton writer. The native reshape_and_cache kernel
-            # assumes contiguous block storage and writes to the wrong hybrid
-            # cache blocks.
+            # 非标准块或带 padding 的混合布局必须尊重实际 stride；原生核硬套
+            # 连续步长会写串物理页。
             triton_reshape_and_cache_flash(
                 key,
                 value,
@@ -584,6 +571,7 @@ class RocmAttentionImpl(AttentionImpl):
             )
 
     def fused_rope_kvcache_supported(self):
+        """报告 AITER 是否可把 RoPE 与 KV 写入融合为一个 ROCm kernel。"""
         return rocm_aiter_ops.is_enabled()
 
     def do_rope_and_kv_cache_update(
@@ -598,6 +586,11 @@ class RocmAttentionImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         layer_slot_mapping: torch.Tensor,
     ):
+        """在 AITER 启用时融合执行 RoPE，并按 slot mapping 写入 K/V。
+
+        语义等价于先旋转 Q/K 再调用普通 KV cache update；仍使用同一页表派生
+        的 layer_slot_mapping。普通未启用 AITER 的路径不会调用本函数。
+        """
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
             return
         key_cache, value_cache = PagedAttention.split_kv_cache(

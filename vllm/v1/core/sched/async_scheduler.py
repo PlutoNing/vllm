@@ -10,13 +10,27 @@ logger = init_logger(__name__)
 
 
 class AsyncScheduler(Scheduler):
+    """允许 CPU 调度领先 GPU 输出回传的 Scheduler 变体。
+
+    它用 output placeholder 表示“已安排但尚未知真实 token ID”的生成位置，
+    因而可以流水安排下一次 decode。KV 页可提前预留，但 prefix hash 必须等
+    真实 token 返回后才能补登记，避免把未知占位内容发布给其他请求。
+    """
+
     def __init__(self, *args, **kwargs) -> None:
+        """初始化父调度器，并准备可复用的 speculative placeholder 列表。"""
         super().__init__(*args, **kwargs)
         # reusable read-only placeholder list for speculative decoding.
         self._spec_token_placeholders: list[int] = [-1] * self.num_spec_tokens
         self.pp_size = self.parallel_config.pipeline_parallel_size
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        """调度提交后预支未来输出，使下一拍无需等待 GPU 即可继续追赶。
+
+        父类先乐观推进 num_computed_tokens；对已结束 prefill 的请求，本方法
+        再增加本步将产生的采样/草稿占位数。占位只参与调度算术，不加入
+        all_token_ids，也不会生成 block hash。
+        """
         super()._update_after_schedule(scheduler_output)
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         # Use the latest num of scheduled draft tokens in next step as placeholder.
@@ -35,11 +49,9 @@ class AsyncScheduler(Scheduler):
             # plus num_spec_tokens in this scheduling step. Diffusion has no AR
             # bonus token (num_sampled_tokens_per_step == 0) — only the canvas
             # (spec) tokens.
-            # [ROCM-TP2-QWEN2: STEP21-ASYNC-SCHEDULER-PLACEHOLDER-ADVANCE]
-            # 【异步流水线核心记账法：`num_output_placeholders` 预支未来 1 个词】
-            # 父类 `super()._update_after_schedule` 刚刚把 `req_0.num_computed_tokens` 从 `0` 推进到了 `20`（等于 Prompt 总长 `20`，因此 `is_prefill_chunk == False`）；
-            # 若不加占位符，下一拍调度器会看到 `num_tokens_with_spec(20) - num_computed_tokens(20) == 0`，误以为没活干而干等 GPU！
-            # 下方把 `request.num_output_placeholders += 1`（预支 Prefill 即将产出的 `tok_20`），让下一拍无需等 GPU 回传就能立刻算出 `20 + 1 - 20 = 1` 排入 Decode 第 1 步！
+            # 例如 20-token prefill 已把 num_computed_tokens 推到 20，而真实
+            # 首个输出尚未回传。加一个 placeholder 后，下一拍追赶公式得到
+            # 20 + 1 - 20 = 1，可立即调度第一个 decode token。
             cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
             request.num_output_placeholders += (
                 self.num_sampled_tokens_per_step + cur_num_spec_tokens
@@ -56,6 +68,13 @@ class AsyncScheduler(Scheduler):
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
     ) -> tuple[list[int], bool]:
+        """核销真实输出占位，并发布新达到的完整 KV 前缀边界。
+
+        父类先把真实 token 加入 all_token_ids、生成可能的新 block hash 并
+        检查停止条件。非 stale 结果随后扣减 placeholder；最后仅当请求在
+        更新前仍为 RUNNING 时缓存到“已调度进度减未知占位”的确认长度。
+        被抢占请求跳过发布，防止用已释放页表登记 hash。
+        """
         status_before_update = request.status
         new_token_ids, stopped = super()._update_request_with_output(
             request, new_token_ids
@@ -67,13 +86,9 @@ class AsyncScheduler(Scheduler):
             request.num_output_placeholders -= len(new_token_ids)
             assert request.num_output_placeholders >= 0
 
-        # Cache the new tokens. Preempted requests should be skipped.
-        # [ROCM-TP2-QWEN2: STEP40-DECODE-CROSS-BLOCK-BOUNDARY-AND-HASH]
-        # 【为什么异步调度必须在收到真实采样词后才给 Decode 填满的块打前缀 Hash？】
-        # 因为在 `allocate_slots` 调度时刻，占位符代表的生成词还在 GPU 路上没算出来，CPU 不知道第 32 个词具体 Token ID 是多少，算不出块哈希！
-        # 只有走到这里（真实 `new_token_ids` 已送回 CPU 追加进 `request._all_token_ids`，且上方刚扣减完 `num_output_placeholders`），
-        # `request.num_computed_tokens - request.num_output_placeholders` 才精确等于“CPU 已握有真实 Token ID 的已确认词数”；
-        # 一旦该值跨过 16 的整数倍（如 32、48...），`cache_blocks` 立即为刚填满的 `Block 2`、`Block 3` 补算 `BlockHash` 注册进 `BlockPool`！
+        # 只有 CPU 已拿到真实 token ID，Request 才能生成正确链式 hash。
+        # 例如 block_size=16 时，确认长度从 31 跨到 32 才会发布第二个完整页；
+        # 页号由请求实际页表决定，不应假定是某个固定 ID。
         if status_before_update == RequestStatus.RUNNING:
             self.kv_cache_manager.cache_blocks(
                 request, request.num_computed_tokens - request.num_output_placeholders

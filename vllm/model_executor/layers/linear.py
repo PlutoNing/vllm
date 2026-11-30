@@ -1769,6 +1769,12 @@ class RowParallelLinear(LinearBase):
         # Matrix multiply.
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
+        # [ROCM-TP2-QWEN2: STEP32-QWEN2-OPROJ-MLP-ROW-ALLREDUCE]
+        # 【`RowParallelLinear.forward`：Qwen2 每层 `o_proj` 与 `down_proj` 汇聚 TP=2 分片的统一出口】
+        # 1) 防重复加偏置细节：若某模型行并行层带 `bias`，只让 `tp_rank == 0` 加一次 `bias`（`tp_rank == 1` 传 `bias_ = None`），避免后面 AllReduce 求和把 `bias` 翻倍！（Qwen2 的 `o_proj` 和 `down_proj` 均 `bias=False`）；
+        # 2) `self.quant_method.apply`：在当前卡调用 hipBLASLt（或 Decode 窄矩阵调用 ROCm `wvSplitKrc` skinny GEMM）算出局部部分和 `output_parallel [N, 3584]`；
+        # 3) `if self.reduce_results and self.tp_size > 1:` 命中！调 `tensor_model_parallel_all_reduce(output_parallel)` -> `CudaCommunicator.all_reduce`（见 `STEP10`），
+        #    将 TP0 的部分和与 TP1 的部分和跨卡相加，使双卡输出逐位相等，无缝衔接后续复制态的 `RMSNorm` 与残差相加！
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         output_parallel = self.quant_method.apply(self, input_parallel, bias_)
 

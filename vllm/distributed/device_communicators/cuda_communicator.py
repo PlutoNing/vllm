@@ -95,6 +95,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
 
         self.pynccl_comm: PyNcclCommunicator | None = None
+        # [ROCM-TP2-QWEN2: STEP10-ROCM-TP2-COMM-ALLREDUCE-ALLGATHER]
+        # 【ROCm TP=2 设备通信器 `CudaCommunicator` 构造：RCCL 底盘 + MI300X 专属 P2P 加速插件】
+        # 别被类名 `CudaCommunicator` 和 `PyNcclCommunicator` 迷惑 —— 在 ROCm 上 `RocmPlatform.get_device_communicator_cls()`
+        # 返回的就是这个类！底层 `NCCLLibrary` 动态加载的是 AMD `/opt/rocm/lib/librccl.so`（RCCL 导出与 NCCL 完全同名的 C ABI 符号）：
+        #   1) `self.pynccl_comm`（所有 ROCm 双卡 100% 启用）：TP0 调 `ncclGetUniqueId()` 生成 128 字节通信令牌，经 CPU `Gloo` 
+        # 组广播给 TP1，
+        #      随后双卡调 `ncclCommInitRank(world_size=2, unique_id, rank)` 建立双卡硬件通信环（MI300X 走 XGMI Infinity Fabric，
+        # RX 9070 XT 走 PCIe P2P 或 Host Pinned SHM）；
+        #   2) 下方 `self.aiter_ar_comm` / `self.ca_comm` / `self.qr_comm`（仅限 `gfx94`/`gfx95` 如 MI300X `use_custom_allreduce 
+        # == True` 时创建！）：
+        #      利用 `hipIpcGetMemHandle` 导出物理显存 IPC 句柄并通过 `hipIpcOpenMemHandle` 把对方卡的通信缓冲区直接映射到本卡 GPU 
+        # 页表（BAR1/XGMI Aperture），
+        #      实现小 batch Decode 时绕过 RCCL 协议栈、单核函数直接跨卡 Load 求和；而在 `gfx1201`（RX 9070 XT）上 `use_custom_allreduce 
+        # == False`，这三者全保持 `None`！
         if self.world_size > 1:
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
@@ -325,6 +339,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def all_reduce(self, input_):
+        # [ROCM-TP2-QWEN2: STEP10-ROCM-TP2-COMM-ALLREDUCE-ALLGATHER]（续 1：Qwen2 每步 57 次 TP=2 `all_reduce` 的真实闯关路径）
+        # 调用上下文：由 `VocabParallelEmbedding`（1次）+ 28 层 ×（`o_proj` 1次 + `down_proj` 1次）共 57 次触发！
+        # 逐关对比两种典型 AMD 显卡在 Prefill（如 `[20, 3584]` FP16 约 `140 KiB`）与 Decode（`[1, 3584]` FP16 仅 `7 KiB`）下的去向：
+        #   - 在 RX 9070 XT (`gfx1201`) 上：前面 `fi_ar_comm` / `symm_mem` / `qr_comm` / `aiter_ar_comm` / `ca_comm` 全为 `None` 或 `False`，
+        #     一路畅通直达最下方 `out = pynccl_comm.all_reduce(input_)`（发射 RCCL `ncclAllReduce(..., ncclSum, stream)`，并支持录进 HIP `FULL` Graph！）；
+        #   - 在 MI300X (`gfx942`) 上：若张量字节数满足阈值且对齐，优先命中 `qr_comm`（QuickReduce 量化压缩跨卡归约）或 `aiter_ar_comm` / `ca_comm`（IPC 直读对端显存归约），
+        #     超阈值大 Prefill 张量则自动回退到底部的 `pynccl_comm.all_reduce(input_)` 跑满 XGMI 带宽！
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -430,6 +451,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # which adds a per-call output allocation and (for dim != 0) an extra
         # copy on every step. This is on the hot path for TP forward passes, so
         # keep ROCm on the base-class collective to avoid a decode regression.
+        # [ROCM-TP2-QWEN2: STEP10-ROCM-TP2-COMM-ALLREDUCE-ALLGATHER]（续 2：ROCm 专属 `all_gather` 快路径）
+        # 明确结论：最后一步 `LogitsProcessor` 拼全词表 Logits（`dim=-1`，把 TP0 的 `[1, 76032]` 和 TP1 的 `[1, 76032]` 拼成 `[1, 152064]`）时，
+        # 在 ROCm 上命中下方 `if current_platform.is_rocm():` 走基类 `torch.distributed.all_gather_into_tensor`，省去下方 CUDA 分支额外的 `movedim` 内存重排拷贝！
         if current_platform.is_rocm():
             return super().all_gather(input_, dim)
 

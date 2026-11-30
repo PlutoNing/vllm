@@ -420,6 +420,15 @@ class Worker(WorkerBase):
             visible_device_index = (
                 current_platform.logical_device_id_to_visible_device_id(self.local_rank)
             )
+            # [ROCM-TP2-QWEN2: STEP09-WORKER-DEVICE-AND-RUNNER-SELECT]
+            # 【Worker 进程正式绑定 AMD 物理 GPU、初始化 TP=2 通信组并选定 `GPUModelRunner` V2】
+            # 1. 硬件/驱动上下文初始化：
+            #    `VllmWorker-0` 设 `self.device = cuda:0`，`VllmWorker-1` 设 `self.device = cuda:1`；
+            #    `torch.accelerator.set_device_index` 底层调用 HIP Runtime `hipSetDevice(0/1)`，此时本进程首次打开 `/dev/kfd`
+            #    与对应显卡的 `/dev/dri/renderD128`（或 `renderD129`），在内核 `amdkfd` 驱动中分配硬件 AQL 用户态指令环与 Doorbell 页映射！
+            # 2. 为什么必须先调 `init_worker_distributed_environment` 再拍 `MemorySnapshot`？
+            #    因为 RCCL (`librccl.so`) 初始化双卡 Ring/Tree 通道（及 MI300X 上的 `CustomAllreduce` P2P IPC 缓冲区）会吃掉几百 MiB 显存；
+            #    必须在通信库把显存占完之后再拍 `init_snapshot` 计算 `requested_memory = total_memory * 0.92`，否则后面分 KV Cache 会直接 OOM！
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
@@ -466,6 +475,10 @@ class Worker(WorkerBase):
         )
 
         # Construct the model runner
+        # [ROCM-TP2-QWEN2: STEP09-WORKER-DEVICE-AND-RUNNER-SELECT]（续：挑明真实 Runner 分支）
+        # 明确结论：在 ROCm + Qwen2 + TP=2 默认环境下，`self.use_v2_model_runner` 为 `True`！
+        # 代码 100% 走进下方 `if` 分支导入 `vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner`（V2），
+        # 除非人工强设环境变量 `VLLM_USE_V2_MODEL_RUNNER=0` 才会落入 `else` 分支的旧版 `gpu_model_runner.py`。
         if self.use_v2_model_runner:
             if self.vllm_config.is_mm_encoder_only:
                 from vllm.v1.worker.mm_encoder_model_runner import (
@@ -565,6 +578,12 @@ class Worker(WorkerBase):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
+        # [ROCM-TP2-QWEN2: STEP12-KV-HANDSHAKE-AND-MEM-PROFILE]（续：双卡同步激活峰值压测与可用 KV 预算公式）
+        # 下方 `self.model_runner.profile_run()` 构造 `num_tokens = max_num_batched_tokens`（如 2048 词）的假批次
+        # 跑完一整遍 Qwen2 28 层前向（`skip_attn=True` 跳过尚未分配的 KV Cache，但完整跑完 QKV/MLP/LM Head + TP=2 AllReduce/AllGather）！
+        # 算账公式：`available_kv_cache_memory_bytes = requested_memory(总显存*0.92) - non_kv_cache_memory(权重+RCCL+瞬态峰值激活) - cudagraph_memory_estimate`；
+        # 注意下方 `maybe_rocm_profiling_fallback` 专门兜底 ROCm 共享机器场景：若压测期间容器内其他进程恰好释放显存导致 `free_gpu_memory > init_free_memory`，
+        # 在 CUDA 上会直接触发 `assert` 崩溃，而在 ROCm 上自动改用本进程 `torch_memory` 增量兜底计算，确保正常启动！
         with memory_profiling(
             self.init_snapshot,
             weights_memory=int(self.model_runner.model_memory_usage),
@@ -817,6 +836,13 @@ class Worker(WorkerBase):
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
         cuda_graph_memory_bytes = 0
+        # [ROCM-TP2-QWEN2: STEP14-WARMUP-AND-HIPGRAPH-CAPTURE]
+        # 【启动收官：算子 JIT 预热 -> 录制 HIP Graph -> 冻结 Python GC 堆】
+        # 1) 上方 `kernel_warmup` + `warmup_kernels` 先把 Triton 内核（RoPE/RMSNorm/页表收集/槽位计算/采样）与 hipBLASLt/skinny_gemm 工作区全部预编译定型；
+        # 2) 只要未设 `enforce_eager=True`，下方 `self.model_runner.capture_model()` 在 TP=2 双卡上**严格同步**录制 Decode 各 batch_size 档位的 `FULL` 整图
+        #    （注意：录制期间双卡也会真实发起 RCCL/Custom `AllReduce` 流捕获，因此 TP0 与 TP1 录制的档位顺序必须分毫不差！）；
+        # 3) 录制完成后，下方 `freeze_gc_heap()` 调 `gc.freeze()` 把权重张量、KV Cache 视图、HIP Graph 对象永久移入 Python GC 持久代，
+        #    彻底消灭推理过程中 Python 循环垃圾回收扫描百万对象造成的几十毫秒卡顿尖峰！
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()

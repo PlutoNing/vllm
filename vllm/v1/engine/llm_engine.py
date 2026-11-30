@@ -106,6 +106,10 @@ class LLMEngine:
         # starts the MM warmup only after engine-core fork (the why is in
         # BaseRenderer.start_mm_warmup_in_background); InprocClient takes no
         # renderer, so MM warmup stays inside renderer.warmup() there.
+        # [ROCM-TP2-QWEN2: STEP02-ENGINE-CONFIG-AND-CLIENT]（续：前端主进程与 EngineCore 进程边界）
+        # 明确结论：默认 `VLLM_ENABLE_V1_MULTIPROCESSING=1` 且离线 `LLM` 为同步模式 (`asyncio_mode=False`)，
+        # 因此 `make_client` 必定返回 `SyncMPClient`（跨 ZMQ Unix Domain Socket 驱动独立子进程 `EngineCoreProc`）；
+        # 只有显式设 `VLLM_ENABLE_V1_MULTIPROCESSING=0` 单进程调试时，才会回退到 `InprocClient` 在当前进程内直调。
         self.engine_core = EngineCoreClient.make_client(
             multiprocess_mode=multiprocess_mode,
             asyncio_mode=False,
@@ -173,6 +177,18 @@ class LLMEngine:
         """Creates an LLM engine from the engine arguments."""
 
         # Create the engine configs.
+        # [ROCM-TP2-QWEN2: STEP02-ENGINE-CONFIG-AND-CLIENT]
+        # 【全局配置决议与执行器选型：ROCm + Qwen2 + TP=2 在这里一次性拍板四大关键开关】
+        # 由 `LLM.__init__` 触发，下方两行代码内部完成的真实决议结果（务必看清，跟旧版 V0/早期 V1 完全不同）：
+        #   1) `parallel_config.distributed_executor_backend`：因 `tensor_parallel_size=2 > 1` 且未装 Ray 集群，自动决议为 `"mp"`，
+        #      下方 `Executor.get_class(vllm_config)`（`vllm/v1/executor/abstract.py -> Executor.get_class`）返回 `MultiprocExecutor`！
+        #   2) `vllm_config.use_v2_model_runner`（`vllm/config/vllm.py -> VllmConfig.use_v2_model_runner`）：
+        #      `Qwen2ForCausalLM` 不在 `ROCM_DEFAULT_MRV1_ARCHITECTURES` 黑名单中且 ROCm 有 Triton，因此返回 `True`！
+        #      即 ROCm + Qwen2 真实运行的是 `vllm/v1/worker/gpu/model_runner.py`（Model Runner V2），而非旧版 `gpu_model_runner.py`！
+        #   3) `scheduler_config.async_scheduling`（`vllm/config/vllm.py -> VllmConfig.__post_init__`）：
+        #      因 `MultiprocExecutor.supports_async_scheduling() == True`，默认自动置为 `True`（启用 `AsyncScheduler`）！
+        #   4) `vllm_config.max_concurrent_batches`：在 `use_v2_model_runner=True` 且 `pp_size=1`、`async_scheduling=True` 下等于 `1 + 1 = 2`，
+        #      使得 `EngineCore` 开启深度为 2 的异步流水线队列，消除 Prefill -> Decode 1 -> Decode 2 之间的 CPU 调度气泡！
         vllm_config = engine_args.create_engine_config(usage_context) #cpu后端时是vllm.v1.executor.uniproc_executor.UniProcExecutor
         executor_class = Executor.get_class(vllm_config)
 
@@ -278,6 +294,13 @@ class LLMEngine:
         n = params.n if isinstance(params, SamplingParams) else 1
 
         if n == 1:
+            # [ROCM-TP2-QWEN2: STEP17-FRONTEND-ADD-REQ-ZMQ-PUSH]
+            # 【主进程双端登记请求：本地 `OutputProcessor` 建档 + ZMQ 异步推给 `EngineCoreProc`】
+            # 契约说明（常规 `n=1` 单序列生成路径，前面已完成分词得到 20 个 `prompt_token_ids` 的 `EngineCoreRequest`）：
+            #   1) `self.output_processor.add_request`：在主进程内存表 `self.request_states[req_id]` 中创建增量解码器
+            #      `IncrementalDetokenizer`（维护 UTF-8 字节拼装与 stop string 滑动窗口），使 `has_unfinished_requests()` 变为 `True`；
+            #   2) `self.engine_core.add_request(request)`：跳转 `vllm/v1/engine/core_client.py -> SyncMPClient.add_request`，
+            #      将 20 个 Token ID 用 Msgpack 编码后经 ZMQ `ROUTER` 套接字发往后台调度进程。
             # Make a new RequestState and queue.
             self.output_processor.add_request(request, prompt_text, None, 0)
             # Add the request to EngineCore.
@@ -308,6 +331,14 @@ class LLMEngine:
             return []
 
         # 1) Get EngineCoreOutput from the EngineCore.
+        # [ROCM-TP2-QWEN2: STEP41-FRONTEND-STEP-DETOKENIZE-AND-FINISH]
+        # 【主进程每步收割闭环：从 ZMQ 输出队列取回新采样 Token -> Detokenize 解码文本 -> 检查停止条件】
+        # 执行流拆解：
+        #   1) `self.engine_core.get_output()`：在 `SyncMPClient.outputs_queue.get()` 上阻塞睡眠（释放 GIL，不占 CPU），
+        #      直到 `EngineCoreProc` 跑完 Prefill（吐出 `tok_20`）或某一步 Decode（吐出 `tok_21`...）通过 ZMQ `PUSH->PULL` 送达；
+        #   2) `self.output_processor.process_outputs(...)`：在主进程 CPU 把新 Token ID 转成增量字符串；若命中用户设置的
+        #      字符串停止词（`stop=["..."]`，`EngineCore` 只认 Token ID 不认文本串），则放入 `reqs_to_abort`；
+        #   3) `self.engine_core.abort_requests(...)`：若有文本停止词命中，立刻向 `EngineCoreProc` 补发 `ABORT` 消息释放其 GPU 物理块！
         with record_function_or_nullcontext("llm_engine step: get_output"):
             outputs = self.engine_core.get_output()
 

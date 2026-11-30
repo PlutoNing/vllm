@@ -169,6 +169,18 @@ class MultiprocExecutor(Executor):
             )
             scheduler_output_handle = self.rpc_broadcast_mq.export_handle()
         # Create workers
+        # [ROCM-TP2-QWEN2: STEP06-MULTIPROC-EXECUTOR-SPAWN-TP2]
+        # 【`MultiprocExecutor` 拉起 TP=2 双 Worker 子进程与三套 IPC 管道布局】
+        # 调用上下文：在 `EngineCoreProc` 进程内执行，此时 `self.world_size = 2`，`self.local_world_size = 2`。
+        # 建立的 3 套 OS 进程间通道各司其职（千万别混）：
+        #   1) 下行数据面 `self.rpc_broadcast_mq`（1 写 2 读 `/dev/shm` 共享内存环形队列）：`EngineCoreProc` 写一次 `SchedulerOutput`，
+        #      `VllmWorker-0` 和 `VllmWorker-1` 零拷贝各读一份，避免重复 pickle 两次！
+        #   2) 生命周期管控管道（每个 Worker 各一对 POSIX 匿名 `Pipe`）：
+        #      - `ready_pipe`：子进程加载完 Qwen2 权重并建好各自上行 `worker_response_mq` 后，把 `Handle` 发回父进程随即关闭；
+        #      - `death_pipe`：父进程一直攥着写端 `death_writer` 不放、子进程后台线程 `DeathPipeMonitor` 阻塞 `recv()` 读端；
+        #        一旦 `EngineCoreProc` 崩溃被 `SIGKILL`，Linux 内核回收进程文件描述符表自动关闭 `death_writer`，子进程立刻收到 `EOFError` 自杀退出，杜绝僵尸进程霸占两张显卡显存！
+        #   3) 上行结果面 `self.response_mqs`（2 条 1 写 1 读 `/dev/shm` 队列）：初始化握手（如 `get_kv_cache_specs`）时收齐双卡回复；
+        #      但进入推理热路径（`execute_model` / `sample_tokens`）时只读 `output_rank = 0` 那一条！
         context = get_mp_context()
         shared_worker_lock = context.Lock()
         unready_workers: list[UnreadyWorkerProcHandle] = []
@@ -417,6 +429,13 @@ class MultiprocExecutor(Executor):
             send_method = method
         else:
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
+        # [ROCM-TP2-QWEN2: STEP22-ENGINECORE-BATCH-QUEUE-PIPELINE]（续：`collective_rpc` 一写双读广播与单卡回传优化）
+        # 代入 TP=2（`self.output_rank == 0`）看清下方 `execute_model` / `sample_tokens` 的精确契约：
+        #   - 入参：`unique_reply_rank = self.output_rank = 0`（普通场景无 `kv_output_aggregator`，因此 `output_rank = 0`）。
+        #   - 广播写：`self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, 0))` 把方法名与 `scheduler_output` 写入 `/dev/shm` 槽位，
+        #     `Worker_TP0` 与 `Worker_TP1` 都会唤醒执行完全相同的前向与采样（保证双卡 RCCL AllReduce/AllGather 步调严丝合缝！）。
+        #   - 单点收：`if output_rank is not None: response_mqs = (response_mqs[0],)` —— `EngineCoreProc` 只去 `Worker_TP0` 的队列取结果！
+        #   - 异步返回：当 `non_block=True` 时，压入 `self.futures_queue` 立即返回 `FutureWrapper`（尚未调 `mq.dequeue`），让 CPU 继续去排下一拍！
         self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
 
         response_mqs: Sequence[MessageQueue] = self.response_mqs
@@ -548,6 +567,8 @@ class MultiprocExecutor(Executor):
         # 16-23, PP rank 2
         # 24-31, PP rank 3
         # so world_size - tp_size = 32 - 8 = 24 should be PP rank = -1 (i.e. 3)
+        # [ROCM-TP2-QWEN2: STEP06-MULTIPROC-EXECUTOR-SPAWN-TP2]（续：为什么 TP=2 时 `output_rank` 恒为 `0`？）
+        # 代入公式：`world_size(2) - tp_size(2) * pcp_size(1) = 0`！即 `VllmWorker-0` 独占结果回传权，`VllmWorker-1` 免除序列化开销。
         return (
             self.world_size
             - self.parallel_config.tensor_parallel_size
@@ -669,6 +690,14 @@ class WorkerProc:
         )
 
         # Load model
+        # [ROCM-TP2-QWEN2: STEP08-WORKERPROC-INIT-AND-BUSYLOOP]
+        # 【每个 GPU Worker 子进程（`VllmWorker-0` / `VllmWorker-1`）启动四部曲】
+        # 两个子进程并行独立走到这里（各自拥有独立虚拟地址空间与独立 `/dev/kfd` GPU 上下文）：
+        #   1) `self.worker.init_device()`：绑定 `cuda:0` / `cuda:1`，建立 RCCL TP=2 通信环，实例化 `GPUModelRunner` V2；
+        #   2) `self.worker.load_model()`：从磁盘 safetensors 按 `tp_rank=0/1` 流式切片加载 Qwen2-7B 各自一半的权重进 VRAM；
+        #   3) `self.use_async_scheduling == True`：启动后台守护线程 `WorkerAsyncOutputCopy` 专门等 `copy_event` 做异步 D2H 回传；
+        #   4) `_init_message_queues`：打开父进程创建的 `/dev/shm` 广播环，并新建本进程专属的 `worker_response_mq` 通过 `ready_pipe` 上报父进程，
+        #      随后在 `worker_main` 末尾进入 `worker_busy_loop()` 死循环等待父进程发号施令！
         self.worker.init_device()
         # Update process title now that parallel groups are initialized
         self.setup_proc_title_and_log_prefix(
@@ -1046,6 +1075,12 @@ class WorkerProc:
 
             output = func(*args, **kwargs)
 
+            # [ROCM-TP2-QWEN2: STEP08-WORKERPROC-INIT-AND-BUSYLOOP]（续：TP1 结果丢弃关卡与异步回传分流）
+            # 明确结论：
+            #   - 在 `execute_model` / `sample_tokens` 时，`output_rank == 0`：
+            #     * `Worker_TP0` (`self.rank == 0`) 命中 `if`，调 `handle_output(output)` 塞进 `self.async_output_queue` 交由后台线程回传（主线程零等待直接返回接下一拍！）；
+            #     * `Worker_TP1` (`self.rank == 1`) **直接卡死在这个 `if` 条件为 `False`**，丢弃本地 `AsyncOutput` 引用后立刻返回 `worker_busy_loop` 取下一条指令！
+            #   - 在初始化阶段（如 `determine_available_memory`）`output_rank is None`，双卡均命中 `if` 各自回传显存字节数。
             if output_rank is None or self.rank == output_rank:
                 self.handle_output(output)
         except Exception as e:

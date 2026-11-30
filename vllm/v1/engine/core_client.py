@@ -632,6 +632,16 @@ class MPClient(EngineCoreClient):
                 self._start_mm_warmup()
             else:
                 # Engines are managed by this client.
+                # [ROCM-TP2-QWEN2: STEP04-ZMQ-MPCLIENT-SPAWN-CORE]
+                # 【主进程 <-> EngineCoreProc 跨进程全双工控制面通道建立】
+                # OS 底层通信机制（单机 `LLM` 离线推理默认走 Unix Domain Socket `ipc:///tmp/...`，内核 `AF_UNIX` 内存缓冲拷贝，零 TCP/IP 协议栈开销）：
+                #   - `input_socket` (`zmq.ROUTER`)：主进程 `bind`，子进程 `EngineCoreProc` 用 `DEALER` `connect`（带 2 字节 Identity `0x0000`），
+                #     初始化阶段靠它回传 `EngineCoreReadyResponse`，推理阶段主进程靠它下发 `ADD` / `ABORT` / `UTILITY` 请求；
+                #   - `output_socket` (`zmq.PULL`)：主进程后台线程 `EngineCoreOutputQueueThread` 专职 `poll` + `recv_multipart`，
+                #     子进程后台输出线程用 `zmq.PUSH` 源源不断推回每步采样出的 `EngineCoreOutputs`！
+                #   - 下方 `with launch_core_engines(...)` 正式 `fork`/`spawn` 出第 2 个 OS 进程 `EngineCoreProc`（运行 `EngineCoreProc.run_engine_core`），
+                #     主进程随后卡在下方的 `while identities: sync_input_socket.poll(...)` 阻塞睡眠，直到 TP=2 双卡模型加载、
+                #     KV Cache 分配与 HIP Graph 捕获全部就绪收到握手包才唤醒返回！
                 addresses = get_engine_zmq_addresses(vllm_config)
                 self.input_socket = self.resources.input_socket = make_zmq_socket(
                     self.ctx,
@@ -955,6 +965,9 @@ class SyncMPClient(MPClient):
 
     def _send_input(self, request_type: EngineCoreRequestType, request: Any):
         self.ensure_alive()
+        # [ROCM-TP2-QWEN2: STEP17-FRONTEND-ADD-REQ-ZMQ-PUSH]（续：ZMQ 多帧零拷贝发送）
+        # 组装三段式 ZMQ 帧：`[目标引擎 Identity (b'\x00\x00'), 请求类型字节 (ADD), Msgpack 序列化帧...]`，
+        # `copy=False` 让 libzmq 直接持有 Python `memoryview` 引用异步刷入内核 `AF_UNIX` 套接字缓冲区，无额外用户态内存拷贝。
         # (Identity, RequestType, SerializedRequest)
         msg = (self.core_engine, request_type.value, *self.encoder.encode(request))
         # Any zero-copy tensor/ndarray frames are kept alive by zmq itself

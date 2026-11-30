@@ -564,6 +564,11 @@ class OfflineInferenceMixin:
         lora_request: LoRARequest | None = None,
         priority: int = 0,
     ) -> str:
+        # [ROCM-TP2-QWEN2: STEP16-LLM-GENERATE-AND-RUN-LOOP]（续 1：主进程请求编号与模式覆写）
+        # 注意这里 `params.output_kind = RequestOutputKind.FINAL_ONLY` 的关键影响：
+        # 离线 `LLM.generate()` 不需要流式吐字，所以把输出模式强设为 `FINAL_ONLY` —— 这意味着在 Prefill 及中间
+        # Decode 步，`OutputProcessor` 虽然每步都在后台收 Token 做增量 Detokenize，但 `make_request_output` 会返回 `None`，
+        # 直到最后一步遇到 EOS 或凑满 `max_tokens` 时才一次性组装完整的 `RequestOutput` 返回给下方 `_run_engine`！
         if isinstance(params, SamplingParams):
             # We only care about the final output
             params.output_kind = RequestOutputKind.FINAL_ONLY
@@ -599,6 +604,9 @@ class OfflineInferenceMixin:
         outputs: list[_O] = []
         total_in_toks = 0
         total_out_toks = 0
+        # [ROCM-TP2-QWEN2: STEP16-LLM-GENERATE-AND-RUN-LOOP]（续 2：主进程拉取式驱动循环）
+        # 与 V0 不同：在默认 `VLLM_ENABLE_V1_MULTIPROCESSING=1` 多进程模式下，`self.llm_engine.step()` 并不是去直接调用 GPU，
+        # 而是去 `SyncMPClient.outputs_queue` 阻塞等待后台 `EngineCoreProc` 主动跑完 Prefill / Decode 推回来的 `EngineCoreOutputs`！
         while self.llm_engine.has_unfinished_requests():
             step_outputs = self.llm_engine.step()
             for output in step_outputs:

@@ -149,6 +149,12 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
             suffix_kv_lens = None
             prefix_scheduler_metadata = None
 
+        # [ROCM-TP2-QWEN2: STEP26-BUILD-ROCM-ATTN-METADATA]
+        # 【全模型 28 层共享的唯一一次 `RocmAttentionMetadata` 打包】
+        # 调用频次与开销：每步（无论 Prefill 还是 Decode）在进入 `self.model(...)` 前由 `DefaultModelState.prepare_attn` **只调 1 次**！
+        # Qwen2 标准场景下 `common_prefix_len == 0`（`use_cascade = False`），这里零 GPU 核函数发射、零张量拷贝，
+        # 仅将 `num_actual_tokens`（Prefill 为 `20` / Decode 为 `1`）、`max_query_len`（`20` vs `1`，正是后续区分 Prefill 与 Decode 的核心开关！）、
+        # `query_start_loc`、`seq_lens`、`block_table`、`slot_mapping` 封装进数据类并映射到全部 28 个层名挂上 `ForwardContext`！
         attn_metadata = RocmAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
@@ -484,6 +490,13 @@ class RocmAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
 
         # Compute attention and update output up to `num_actual_tokens`.
+        # [ROCM-TP2-QWEN2: STEP31-ROCM-PREFILL-TRITON-ATTN-READ]
+        # 【ROCm 注意力计算入口：拿本卡新 Q 与整座本卡 KV 仓库（老词+刚写入的新词）送入 `chunked_prefill_paged_decode`】
+        # 看准入参形状差异（以 TP0 视角，`num_heads=14, num_kv_heads=2, head_size=128`）：
+        #   - `query[:num_actual_tokens]`：Prefill 为 `[20, 14, 128]`，Decode 1 为 `[1, 14, 128]`；
+        #   - `key_cache`：整块 5D 物理池 `[num_blocks, 2, 16, 16, 8]`（`128 // 8 = 16`）；
+        #   - `value_cache`：整块 4D 转置物理池 `[num_blocks, 2, 128, 16]`；
+        #   - 刚在 `STEP30` 写入的新词 KV 此刻已经躺在同一 CUDA/HIP Stream 前序指令的目标物理块里（硬件顺序保序，无需 CPU 同步）！
         chunked_prefill_paged_decode(
             query=query[:num_actual_tokens],
             key=key[:num_actual_tokens] if key is not None else None,
@@ -537,6 +550,11 @@ class RocmAttentionImpl(AttentionImpl):
         block_size = value_cache.shape[3]
         has_native_layout = has_native_kv_cache_layout(key_cache, value_cache)
 
+        # [ROCM-TP2-QWEN2: STEP30-ROCM-KV-CACHE-WRITE-5DK-4DV]
+        # 【ROCm KV Cache 写入关卡：Qwen2-7B (`block_size=16`) 100% 命中 `if` 快路径调原生 HIP `ops.reshape_and_cache`！】
+        # 明确结论：`Qwen2-7B` 的 `block_size == 16 in (16, 32)` 且非 Mamba 混合模型（`has_native_layout == True`），
+        # 因此 Prefill（写 20 个槽位 `16..35`）与每次 Decode（写 1 个槽位 `36`、`37`...）100% 走进下方 `if` 分支，
+        # 经 `PagedAttention.write_to_paged_cache` 直达 `csrc/libtorch_stable/cache_kernels.cu -> reshape_and_cache_kernel`！
         if block_size in (16, 32) and has_native_layout:
             # Normal 16, 32 with contiguous blocks: use vLLM native HIP C++ logic.
             PagedAttention.write_to_paged_cache(

@@ -294,6 +294,13 @@ class Scheduler(SchedulerInterface):
 
         # 【控制面核心组件初始化】：实例化 KVCacheManager（内含 KVCacheCoordinator + BlockPool），
         # 若开启了 CPU Offloading 或 PD 分离（self.connector 非空），将 kv_cache_manager 绑定给 Connector 协同管块。
+        # [ROCM-TP2-QWEN2: STEP15-SCHEDULER-KVCACHE-BLOCKPOOL-READY]
+        # 【`EngineCoreProc` 调度器与全局唯一页表总账本落成】
+        # 粒度与拓扑边界（务必厘清 1:2 关系）：
+        #   - 控制面只有 **1 个** `AsyncScheduler`、**1 个** `KVCacheManager`、**1 个** `BlockPool`（运行在 `EngineCoreProc` CPU 进程）；
+        #   - 数据面有 **2 个** Worker 进程（TP0 和 TP1），每张显卡各自拥有一块形状相同的物理 KV 显存池；
+        #   - 控制面每次从 `BlockPool` 分出一个 `block_id = k`，TP0 用自己卡上的第 `k` 块存 `kv_head 0,1`，TP1 用自己卡上的第 `k` 块存 `kv_head 2,3`，
+        #     因此两张卡状态完全对称，`EngineCore` 只需管一份页表就能同时指挥两张 GPU！
         # Create the KV cache manager.
         if hash_block_size is None:
             hash_block_size = block_size
@@ -668,6 +675,18 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            # [ROCM-TP2-QWEN2: STEP36-DECODE1-SCHEDULE-RUNNING-ZERO-ALLOC]
+            # 【Decode 第 1 步（及后续每步 Decode）在 `self.running` 循环中的精确算账】
+            # 代入 `req_0` 刚排完 Prefill（20 词）紧接着第 2 拍重入 `schedule()` 时的真实变量值（异步调度 `AsyncScheduler` 下）：
+            #   - 此刻 GPU 还在算 Prefill，CPU 尚未收到 `tok_20`，所以 `request.num_tokens_with_spec` 仍是 `20`；
+            #   - 但上一拍末尾 `AsyncScheduler._update_after_schedule` 已经把 `request.num_computed_tokens` 设为 `20`、
+            #     并把 `request.num_output_placeholders` 设为了 `1`！
+            #   - 代入上方公式：`num_new_tokens = 20 + 1 - 20 = 1`！（而当上一拍 `tok_20` 稍后回到 CPU 核销后，`num_tokens_with_spec` 变 `21`、
+            #     `num_output_placeholders` 减 1 再加新一步的 1 仍精准接力，永远算出每步 Decode `num_new_tokens == 1`！）
+            #   - 随后走到下方 `self.kv_cache_manager.allocate_slots(request, num_new_tokens=1)`：
+            #     * Decode 第 1~12 步（总需槽位 `21..32 <= 已分2块*16=32`）：`Block 2` 还有空槽，无需向 `BlockPool` 拿新块，返回空 `KVCacheBlocks(((),))`！
+            #     * Decode 第 13 步（总需槽位 `33 > 32`）：`Block 2` 满载，从 `BlockPool` 弹出 `Block 3` 返回 `KVCacheBlocks(([Block 3],))`！
+            #     * 极端显存耗尽时 `allocate_slots` 返回 `None`：进入下方 `while True` 抢占分支，从 `self.running` 队尾弹出请求调 `_preempt_request` 释放其块救急！
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(
@@ -925,6 +944,18 @@ class Scheduler(SchedulerInterface):
                 did_prefix_cache_lookup = False
 
                 # Get already-cached tokens.
+                # [ROCM-TP2-QWEN2: STEP19-PREFILL-SCHEDULE-WAITING-ADMISSION]
+                # 【新请求 `req_0`（20 个词）首步 Prefill 准入关卡：三级查缓存 -> 算词预算 -> 分物理块 -> 迁入 `self.running`】
+                # 走到此处说明：① 本步 `self.running` 未发生抢占（`not preempted_reqs`）；② 并发数未超 `max_num_seqs` 且 `token_budget > 0`。
+                # 顺着下方代码看 `req_0` 的完整生命周期跃迁：
+                #   1) `request.num_computed_tokens == 0` 命中下方 `if`：调 `_get_local_prefix_cache_hit(req_0)` -> `kv_cache_manager.get_computed_blocks`（见 `STEP20`），
+                #      首次冷启动返回 `num_new_local_computed_tokens = 0`（若此前跑过同前缀请求，前 16 词块直接 O(1) 命中返回 `16`，Prefill 只需算剩 4 词！）；
+                #   2) 算本步需算词数：`num_new_tokens = min(20 - 0, token_budget)` = `20`（若 Prompt 长达 10000 词而剩余 `token_budget=2048`，
+                #      此处自动截断为 `2048` 形成 Chunked Prefill 第一片，剩余 7952 词留在下一拍 `self.running` 里续算！）；
+                #   3) 调 `self.kv_cache_manager.allocate_slots(req_0, 20, ...)` 分得 `[Block 1, Block 2]`；
+                #   4) 从 `waiting` 队列弹出 `req_0`，置 `req_0.status = RequestStatus.RUNNING` 追加进 `self.running`，
+                #      并在构造 `SchedulerOutput` 时因 `self.use_v2_model_runner == True` 把完整 `req._all_token_ids`（20词）和 `block_ids=([1, 2],)`
+                #      打包进 `NewRequestData`（整个请求生命周期**只传这一次完整 Token 列表和全量页表**，后续所有 Decode 步只传差量！）。
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
                     (
@@ -2049,6 +2080,17 @@ class Scheduler(SchedulerInterface):
             num_output_tokens_before = len(request._output_token_ids)
 
             # Check for stop and update request status.
+            # [ROCM-TP2-QWEN2: STEP40-DECODE-CROSS-BLOCK-BOUNDARY-AND-HASH]（续：采样结果核销、满块打 Hash 与 EOS 释放归池）
+            # 当 `Worker_TP0` 的后台拷贝线程把 `ModelRunnerOutput`（含新采出的 `tok_20` 或后续 `tok_31` 等）送回 `EngineCore`：
+            #   1) 下方 `self._update_request_with_output`（实际走子类 `AsyncScheduler._update_request_with_output`）：
+            #      - 把新 Token 追加进 `request._output_token_ids`，并将 `request.num_output_placeholders -= 1` 核销在途占位符；
+            #      - 检查停止条件：若命中 Qwen2 `<|im_end|>` (`eos_token_id`) 或生成长度达到 `max_tokens`，置 `stopped = True`；
+            #      - 调 `kv_cache_manager.cache_blocks(request, num_computed_tokens - num_output_placeholders)`：
+            #        在 Decode 第 1~11 步（已确认总词数 `21..31 < 32`）因 `Block 2` 未满 16 词直接跳过；
+            #        一旦到达 **Decode 第 12 步**（吐出第 12 个生成词，加上 20 个 Prompt 词刚好凑满 `32 == 2 * 16`！），当场算出 `Block 2` 的链式前缀哈希插入 `BlockPool`！
+            #   2) 若 `stopped == True`：下方调 `self._free_request_blocks(request)` -> `kv_cache_manager.free(request)`，
+            #      把 `[Block 3(未满回队头), Block 2(带Hash回队尾), Block 1(带Hash回队尾)]` 引用计数清零归还 `BlockPool`，并将 `req_id` 记入 `self.finished_req_ids` 通知双卡下一拍清理槽位！
+            #   3) 封装 `EngineCoreOutput(request_id='0', new_token_ids=[tok_x], finish_reason=...)` 推入 ZMQ 输出队列发回主进程 `LLMEngine.step()`（见 `STEP41`）。
             if new_token_ids:
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale

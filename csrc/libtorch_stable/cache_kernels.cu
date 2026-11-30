@@ -273,6 +273,17 @@ __global__ void reshape_and_cache_kernel(
     const int key_stride, const int value_stride, const int num_heads,
     const int head_size, const int block_size, const int x,
     const float* k_scale, const float* v_scale) {
+  // [ROCM-TP2-QWEN2: STEP30-ROCM-KV-CACHE-WRITE-5DK-4DV]（续：HIP C++ 核函数如何把新词 K/V 重排写进非对称 5D/4D 物理块）
+  // 硬件发射规格：Grid = `(num_tokens)`（Prefill 发 20 个 Workgroup，Decode 只发 1 个 Workgroup！），
+  // Block = `min(num_kv_heads * (head_size / x), 512)` = `2 * (128 / 8) = 32` 个线程（在 RDNA4 Wave32 上刚好占满 1 个 Wavefront！）。
+  // 代入 Decode 第 1 步（`token_idx = 0, slot_mapping[0] = 36, block_size = 16, x = 8`）逐行算清物理落点：
+  //   1) 过滤 Padding：`slot_idx = 36 >= 0` 放行（若是 HIP Graph 补齐词 `slot_idx == -1`，在下方 `if (slot_idx < 0) return;` 零访存秒退）；
+  //   2) 拆物理块号与块内偏移：`block_idx = 36 / 16 = 2`（第 2 号物理块），`block_offset = 36 % 16 = 4`（块内第 4 槽）；
+  //   3) 32 个线程分工：线程 `0..15` 负责本卡第 0 个 KV 头的 16 个 `8-fp16` 条带，线程 `16..31` 负责第 1 个 KV 头；
+  //   4) 写 Key（128-bit 向量合并写）：`vectorize_with_alignment<8>` 用一条 `buffer_store_dwordx4` 指令一次性把连续 8 个 FP16（16字节）
+  //      写进 `key_cache[2, head_idx, h_block, 4, 0..7]`；
+  //   5) 写 Value（跨步转置散写）：下方 `#pragma unroll` 循环把同一线程手里的 8 个连续维度元素按 `i * block_size(16)` 步长散写进
+  //      `value_cache[2, head_idx, h_block*8 + i, 4]`，使同一特征维度的 16 个不同 token 在显存里紧挨成连续数组，为下一步 Decode 读 V 铺平道路！
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
   if (slot_idx < 0) {

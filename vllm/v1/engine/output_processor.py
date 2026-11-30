@@ -700,6 +700,12 @@ class OutputProcessor:
                         engine_core_output.new_sampling_mask
                     )
                 # 2) Detokenize the token ids into text and perform stop checks.
+                # [ROCM-TP2-QWEN2: STEP41-FRONTEND-STEP-DETOKENIZE-AND-FINISH]（续：全链路终点——增量转文本与最终 `RequestOutput` 交付）
+                # 每收到 `EngineCore` 发来的 1 个新词（Prefill 的 `tok_20`、Decode 1 的 `tok_21`...）：
+                #   - `req_state.detokenizer.update(...)` 把 Token ID 拼进输出序列并处理多字节中文字符边界（例如某个汉字由 2 个 BPE Token 组成，收齐第 2 个才吐出完整汉字防 `\ufffd` 乱码）；
+                #   - 在离线 `LLM.generate` 的 `FINAL_ONLY` 模式下：未结束时 `make_request_output` 返回 `None` 继续下一轮 `step()`；
+                #   - 一旦 `finish_reason` 非空（达到 `max_tokens` 或命中 EOS/停止词），`make_request_output` 打包完整文本构建 `RequestOutput`，
+                #     下方 `self._finish_request(req_state)` 从 `self.request_states` 删除 `req_0`，使 `_run_engine` 退出 `while` 循环将最终结果返回给用户！
                 stop_string = req_state.detokenizer.update(
                     new_token_ids, finish_reason == FinishReason.STOP
                 )

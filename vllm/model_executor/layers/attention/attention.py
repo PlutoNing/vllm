@@ -576,6 +576,12 @@ class Attention(nn.Module, AttentionLayerBase):
             # 2) 调用 `torch.ops.vllm.unified_attention_with_output` -> 从全局 `ForwardContext` 取出
             #    ModelRunner 预先构建好的本层 `attn_metadata` 和 `self.kv_cache` -> 最终调用 `self.impl.forward(...)`！
             # Skip this if sharing KV cache with an earlier attention layer.
+            # [ROCM-TP2-QWEN2: STEP29-ATTENTION-CUSTOM-OP-BRIDGE]
+            # 【`torch.compile` 分段图断点桥接：先写 KV Cache (`STEP30`) -> 传 `kv_cache_dummy_dep` 防乱序 -> 再读 KV 算注意力 (`STEP31`/`STEP39`)】
+            # 为什么必须拆成两个 `torch.ops.vllm.*` Custom Op 并传一个 0 字节空张量 `kv_cache_dummy_dep`？
+            #   1) 在 `PIECEWISE` 分段编译模式下，Dynamo/Inductor 遇到 `splitting_ops` 中的 `unified_attention_with_output` 会在此处把计算图切开；
+            #   2) `ROCM_ATTN` 的 `forward_includes_kv_cache_update == False`：若不把 `unified_kv_cache_update` 返回的 `kv_cache_dummy_dep`
+            #      喂给 `unified_attention_with_output` 当显式入参，Inductor 图编译器看不到原位修改 `layer.kv_cache` 的副作用，可能把写缓存重排到读缓存之后导致读出垃圾值！
             encoded = _encode_layer_name(self.layer_name)
             if (
                 not self.attn_backend.forward_includes_kv_cache_update

@@ -131,6 +131,14 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_sampled_tokens = num_sampled_tokens
         self.routed_experts = routed_experts
         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
+        # [ROCM-TP2-QWEN2: STEP35-ASYNC-D2H-COPY-AND-GPU-POST-UPDATE]
+        # 【双流解耦异步 D2H 搬运与 `blocking=True` 睡眠事件设计】
+        # 看清硬件 SDMA 引擎与计算引擎的并发配合：
+        #   1) `self.copy_event = torch.cuda.Event(blocking=True)`：在 ROCm 上对应 `hipEventCreateWithFlags(&ev, hipEventBlockingSync)`！
+        #      对比默认忙轮询事件：后台线程 `WorkerAsyncOutputCopy` 调 `self.copy_event.synchronize()` 时若 GPU 还没拷完，
+        #      线程会在内核 `/dev/kfd` 事件上睡眠让出 CPU 和 HIP 驱动锁，绝不阻塞主线程向 GPU 发射下一拍 Decode 内核！
+        #   2) `copy_stream.wait_stream(main_stream)`：在 GPU 硬件队列插入流间依赖信号（不阻塞 CPU！），等主流 `gumbel_sample` 一写完，
+        #      独立 SDMA 拷贝流 `output_copy_stream` 立刻将 8 字节 `sampled_token_ids` DMA 搬入主机页锁定内存（Pinned Host Memory），随后记录 `copy_event`！
         self.copy_event = torch.cuda.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
 

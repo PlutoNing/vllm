@@ -330,6 +330,15 @@ class Sampler:
         if use_flashinfer:
             sampled = flashinfer_sample(processed_logits, top_k, top_p).to(torch.int64)
         else:
+            # [ROCM-TP2-QWEN2: STEP34-GPU-SAMPLER-GUMBEL-DETERMINISTIC]
+            # 【TP=2 双卡为什么不广播采样结果，却能各自采样出 100% 相同的 Token ID？】
+            # 明确结论：在 ROCm 上 `use_flashinfer == False`，100% 走下方 `else` 分支的 `apply_top_k_top_p` + `gumbel_sample`！
+            # 双卡严格一致的数学与工程保证：
+            #   1) 输入 `processed_logits [1, 152064]` 刚经 `AllGather` 同步，在 TP0 与 TP1 上逐比特一致；
+            #   2) Greedy（`temperature == 0`）时：`gumbel_sample` 直接退化为确定性 `torch.argmax`；
+            #   3) 随机采样（`temperature > 0`）时：`gumbel_sample` 使用 Triton 无状态 Philox 伪随机数发生器，以双卡完全相同的
+            #      `(self.sampling_states.seeds.gpu[req_idx], pos)` 作为哈希种子生成完全相同的 Gumbel 噪声 `G = -log(-log(U))`，
+            #      执行 `argmax(logits + G)`！因此无需额外做一次跨卡 Broadcast，TP0 和 TP1 天然算出同一个 `tok_20`！
             processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
             sampled = gumbel_sample(
                 processed_logits,

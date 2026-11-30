@@ -340,6 +340,22 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin, OfflineInferenceMixin):
 
         log_non_default_args(engine_args)
 
+        # [ROCM-TP2-QWEN2: STEP01-LLM-INIT]
+        # 【全链路总入口：用户主进程创建离线推理对象 `LLM(model="Qwen/Qwen2-7B", tensor_parallel_size=2)`】
+        # 1. 调用上下文（Caller & 进程环境）：
+        #    由用户 Python 主进程直接调用，此时无任何锁，且主进程尚未初始化 HIP/ROCr GPU 上下文
+        #    （千万不能在主进程提前调 `torch.cuda.init()`，否则后续若走 `fork` 拉子进程会导致 `/dev/kfd` 句柄死锁）。
+        # 2. 全链路贯穿数值剧本（后续所有 STEP 统一代入这组真实数字对账）：
+        #    - 硬件与并行：AMD ROCm 双卡（对比 MI300X `gfx942` XGMI 直连 vs RX 9070 XT `gfx1201` PCIe），`tensor_parallel_size=2`（`world_size=2`）。
+        #    - 模型参数（以 `Qwen2-7B` 为例）：`num_hidden_layers=28`，`hidden_size=3584`，`num_attention_heads=28`，
+        #      `num_key_value_heads=4`，`head_dim=128`，`intermediate_size=18944`，`vocab_size=152064`，`block_size=16`。
+        #    - 请求轨迹：一条含 20 个 Prompt Token 的用户请求 `req_0`，经历 1 次 Prefill（算 20 词，占 `Block 1` 满 16 词 + `Block 2` 前 4 词）
+        #      -> Decode 第 1~12 步（逐词填满 `Block 2` 剩余 12 槽，零分块） -> Decode 第 13 步（跨 16 词边界新分 `Block 3`）。
+        # 3. 下方调用契约（`vllm/entrypoints/llm.py -> LLM.__init__ -> LLMEngine.from_engine_args`）：
+        #    - 入参：`engine_args` 携带 `tensor_parallel_size=2`、默认 `runner="auto"`、`gpu_memory_utilization=0.92`。
+        #    - 执行效果：一次性拉起整个 4 进程拓扑 —— ① 当前主进程（分词/Detokenize） <-> ② `EngineCoreProc` 调度进程
+        #      <-> ③ `VllmWorker-0`（绑 `cuda:0` 管 TP0）+ ④ `VllmWorker-1`（绑 `cuda:1` 管 TP1），并完成权重切分加载、
+        #      KV Cache 整池分配与 HIP Graph 捕获，返回就绪的 `LLMEngine` 实例。
         self.llm_engine = LLMEngine.from_engine_args(
             engine_args=engine_args, usage_context=UsageContext.LLM_CLASS
         )
@@ -469,6 +485,13 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin, OfflineInferenceMixin):
         if sampling_params is None:
             sampling_params = self.get_default_sampling_params()
 
+        # [ROCM-TP2-QWEN2: STEP16-LLM-GENERATE-AND-RUN-LOOP]
+        # 【推理期入口：用户调用 `llm.generate(prompts, sampling_params)` 发起请求 `req_0`】
+        # 明确结论：前面 `if runner_type != "generate":` 已经拦截了 Embedding/Rerank 等 Pooling 模型，
+        # 走到这里的 Qwen2CausalLM 100% 是自回归生成模型。
+        # 下游调用契约（跳转至 `vllm/entrypoints/offline_utils.py -> OfflineInferenceMixin._run_completion`）：
+        #   1) 先调 `_add_completion_requests` 在当前主进程 CPU 上同步把文本分词为 20 个 Token ID，并通过 ZMQ 发给 `EngineCoreProc`；
+        #   2) 紧接着调 `_run_engine` 循环执行 `self.llm_engine.step()`，驱动 Prefill 与后续每一次 Decode 直到 `finished == True`。
         return self._run_completion(
             prompts=prompts,
             params=sampling_params,

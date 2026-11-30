@@ -348,6 +348,11 @@ def _compute_slot_mappings_kernel(
             mapping_enabled, local_positions // kernel_block_size, 0
         )
         block_offsets = local_positions % kernel_block_size
+        # [ROCM-TP2-QWEN2: STEP25-TRITON-GATHER-BLOCKTABLE-AND-SLOTMAP]（续：Triton 内核二维页表查表转一维物理槽位算术）
+        # 代入 `kernel_block_size = 16`、页表第 0 行为 `[1, 2, 3]`：
+        #   - Prefill 词 `pos=19`：`19 // 16 = 1` -> `tl.load` 查第 1 列得 `block_number = 2`，`19 % 16 = 3` -> `slot_id = 2 * 16 + 3 = 35`；
+        #   - Decode 1 词 `pos=20`：`20 // 16 = 1` -> 仍得 `block_number = 2`，`20 % 16 = 4` -> `slot_id = 2 * 16 + 4 = 36`；
+        #   - Decode 13 词 `pos=32`：`32 // 16 = 2` -> 查新追加的第 2 列得 `block_number = 3`，`32 % 16 = 0` -> `slot_id = 3 * 16 + 0 = 48`！
         block_numbers = tl.load(
             block_table_ptr + req_state_idx * block_table_stride + block_indices,
             mask=is_local,

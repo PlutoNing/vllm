@@ -3834,6 +3834,19 @@ void paged_attention(
     const std::optional<torch::Tensor>& fp8_out_scale,
     const std::string& mfma_type) {
   // clang-format on
+  // [ROCM-TP2-QWEN2: STEP39-ROCM-DECODE-HIP-PAGED-ATTENTION]（续：ROCm C++/HIP 底层硬件分派——CDNA Wave64 MFMA vs RDNA Wave32 Navi）
+  // 硬件微架构执行拆解（代入 Decode 第 1 步 `seq_len = 21, block_tables = [[1, 2]]`）：
+  //   1) 架构分流：`is_navi_gpu()` 检查 `hipDeviceProp_t.gcnArchName` 前缀是否为 `gfx11`/`gfx12`：
+  //      - MI300X (`gfx942`) 等 CDNA 加速卡（`!is_navi`，硬件 Wavefront=64 线程）：进入 `paged_attention_custom_launcher`，
+  //        直接调用编译器内建矩阵指令 `__builtin_amdgcn_mfma_f32_16x16x16f16` / `4x4x4f16` 计算 1 个新 Q（携带同一 KV 组内 7 个 Q 头）与 16 个历史 K 的点积；
+  //      - RX 9070 XT (`gfx1201`) 等 RDNA 显卡（`is_navi == true`，硬件 Wavefront=32 线程）：进入 `paged_attention_custom_launcher_navi`；
+  //   2) 页表间接寻址与防 NaN 边界掩码：
+  //      - 第 0 块查 `block_tables[0, 0] == 1`：用 128-bit `dwordx4` 满载搬入 `Block 1` 的 16 个老词 K、V；
+  //      - 第 1 块查 `block_tables[0, 1] == 2`：`Block 2` 里只有前 5 个槽位有效（4 个 Prefill 老词 + 刚才 `STEP30` 写进第 4 槽的第 21 个新词），
+  //        第 `5..15` 号空槽是未初始化的显存垃圾（可能含二进制 `NaN`）！即使注意力分数被涂成 `-inf`（`exp(-inf)=0`），IEEE754 浮点乘法 `0.0 * NaN` 仍会产生 `NaN` 毒化整层输出！
+  //        因此核函数专门调用本文件顶部的 `mask_v_cache_padding` / `mask_16b_v_cache_boundary` 用位运算 `&` 将超出 `seq_len=21` 的 V 字节强行抹零！
+  //   3) Split-KV 归约判据：`PARTITION_SIZE = 256`；当前 `seq_len = 21 <= 256`（`num_partitions == 1`），单 Workgroup 在片上 LDS 算完直接写最终 `out`；
+  //      当长文本 Decode 推进到 `seq_len > 256` 时，每个 Workgroup 负责 256 个历史词写入 `tmp_out` / `max_logits` / `exp_sums`，最后补发一轮 `paged_attention_ll4mi_reduce_kernel` 做跨段 LogSumExp 归约！
   bool is_navi = is_navi_gpu();
   const int head_size = query.size(2);
   if (kv_cache_dtype == "auto") {

@@ -429,6 +429,13 @@ def _combine_sampled_and_draft_tokens_kernel(
 
     seq_len = tl.load(seq_lens_ptr + batch_idx)
     prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+    # [ROCM-TP2-QWEN2: STEP24-TRITON-PREPARE-PREFILL-INPUTS]（续：Prefill 与 Decode 在此关卡一刀切分！）
+    # - 当处于 Prefill 步（`seq_len == 20 <= prefill_len == 20`）：上方刚算好 `logits_indices = [19]`，命中下方 `if` 直接 `return`！
+    #   不去碰 `_prepare_prefill_inputs_kernel` 刚填进 `input_ids[0:20]` 的 20 个原始 Prompt 词。
+    # - [ROCM-TP2-QWEN2: STEP37-DECODE1-GPU-LAST-TOKEN-CHAINING]（续：Decode 步 GPU 显存零 CPU 往返自喂词！）
+    #   当进入 Decode 第 1 步（`seq_len == 21 > prefill_len == 20`）：跨过下方 `if`，走到 `tl.load(last_sampled_tokens_ptr + req_state_idx)`，
+    #   直接从 GPU 显存读出上一拍末尾 `_post_update_kernel` 刚写进去的 `tok_20`，一把存入 `input_ids[0]`！
+    #   这就是为什么 `EngineCore` 在还不知道 `tok_20` 是哪个词时就能提前把 Decode 第 1 步压进流水线的底层根基！
     if seq_len <= prefill_len:
         # Handling prefill tokens. No sampled or draft tokens.
         return
@@ -572,6 +579,11 @@ def _post_update_kernel(
 
     total_len = tl.load(total_len_ptr + req_state_idx)
     num_sampled = tl.load(num_sampled_ptr + req_id)
+    # [ROCM-TP2-QWEN2: STEP35-ASYNC-D2H-COPY-AND-GPU-POST-UPDATE]（续：主流 `_post_update_kernel` 原地推进三大 GPU 常驻账本）
+    # 在 TP0 与 TP1 两张显卡上同步原地更新，为紧随其后的下一拍 Decode 铺好现场：
+    #   1) `last_sampled_tokens[0] = tok_20`（供下一拍 `_combine_sampled_and_draft_tokens_kernel` 直接取用做 `input_ids[0]`）；
+    #   2) `all_token_ids[0, total_len] = tok_20` 且 `output_bin_counts` 词频 +1（供后续存在重复惩罚 `repetition_penalty` 时在 GPU 直接查频次）；
+    #   3) 下方 `num_computed_tokens[0] += query_len - num_rejected`（Prefill 后 `0 + 20 = 20`，Decode 1 后 `20 + 1 = 21`，供下一拍算 `positions` 和 `seq_lens`）！
     if num_sampled > 0:
         token_id = tl.load(
             sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1

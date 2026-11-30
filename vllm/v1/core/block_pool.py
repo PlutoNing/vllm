@@ -190,6 +190,9 @@ class BlockPool:
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
+        # [ROCM-TP2-QWEN2: STEP15-SCHEDULER-KVCACHE-BLOCKPOOL-READY]（续：`BlockPool` 零分配双向链表与 `Block 0` 空块哨兵）
+        # 初始化完成后：`self.blocks[0]` 被立即从 `free_block_queue` 弹出作为永久 `self.null_block`（供 Padding 行与滑窗过期块安全指向，防 GPU 访存越界）；
+        # 真正可分给 `req_0` 的空闲物理块从 `Block 1` 开始按序排列在双向链表队头，因此首次冷启动 Prefill 20 词必定分到 `[Block 1, Block 2]`！
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
         # Cache for block lookup

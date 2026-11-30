@@ -512,6 +512,11 @@ class VocabParallelEmbedding(PluggableLayer):
             return self.quant_method.embedding(self, input_.long())
 
         if self.use_fused_embedding:
+            # [ROCM-TP2-QWEN2: STEP27-QWEN2-VOCAB-PARALLEL-EMBED-ALLREDUCE]（续：TP=2 词表切半掩码查表 + AllReduce 求和细节）
+            # 代入 `Qwen2-7B` 词表 `152064`、`TP=2`：
+            #   - TP0 持有词号 `[0, 76032)` 的嵌入矩阵，TP1 持有 `[76032, 152064)` 的嵌入矩阵；
+            #   - 假设第 0 个词 `token_id = 100000`：在 TP0 上越界直接置零向量 `[0, 0, ..., 0]`，在 TP1 上减去起点 `76032` 查第 `23968` 行得真实向量 `v`；
+            #   - 随后走到函数末尾 `tensor_model_parallel_all_reduce(output_parallel)`：`[0] + [v] = [v]`，双卡同时拿到完整准确的词向量！
             output_parallel = ops.vocab_parallel_embedding(
                 input_ if input_.ndim == 1 else input_.reshape(-1),
                 self.weight,

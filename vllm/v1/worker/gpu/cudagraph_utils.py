@@ -506,6 +506,17 @@ class CudaGraphManager:
 
         effective_loras = self._resolve_effective_loras(num_active_loras)
         key = (num_tokens, effective_loras)
+        # [ROCM-TP2-QWEN2: STEP38-DECODE-FULL-HIPGRAPH-REPLAY]
+        # 【每步前向图档位路由器 `dispatch`：为什么 Prefill 走 `PIECEWISE` 而 Decode 走 `FULL` 整图？】
+        # 看上方 `_is_compatible` 的过滤条件与预生成的 `_candidates` 优先级列表（同 `num_tokens` 下 `FULL` 排在 `PIECEWISE` 前面）：
+        #   - 当 `req_0` 处于 **Prefill**（`num_reqs=1, num_tokens=20, uniform_token_count=None, max_query_len=20`）：
+        #     `FULL` 图候选要求 `desc.uniform_token_count == 1`（纯单步 Decode 形状），此处 `None != 1` 当场被 `_is_compatible` 刷掉！
+        #     继续往下匹配到第二个候选 `desc.cg_mode == CUDAGraphMode.PIECEWISE`（`desc.uniform_token_count is None` 且 `desc.num_tokens >= 20`，如向上取到档位 32），
+        #     于是 Prefill 跑分段编译图（Attention 算子在图外 Eager 发射，其余 Linear/RMSNorm/RoPE 跑分段图）！
+        #   - 当 `req_0` 进入 **Decode 第 1, 2, ... 步**（`num_reqs=1, num_tokens=1, uniform_token_count=1, max_query_len=1`）：
+        #     第一个候选 `BatchExecutionDescriptor(cg_mode=FULL, num_tokens=1, num_reqs=1, uniform_token_count=1)` 全部条件 100% 吻合！
+        #     当场返回 `FULL` 描述符，交由下方 `run_fullgraph` 调用 `self.graphs[desc].replay()`（底层 `hipGraphLaunch`）：
+        #     CPU 只需往 AMD GPU 硬件队列写一个 AQL Graph 包敲一次 Doorbell 门铃寄存器，28 层百余个 HIP 内核 + 57 次 TP=2 AllReduce 一气呵成跑完，输出直接落在固定地址 `self.hidden_states[:1]`！
         if self._graphs_captured and num_tokens > 0 and key in self._candidates:
             for desc in self._candidates[key]:
                 if _is_compatible(

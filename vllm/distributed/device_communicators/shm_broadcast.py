@@ -316,6 +316,14 @@ class ShmRingBuffer:
 
         if name is None:
             # we are creating a buffer
+            # [ROCM-TP2-QWEN2: STEP07-SHM-RINGBUFFER-LOCKFREE-IPC]
+            # 【OS `/dev/shm` 零系统调用无锁环形广播队列底层拆解】
+            # 1. 内核态本质：`shared_memory.SharedMemory(create=True)` 底层调用 POSIX `shm_open` 在内存文件系统 `/dev/shm`（tmpfs）
+            #    创建匿名文件并 `ftruncate` + `mmap(MAP_SHARED)` 到 `EngineCoreProc` 虚拟地址空间；子进程拿到 `name` 后同样 `mmap` 同一块物理内存页！
+            # 2. 代入 TP=2 算清内存布局（`n_reader=2, max_chunk_bytes=24MiB, max_chunks=10`）：
+            #    - 前半段数据区：`10 * 24MiB = 240 MiB`；
+            #    - 后半段状态位元数据区（紧挨在 `metadata_offset = 240MiB` 之后）：`10 * (1 + 2) = 30` 字节！
+            #      每个槽位占 3 个字节：`[written_flag, reader0_flag(TP0), reader1_flag(TP1)]`，初始全填 `0`。
             self.is_creator = True
             check_shm_free_space(self.total_bytes_of_buffer)
             self.shared_memory = shared_memory.SharedMemory(
@@ -698,6 +706,13 @@ class MessageQueue:
                 # first set the read flags to 0
                 # then set the written flag to 1
                 # otherwise, the readers may think they already read the block
+                # [ROCM-TP2-QWEN2: STEP07-SHM-RINGBUFFER-LOCKFREE-IPC]（续 1：写端状态翻转顺序与 CPU Store Buffer 内存屏障）
+                # 为什么顺序绝不能反？假设当前槽位上一轮刚被 TP0 和 TP1 读完，状态是 `[1, 1, 1]`：
+                #   1) 进 `yield buf` 前已先把 `metadata_buffer[0] = 0`（变成 `[0, 1, 1]`，TP0/TP1 看到 `written_flag==0` 绝不敢读）；
+                #   2) 写完 `SchedulerOutput` 字节流后，**必须先清零 `reader0_flag=0, reader1_flag=0`**（变成 `[0, 0, 0]`），
+                #      调 `memory_fence()`（利用 `threading.Lock` 触发硬件 `mfence` / 全序屏障，刷空当前 CPU 核的 Store Buffer，保证 24MiB 数据先对其他核可见），
+                #      最后才把 `metadata_buffer[0] = 1`（原子跃迁为 `[1, 0, 0]`）并再打一道 `memory_fence()`！
+                #   反之若先置 `written_flag=1` 再清 `reader_flag`，中间会出现短暂的 `[1, 1, 0]`，TP0 会误以为自己已经读过了直接漏包！
                 for i in range(1, self.buffer.n_reader + 1):
                     # set read flag to 0, meaning it is not read yet
                     metadata_buffer[i] = 0
@@ -791,6 +806,14 @@ class MessageQueue:
                     # for readers, `self.current_idx` is the next block to read
                     # if this block is not ready,
                     # we need to wait until it is written
+                    # [ROCM-TP2-QWEN2: STEP07-SHM-RINGBUFFER-LOCKFREE-IPC]（续 2：读端热态自旋 vs 冷态睡眠双速切换 + 24MiB 溢出旁路）
+                    # 对比 `Worker_TP0` / `Worker_TP1` 等待指令时的两种延迟场景：
+                    #   - 热态（距上次读取 `<= 1.0s`，Prefill 紧接 Decode 连续推理期）：`SpinCondition.wait` 直接命中 `sched_yield()` 用户态让出时间片后立刻重检共享内存字节，
+                    #     全程不走 ZMQ socket，跨进程唤醒延迟低至亚微秒级！
+                    #   - 冷态（空闲超过 `1.0s` 无请求）：自动切入 `self.poller.poll`（Linux 内核 `epoll_wait` 睡眠阻塞，CPU 占用降为 0%），
+                    #     等写端下方 `enqueue` 调 `self._spin_condition.notify()` 发 1 字节 `b"\x00"` 敲醒！
+                    #   - 另有大包旁路（见下方 `enqueue`）：若单次序列化体积 `>= 24MiB`，写端在共享内存第 0 字节写溢出标记 `buf[0] = 1`，
+                    #     改走 ZMQ `XPUB -> SUB` Unix Socket 多帧零拷贝传输，既享共享内存极低延迟又不怕超大批次撑爆定长环！
                     self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
 
                     if self.shutting_down:

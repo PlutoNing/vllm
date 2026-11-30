@@ -190,6 +190,10 @@ class LogitsProcessor(PluggableLayer):
             return logits
 
         # Gather logits for TP
+        # [ROCM-TP2-QWEN2: STEP33-SAMPLE-TOKENS-LMHEAD-ALLGATHER]（续：半词表投影拼合完整词表 Logits）
+        # 上方 `self._apply_head` 刚让 TP0 算出词号 `[0, 76032)` 的分数 `[1, 76032]`、TP1 算出 `[76032, 152064)` 的分数 `[1, 76032]`；
+        # 因 `RocmPlatform.use_all_gather()` 返回 `True` 且 `lm_head.tp_size == 2 > 1`，下方 `self._gather_logits` 调
+        # `tensor_model_parallel_all_gather(logits)`（见 `STEP10` 续 2），沿最后一维拼成 `[1, 152064]` 并截掉词表对齐 Padding，让 TP0 和 TP1 持有完全相同的全词表 Logits！
         if lm_head.tp_size > 1:
             logits = self._gather_logits(logits)
 

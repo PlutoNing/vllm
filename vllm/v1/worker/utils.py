@@ -426,6 +426,14 @@ def allocate_kv_cache(
     # the giant backing allocation below: if one landed in this segment's
     # rounding tail it would pin the whole segment at engine shutdown.
     if current_platform.is_rocm():
+        # [ROCM-TP2-QWEN2: STEP13-ALLOCATE-KVCACHE-AND-BLOCKTABLES]（续：ROCm 整池显存分配的两处硬件级细节）
+        # 1) 为什么要先调 `warmup_rocm_skinny_gemm_workspaces(device)`？
+        #    因为 `csrc/rocm/skinny_gemms.cu` 中 Decode 窄矩阵乘算子 `wvSplitKrc` 会在首次调用时懒分配进程级静态工作区；
+        #    若不提前分配，等它落在这块几十 GiB KV Cache 大内存段的对齐尾巴里，将来 Sleep Mode 或卸载引擎时就会把整段几十 GiB 显存死死钉住无法归还 ROCr！
+        # 2) 为什么要按 `page_size = 4096` 向上取整 `buf_size`？
+        #    ROCm RDMA 传输库 MoRIIO 在将整块 KV Cache 注册为单个 InfiniBand/RoCE Memory Region (`ibv_reg_mr` / `amd_gpu_mem`) 时，硬性要求 4KB 页粒度对齐！
+        # 3) 下方 `buf = torch.zeros(...)` 经 PyTorch HIP Caching Allocator -> ROCr `hsa_amd_memory_pool_allocate` -> `/dev/kfd`
+        #    在当前卡（TP0 为 GPU0，TP1 为 GPU1）一次性包下全部 KV 显存，随后 `create_kv_cache_views` 用 `as_strided` 切出 28 个 `LHBNC` 零拷贝视图 `[num_blocks, 2, 16, 256]`！
         warmup_rocm_skinny_gemm_workspaces(device)
         # Pad to the page granularity MoRIIO needs to register the shared
         # backing as a single RDMA memory region. Other platforms keep the

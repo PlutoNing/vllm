@@ -139,6 +139,10 @@ def _sync_hip_cuda_env_vars():
                 f"Please set only one, or ensure they match."
             )
     elif hip_val is not None:
+        # [ROCM-TP2-QWEN2: STEP03-ROCM-PLATFORM-PROBE-AND-RULES]（关卡 1：ROCm 环境变量对齐）
+        # 明确结论：PyTorch ROCm 版（HIPify 构建）在 Python 层复用 `torch.cuda.*` API，且 vLLM 多进程与 Ray 统一读
+        # `CUDA_VISIBLE_DEVICES`；比如机器上有两张 RX 9070 XT (`0,1`) 和一颗核显 `gfx1036` (`2`)，用户设 `HIP_VISIBLE_DEVICES=0,1` 时，
+        # 这里在 import 阶段当场同步写入 `CUDA_VISIBLE_DEVICES=0,1`，保证后续 TP=2 的 `local_rank=0,1` 精确映射到两张独显！
         os.environ["CUDA_VISIBLE_DEVICES"] = hip_val
 
 
@@ -486,6 +490,13 @@ def _get_backend_priorities(
     backends = []
     # Keep ROCM_ATTN disabled for KV connectors until connector transfer
     # semantics are validated for its asymmetric native K/V cache views.
+    # [ROCM-TP2-QWEN2: STEP03-ROCM-PLATFORM-PROBE-AND-RULES]（关卡 2：Qwen2 GQA 在 ROCm 上的 Attention 后端选型）
+    # 明确结论（Qwen2 非 MLA、非稀疏，因此上面两个 `if` 均不命中，100% 走到此处）：
+    #   - 常规场景（未开 CPU Offload / NIXL 等 `KVConnector`，即 `use_kv_connector == False`）：
+    #     排第 0 位中标的是 `AttentionBackendEnum.ROCM_ATTN`（对应 `vllm/v1/attention/backends/rocm_attn.py:RocmAttentionBackend`）！
+    #     它采用 `LHBNC` 独立 K/V 双平面物理布局，Prefill 跑 Triton FlashAttention，Decode 跑 `csrc/rocm/attention.cu` 手写 HIP 内核。
+    #   - 若开启了 `KVConnector`（`use_kv_connector == True`）：直接卡在下方 `if not use_kv_connector:` 被跳过！
+    #     原因正是 `ROCM_ATTN` 把 Value 最后两维转置并把 Key 拆成 5D `x`-packed，无法按块做通用 DMA 搬运，此时若未开 AITER 则落入 `TRITON_ATTN`。
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
@@ -871,6 +882,12 @@ class RocmPlatform(Platform):
         # worker processes. Keeping this query context-free preserves `fork`
         # where it is otherwise valid (e.g. out-of-tree models registered in
         # the parent process).
+        # [ROCM-TP2-QWEN2: STEP03-ROCM-PLATFORM-PROBE-AND-RULES]（关卡 3：OS 内核态无上下文探测显存）
+        # 硬件/OS 底层原理：为什么这里严禁直接调 `torch.cuda.get_device_properties`？
+        #   - 调 `torch.cuda` 会触发 ROCr Runtime 打开 `/dev/kfd` 和 `/dev/dri/renderD*` 执行 `kfd_ioctl` 建立进程级 HSA 页表与门铃映射；
+        #     一旦父进程建立了 `/dev/kfd` 上下文，Linux `fork()` 出来的 `Worker_TP0` / `Worker_TP1` 子进程继承损坏的 GPU 句柄会直接挂死！
+        #   - 而 `amdsmi`（`libamd_smi.so`）底层只通过普通文件 I/O 读取内核 `amdgpu` 驱动导出的 sysfs 节点
+        #     `/sys/class/drm/cardX/device/mem_info_vram_total`，零 `/dev/kfd` 交互，让主进程与 `EngineCoreProc` 保持纯 CPU 干净状态！
         try:
             physical_device_id = cls.device_id_to_physical_device_id(device_id)
             return _query_total_memory_from_amdsmi(physical_device_id)
@@ -1039,6 +1056,12 @@ class RocmPlatform(Platform):
     @classmethod
     def use_custom_allreduce(cls) -> bool:
         # We only enable custom allreduce for MI300 series
+        # [ROCM-TP2-QWEN2: STEP03-ROCM-PLATFORM-PROBE-AND-RULES]（关卡 4：TP=2 自定义 P2P AllReduce 硬件准入门槛）
+        # 明确结论（先给答案，别被默认参数 `disable_custom_all_reduce=False` 骗了！）：
+        #   - 在 MI300X (`gfx942`) / MI350 (`gfx950`) 上：此处返回 `True`！TP=2 小张量通信会启用基于 `hipIpcOpenMemHandle`
+        #     跨 XGMI 硬件直读对端显存的 `CustomAllreduce` / `QuickAllReduce` / `AiterCustomAllreduce`。
+        #   - 在 RX 9070 XT (`gfx1201`) / RX 7900 XTX (`gfx1100`) / MI250 (`gfx90a`) 上：**当场卡死在这句 `return` 返回 `False`**！
+        #     全局开关 `_ENABLE_CUSTOM_ALL_REDUCE` 被置为 `False`，后续 Qwen2 每层 2 次 TP=2 `AllReduce` 100% 走 `PyNcclCommunicator`（RCCL `librccl.so`）！
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod

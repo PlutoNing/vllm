@@ -326,6 +326,12 @@ def chunked_prefill_paged_decode(
     if sliding_window is None or sliding_window <= 0:
         sliding_window = 0
 
+    # [ROCM-TP2-QWEN2: STEP31-ROCM-PREFILL-TRITON-ATTN-READ]（续：第一棒——Prefill / 混合批次中所有 `q_len > 1` 请求走 Triton FlashAttention）
+    # 明确结论：
+    #   - 在 `req_0` 的 **Prefill 步**（`max_query_len == 20 > 1`）：命中下方 `if` 启动 Triton `context_attention_fwd(..., skip_decode=True)`！
+    #     它在 AMD GPU 片上 LDS + VGPR 中按 `block_table = [[1, 2]]` 搬出 `Block 1`（16词）与 `Block 2`（4词），利用 GQA 7:1 头映射
+    #     （TP0 的 Q0~Q6 共享读 KV0，Q7~Q13 共享读 KV1）和下三角 Causal Mask 流式做 Online Softmax，把 `[20, 14, 128]` 结果写入 `output`！
+    #   - 在纯 **Decode 步**（`max_query_len == 1`）：下方 `if max_query_len > 1:` 直接为 `False` **零开销跳过**，直奔下方第二棒！
     if max_query_len > 1:
         context_attention_fwd(
             q=query,
@@ -401,6 +407,15 @@ def chunked_prefill_paged_decode(
     if not is_pow2 or not has_native_layout:
         use_custom = False
 
+    # [ROCM-TP2-QWEN2: STEP39-ROCM-DECODE-HIP-PAGED-ATTENTION]
+    # 【第二棒——Decode 步 100% 命中 `use_custom == True` 进入 AMD 手写 HIP C++ PagedAttention！】
+    # 先核对 `Qwen2-7B` (`TP=2`) 能否通过 `vllm/platforms/rocm.py -> use_rocm_custom_paged_attention` 严苛审核：
+    #   - `sliding_window == 0`（默认关闭滑窗）、`dtype` 为 FP16/BF16、`head_size == 128`、`block_size == 16`、`kv_cache_dtype == "auto"`、`sinks is None`；
+    #   - 最容易踩坑的 GQA 比例检查：`num_queries_per_kv = 14 // 2 = 7`！无论在 CDNA (`1 <= 7 <= 16`) 还是 RDNA4 `gfx1201` (`3 <= 7 <= 16`) 上**全部完美达标**！
+    #   - 因此 `use_custom == True`！分配每 256 个历史 KV 词一段的 Split-KV 归约缓冲 `tmp_output` / `exp_sums` / `max_logits`，
+    #     直调 `ops.paged_attention_rocm` -> `csrc/rocm/attention.cu:paged_attention`！
+    #   - （注：在刚跑完第一棒的纯 Prefill 步，代码虽也会顺着往下调一次 `ops.paged_attention_rocm`，但核函数第一行读 `query_start_loc=[0, 20]`
+    #      发现 `q_len == 20 > 1` 会立即 `return` 空跑退出，绝不会改写第一棒算好的 `output`！）
     if use_custom:
         _PARTITION_SIZE_ROCM = 256
         max_num_partitions = (

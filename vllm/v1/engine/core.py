@@ -131,6 +131,18 @@ class EngineCore:
         self._weight_version = "default"
 
         # Setup Model.
+        # [ROCM-TP2-QWEN2: STEP05-ENGINECORE-INIT-ORCHESTRATION]
+        # 【第 2 个 OS 进程 `EngineCoreProc` 总装配车间：按严格时序串联 Executor -> KV Cache -> AsyncScheduler】
+        # 调用上下文：由 `EngineCoreProc.run_engine_core` 在独立后台调度进程内调用（注意：本进程全程不调任何 `hip*` API，不占任何显存！）。
+        # 严格三步依赖关系（一步都不能乱序）：
+        #   第 1 步（下方 `self.model_executor = executor_class(vllm_config)`，即 `MultiprocExecutor`）：
+        #     拉起 `VllmWorker-0`（TP0）和 `VllmWorker-1`（TP1）两个 GPU 进程 -> 初始化 RCCL TP=2 通信组 -> 切分加载 Qwen2-7B 权重。
+        #   第 2 步（下方 `self._initialize_kv_caches(vllm_config)`）：
+        #     必须等权重占完显存后，跨进程指挥 TP0/TP1 跑假数据前向测出剩余可用显存，决议 `LHBNC` 布局与全局统一的 `num_gpu_blocks`，
+        #     再通知 TP0/TP1 各自一次性切出整池物理 KV Cache 并捕获 HIP Graph！
+        #   第 3 步（下方 `self.scheduler = Scheduler(...)`）：
+        #     拿着第 2 步算准的 `num_gpu_blocks` 和 `block_size=16`，在本进程纯 CPU 内存中建好 `AsyncScheduler` + `KVCacheManager` + `BlockPool`，
+        #     并因为 `self.batch_queue_size == 2`（`max_concurrent_batches = 2`），将 `self.step_fn` 指向双缓冲流水线方法 `self.step_with_batch_queue`！
         self.model_executor = executor_class(vllm_config)
         self._pooler_config_logged = False
         if executor_fail_callback is not None:
@@ -301,6 +313,17 @@ class EngineCore:
         # capture full cudagraphs initialize a minimal KV cache during it.
         # Attention-free models resolve the default so layout reads never precede
         # resolution.
+        # [ROCM-TP2-QWEN2: STEP12-KV-HANDSHAKE-AND-MEM-PROFILE]
+        # 【EngineCore <-> TP0/TP1 双卡五步全局 KV 握手现场拆解（代入 Qwen2-7B TP=2 数字）】
+        #   1) 上方 `get_kv_cache_specs()` 刚从 TP0 和 TP1 各收回一份字典（28 层 `FullAttentionSpec`）：
+        #      注意 TP=2 切分后单卡只有 `num_kv_heads = 4 // 2 = 2` 个 KV 头！经 `RocmAttentionBackend.customize_spec` 改写为
+        #      `num_head_slots=2`（K、V 双平面），单块单层单卡字节数 = `16(block_size) * 2(KV头) * 128(head_dim) * 2B(FP16) * 2(K+V) = 16384 B = 16 KiB`；
+        #      28 层合计单块单卡仅占 `28 * 16 KiB = 448 KiB`（比 TP=1 单卡的 896 KiB 省一半，相同显存可容纳双倍物理块！）。
+        #   2) 下方 `resolve_kv_cache_layout(...)`：对 `ROCM_ATTN` 支持的 `(LHBNC, LBHNC)` 取第一顺位 **`LHBNC`**，通过 RPC 同步给双卡。
+        #   3) 下方 `determine_available_memory()`：双卡并行跑 `profile_run()` 测峰值激活，返回 `[avail_tp0, avail_tp1]` 字节数；
+        #   4) 下方 `get_kv_cache_configs(...)`：取双卡最小可用显存 `min(avail_tp0, avail_tp1) // 448 KiB` 算出**双卡严格一致**的 `num_blocks`！
+        #      （铁律：TP0 和 TP1 的物理块总数、每步分到的 `block_id` 必须 100% 镜像一致，否则双卡算出的注意力结果在 `o_proj` AllReduce 时会错位崩溃！）
+        #   5) 下方 `initialize_from_config` + `compile_or_warm_up_model`：双卡各自落地物理显存并录制 HIP Graph。
         layout = resolve_kv_cache_layout(
             vllm_config,
             self.model_executor.get_supported_kv_cache_layouts(),
@@ -667,6 +690,22 @@ class EngineCore:
         # Note that this is not blocking.
         assert len(batch_queue) < self.batch_queue_size
 
+        # [ROCM-TP2-QWEN2: STEP22-ENGINECORE-BATCH-QUEUE-PIPELINE]
+        # 【v0.30 默认推理主干：`step_with_batch_queue`（深度=2）是如何让 Prefill 与 Decode 1 零气泡重叠的？】
+        # 明确结论：在 ROCm + Qwen2 + TP=2 默认配置下，`EngineCore` 实际跑的是**本函数**（而非上方的同步 `step`）！
+        # 代入 `req_0`（20 个 Prompt 词）前两拍的精确状态流转，对比同步模式一眼看懂：
+        #   - 【第 1 拍（Prefill 入列，不阻塞直接返回！）】：
+        #     1) `self.scheduler.schedule()` 排出 Prefill 批次（`total_num_scheduled_tokens=20`，分得 `Block 1, Block 2`），
+        #        并在 `AsyncScheduler._update_after_schedule` 中提前把 `req_0` 放入 `running` 且记上 `num_output_placeholders = 1`！
+        #     2) `self.model_executor.execute_model(scheduler_output, non_block=True)`：把 `("execute_model", ...)` 塞进 `/dev/shm` 广播环立即返回 `exec_future`；
+        #     3) `self.model_executor.sample_tokens(grammar_output, non_block=True)`：紧跟着把 `("sample_tokens", ...)` 也塞进 `/dev/shm` 广播环返回 `future`；
+        #     4) `batch_queue.appendleft((future, ...))` 后此时队列长度 `len(batch_queue) == 1 < 2`，且 `self.scheduler.has_requests()` 为 `True`！
+        #        命中下方 `if len(batch_queue) < self.batch_queue_size ...: return None, model_executed` **直接返回，绝不等 GPU 算完 Prefill**！
+        #   - 【第 2 拍（趁 GPU 正在猛算 20 词 Prefill 时，CPU 提前排出 Decode 第 1 步压入队列！）】：
+        #     `run_busy_loop` 立刻重入本函数 -> `scheduler.schedule()` 看到 `running` 里的 `req_0` 有 1 个 placeholder，当场排出 Decode 第 1 步
+        #     （`num_scheduled_tokens={'0': 1}`，`new_block_ids=[None]`）并塞进 `/dev/shm`！此时 `len(batch_queue) == 2 == batch_queue_size` 队满，
+        #     代码才跨过 `return` 走到下方 `batch_queue.pop()` + `future.result()` 阻塞回收第 1 拍 Prefill 采出的 `tok_20`！
+        #     而 GPU 侧算完 Prefill 采出 `tok_20` 后，无需等 CPU 知道 `tok_20` 是几，直接从显存 `last_sampled_tokens` 接力启动 Decode 第 1 步！
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
@@ -1444,6 +1483,14 @@ class EngineCoreProc(EngineCore):
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
 
+        # [ROCM-TP2-QWEN2: STEP18-ENGINECORE-RECV-AND-HASH-REQ]
+        # 【`EngineCoreProc` 唤醒与请求入池：空闲阻塞 vs 忙碌非阻塞双模态切换】
+        # 对比两种场景把 OS 线程调度账算清：
+        #   - 空闲态（`not self.has_work()`，既无在跑请求也无飞行批次）：`self.input_queue.get(block=True)` 让主循环线程在条件变量上睡眠，零 CPU 占用；
+        #     一旦后台收包线程 `process_input_sockets` 从 ZMQ 收到 `req_0` 并在收包线程内调 `Request.from_engine_core_request`
+        #     （此时已用 `request_block_hasher` 给前 16 个词算好了第 0 块 `BlockHash`！）塞入 `input_queue`，主循环瞬间被唤醒！
+        #   - 忙碌态（`self.has_work() == True`，正在连续跑 Decode）：直接跳过上方 `while`，仅用下方 `get_nowait()` 非阻塞顺手捞取新到达请求，绝不耽误 GPU 步进！
+        #   - `_handle_client_request` -> `EngineCore.add_request` -> `self.scheduler.add_request(req)`：将 `req_0` 正式挂入 `scheduler.waiting` 队尾。
         waited = False
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.

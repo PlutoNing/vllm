@@ -545,6 +545,19 @@ class KVCacheManager:
             if required_blocks > self.block_pool.get_num_free_blocks():
                 return None
 
+        # [ROCM-TP2-QWEN2: STEP20-PREFILL-PREFIX-LOOKUP-AND-ALLOCATE]
+        # 【`allocate_slots` 三段式物理分块与满块哈希即时入库（Prefill vs Decode 统一走这里）】
+        # 代入 `req_0`（`block_size=16`）在三次典型调用时的精确账本：
+        #   - 场景 A（Prefill 首步，`total_computed_tokens=0, num_new_tokens=20`）：
+        #     `num_tokens_need_slot = 20` -> `num_blocks_to_allocate = ceil(20/16) - 0 = 2` 块；
+        #     下方 `allocate_new_blocks` 从 `BlockPool.free_block_queue` 队头 O(1) 摘下 `[Block 1, Block 2]`（`ref_cnt` 均置 1）；
+        #     接着 `num_tokens_to_cache = min(20, 20) = 20` -> `cache_blocks(req_0, 20)` 发现 `20 // 16 == 1`，
+        #     当场把已满 16 词的 `Block 1` 注册进 `BlockPool.cached_block_hash_to_block`（`Block 2` 仅 4 词未满，暂不打哈希）！
+        #   - 场景 B（Decode 第 1 步，`total_computed_tokens=20, num_new_tokens=1`）：
+        #     `num_tokens_need_slot = 21` -> `ceil(21/16) = 2 == 当前已持有 2 块` -> `num_blocks_to_allocate = 0`！
+        #     `allocate_new_blocks` 零操作返回 `((),)`！
+        #   - 场景 C（Decode 第 13 步，`total_computed_tokens=32, num_new_tokens=1`）：
+        #     `num_tokens_need_slot = 33` -> `ceil(33/16) = 3 > 已持有 2 块` -> `num_blocks_to_allocate = 1`，弹出 `[Block 3]` 追加到请求块表末尾！
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len

@@ -1,0 +1,382 @@
+========================================================================
+4x NVIDIA Tesla P40 离线 vLLM 环境说明与运行指南（供 AI 助手与开发者读取）
+========================================================================
+
+1. 硬件与操作系统环境
+------------------------------------------------------------------------
+- 操作系统: TencentOS Server 4.4 (x86_64, glibc 2.38, Linux 6.6)
+- CPU/内存拓扑: KVM 虚拟机, 24 vCPU, 2 个 virtual NUMA node
+- GPU 硬件: 4 x NVIDIA Tesla P40 (每卡 24 GiB 显存, Pascal 架构, Compute Capability 6.1 / sm_61)
+- GPU 互联拓扑: 4 张卡之间均为 PCIe Host Bridge (PHB), 无 NVLink
+- NVIDIA 驱动: 575.64.05 (nvidia-smi 显示最高支持 CUDA 12.9; 系统未安装也不需要系统级 /usr/local/cuda Toolkit, CUDA Runtime / cuBLAS / cuDNN / NCCL / CUPTI 均由各自 Python 虚拟环境内的 wheel 包提供)
+- 系统编译依赖: 系统已安装 gcc 与 python3-devel (/usr/include/python3.11/Python.h); 独立 Python 3.12 运行时自带 include/python3.12/Python.h
+- 网络约束: 本机按完全离线环境使用, 执行任何 Python / HuggingFace / vLLM 命令时均须使用本地路径并开启离线环境变量, 禁止联网下载包或模型, 严禁对 src/ 目录执行 `pip install -e`。
+
+
+2. 并列共存的两套 vLLM 软件栈与必填参数约束
+------------------------------------------------------------------------
+本机在 /data/rue/work/p40-ai 下并列提供两套完全隔离的 vLLM 环境, 共享同一套 models/ 模型目录, 互不干扰, 可按需选用或在不同 GPU 上同时运行:
+
+[环境 A: vLLM 0.6.1.post1 (V0 稳定基线环境, 已安装就绪)]
+- 虚拟环境路径: /data/rue/work/p40-ai/envs/vllm-p40 (基于系统 Python 3.11.6)
+- 核心组件版本:
+  - vLLM: vllm-pascal==0.6.1.post1
+  - PyTorch: 2.4.0+cu121 (torchvision==0.19.0+cu121)
+  - Triton: triton-pascal==3.0.0 (支持 arch=61)
+  - xFormers: 0.0.27.post2
+  - Transformers: 4.45.2 / Tokenizers: 0.20.1 / NumPy: 1.26.4
+- 生成命令时的硬性约束 (环境 A):
+  (1) 必须指定 `--dtype half` (P40 不支持 bfloat16) 与 `--enforce-eager`。
+  (2) 必须导出环境变量 `VLLM_ATTENTION_BACKEND=XFORMERS`。
+  (3) 必须显式添加参数 `--guided-decoding-backend lm-format-enforcer` (不使用默认 outlines)。
+  (4) 启动服务使用 `python -m vllm.entrypoints.openai.api_server`; 在线压测使用 `src/vllm-upstream-0.6.1.post1/benchmarks/benchmark_serving.py`。
+
+[环境 B: vLLM 0.10.2 / 0.11.0 (V1 新版环境, 0.10.2 已装好, 0.11.0 本地一键可装)]
+- 独立 Python 3.12 路径: /data/rue/work/p40-ai/runtimes/python3.12 (CPython 3.12.16 免安装版)
+- 虚拟环境路径:
+  - /data/rue/work/p40-ai/envs/vllm-0102 (已安装: vllm==0.10.2+pascal.cu126, 含 V0/V1 双代码树, 默认开启 V1)
+  - /data/rue/work/p40-ai/envs/vllm-0110 (按第 4.2 节一行命令即可离线安装: vllm==0.11.0+pascal.cu126, 纯 V1 引擎)
+- 核心组件版本:
+  - PyTorch: 2.8.0+cu126 (含 sm_50/sm_60 原生算子及 nvidia-nccl-cu12==2.27.3 等完整运行库)
+  - Triton: 3.4.0 (Pascal 补丁版, 内置 CUDA 12.8 ptxas, 支持 -arch=sm_61)
+  - Transformers: 4.57.x (<5.0) / xgrammar: 0.1.23 (0.10.2) 或 0.1.25 (0.11.0)
+- 生成命令时的硬性约束 (环境 B - 与环境 A 不同, 务必注意):
+  (1) 必须指定 `--dtype half` 与 `--enforce-eager`; 默认结构化输出后端 (xgrammar) 直接可用, 无需传 `--guided-decoding-backend`。
+  (2) 严禁设置 XFORMERS! 必须改用纯 Triton 分页注意力后端, 且两个版本枚举名不同:
+      - 运行 vLLM 0.10.2 时必须导出: `export VLLM_ATTENTION_BACKEND=TRITON_ATTN_VLLM_V1`
+      - 运行 vLLM 0.11.0 时必须导出: `export VLLM_ATTENTION_BACKEND=TRITON_ATTN`
+  (3) 必须导出独立编译缓存目录, 避免与环境 A 交叉污染:
+      export TRITON_CACHE_DIR=/data/rue/work/p40-ai/cache/<env_name>/triton
+      export VLLM_CACHE_ROOT=/data/rue/work/p40-ai/cache/<env_name>/vllm
+      export TORCHINDUCTOR_CACHE_DIR=/data/rue/work/p40-ai/cache/<env_name>/inductor
+      (其中 <env_name> 填 vllm-0102 或 vllm-0110)
+  (4) 多进程推荐设置 `export VLLM_WORKER_MULTIPROC_METHOD=spawn`。注意: 在 spawn 模式下运行离线 `LLM(...)` Python 脚本时, 必须将代码保存为实际的 `.py` 文件并包含 `if __name__ == "__main__":` 保护, 不能用 `python - <<'PY'` 从标准输入直接启动。
+  (5) CLI 子命令: 支持直接使用 `vllm serve <model>` 启动服务, 以及使用内置 `vllm bench serve` 进行并发压测。
+
+[两套环境通用的离线环境变量]
+export PYTHONNOUSERSITE=1
+export HF_HOME=/data/rue/work/p40-ai/models/.cache
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export TOKENIZERS_PARALLELISM=false
+
+
+3. 统一目录结构与本地可用模型清单
+------------------------------------------------------------------------
+根目录: /data/rue/work/p40-ai
+
+- runtimes/python3.12/
+  独立免安装 Python 3.12.16 运行时 (含 bin/python3.12 与 include/python3.12/Python.h)
+
+- envs/
+  - envs/vllm-p40/  : vLLM 0.6.1.post1 虚拟环境 (Python 3.11.6)
+  - envs/vllm-0102/ : vLLM 0.10.2+pascal.cu126 虚拟环境 (Python 3.12.16)
+  - envs/vllm-0110/ : vLLM 0.11.0+pascal.cu126 虚拟环境 (按需一键创建)
+
+- cache/
+  - cache/vllm-0102/{triton,vllm,inductor}/ : 0.10.2 专属 JIT 缓存目录
+  - cache/vllm-0110/{triton,vllm,inductor}/ : 0.11.0 专属 JIT 缓存目录
+
+- packages/
+  - packages/python/                      : 0.6.1.post1 离线 wheelhouse
+  - packages/requirements-p40.txt         : 0.6.1.post1 依赖清单
+  - packages/runtime/                     : Python 3.12.16 原始 tar.gz 归档
+  - packages/python-cu126/                : 0.10.2 与 0.11.0 共用离线 wheelhouse
+  - packages/requirements-cu126-common.txt: 0.10.2 / 0.11.0 公共依赖清单
+
+- models/ (两套环境只读共享, 共 4 个本地离线模型):
+  (1) TinyLlama-1.1B-Chat-v1.0
+      架构: LlamaForCausalLM | 参数量: 1.1B | 层数: 22 | Attention Heads: 32 (KV Heads: 4) | FP16 权重约 2.1 GiB
+      并行支持: 支持单卡、TP=2、TP=4、PP=2/4、多副本 (replicas)
+  (2) Qwen2.5-0.5B-Instruct
+      架构: Qwen2ForCausalLM | 参数量: 0.5B | 层数: 24 | Attention Heads: 14 (KV Heads: 2) | FP16 权重约 954 MiB
+      并行支持: 支持单卡、TP=2、PP=2/4、多副本; 注意 Attention Heads=14 不能被 4 整除, 不支持 TP=4
+  (3) SmolLM2-360M-Instruct
+      架构: LlamaForCausalLM | 参数量: 360M | 层数: 32 | Attention Heads: 15 (KV Heads: 5) | FP16 权重约 694 MiB
+      并行支持: 支持单卡、PP=2/4、多副本; 注意 Attention Heads=15 不能被 2 或 4 整除, 不支持 TP=2 和 TP=4
+  (4) opt-125m
+      架构: OPTForCausalLM | 参数量: 125M | 层数: 12 | Attention Heads: 12 | FP16 权重约 241 MiB (基础续写模型, 非对话微调)
+      并行支持: 支持单卡、TP=2、TP=4、PP=2/4、多副本
+
+- tests/
+  - torch_four_gpus.py  : 验证 4 张 P40 的 Compute Capability (6, 1) 与 FP16 张量运算 (各环境通用)
+  - triton_add.py       : 验证 Triton Pascal 在 P40 (arch=61) 上编译并运行 kernel (各环境通用)
+  - nccl_allreduce.py   : 验证多卡 NCCL 分布式 all-reduce 通信 (配合 torchrun, 各环境通用)
+  - vllm_v1_tp_smoke.py : 验证 0.10.2 / 0.11.0 离线 V1 Engine 双卡 TP=2 推理
+
+- src/
+  - src/vllm-upstream-0.6.1.post1/ : vLLM 0.6.1.post1 官方源码 (含 benchmarks/benchmark_serving.py)
+  - src/bench/gpu_smoke.py         : 0.6.1 离线 AsyncLLMEngine 多卡验证脚本 (支持 --mode tp|pp --model <path>)
+  - src/bench/p40_vllm_load.py     : 0.6.1 自动拉起本地服务并发送流式请求的压测脚本 (--deployment single|tp|pp|replicas)
+
+- logs/ 与 results/
+  服务运行日志与测试结果输出目录
+
+
+4. 离线安装或重建虚拟环境方法
+------------------------------------------------------------------------
+# 4.1 重建 vLLM 0.6.1.post1 环境 (envs/vllm-p40, 仅重置时使用)
+export P40_ROOT="/data/rue/work/p40-ai"
+export VENV="$P40_ROOT/envs/vllm-p40"
+export WHEELHOUSE="$P40_ROOT/packages/python"
+
+python3 -m venv "$VENV"
+PYTHONNOUSERSITE=1 "$VENV/bin/python" -m pip install \
+  --no-index --find-links "$WHEELHOUSE" --upgrade pip setuptools wheel
+PYTHONNOUSERSITE=1 "$VENV/bin/python" -m pip install \
+  --no-index --find-links "$WHEELHOUSE" --requirement "$P40_ROOT/packages/requirements-p40.txt"
+PIP_NO_INDEX=1 PIP_FIND_LINKS="$WHEELHOUSE" \
+  "$VENV/bin/transient-package" install \
+  --interpreter "$VENV/bin/python" --source triton --target triton-pascal || {
+    PYTHONNOUSERSITE=1 "$VENV/bin/python" -m pip uninstall -y triton
+    PYTHONNOUSERSITE=1 "$VENV/bin/python" -m pip install \
+      --no-index --find-links "$WHEELHOUSE" --no-deps triton-pascal==3.0.0
+  }
+
+# 4.2 安装 vLLM 0.11.0 (envs/vllm-0110) 或重建 vLLM 0.10.2 (envs/vllm-0102)
+export P40_ROOT="/data/rue/work/p40-ai"
+export PY312="$P40_ROOT/runtimes/python3.12/bin/python3.12"
+export WHEELHOUSE="$P40_ROOT/packages/python-cu126"
+
+install_p40_vllm_env() {
+  local env_name="$1"   # vllm-0102 或 vllm-0110
+  local vllm_ver="$2"   # 0.10.2 或 0.11.0
+  local xg_ver="$3"     # 0.1.23 (0.10.2) 或 0.1.25 (0.11.0)
+  local venv_dir="$P40_ROOT/envs/$env_name"
+
+  "$PY312" -m venv "$venv_dir"
+  PYTHONNOUSERSITE=1 "$venv_dir/bin/python" -m pip install \
+    --no-index --find-links "$WHEELHOUSE" \
+    --requirement "$P40_ROOT/packages/requirements-cu126-common.txt" \
+    "xgrammar==$xg_ver" \
+    "$WHEELHOUSE/vllm-${vllm_ver}+pascal.cu126-cp312-cp312-linux_x86_64.whl"
+
+  sed -e 's/\.major < 7/.major < 6/g' \
+      -e 's/\.major >= 7/.major >= 6/g' \
+      -i \
+      "$venv_dir/lib/python3.12/site-packages/torch/_inductor/scheduler.py" \
+      "$venv_dir/lib/python3.12/site-packages/torch/utils/_triton.py"
+
+  PYTHONNOUSERSITE=1 "$venv_dir/bin/python" -m pip check
+  mkdir -p "$P40_ROOT/cache/$env_name"/{triton,vllm,inductor}
+}
+
+# 如需新增安装 vLLM 0.11.0, 直接执行:
+install_p40_vllm_env "vllm-0110" "0.11.0" "0.1.25"
+# 如需重建 vLLM 0.10.2, 执行:
+# install_p40_vllm_env "vllm-0102" "0.10.2" "0.1.23"
+
+
+5. 底层硬件、模型完整性与通信验证命令（两套环境通用）
+------------------------------------------------------------------------
+export P40_ROOT="/data/rue/work/p40-ai"
+# VENV 可设为 $P40_ROOT/envs/vllm-p40、$P40_ROOT/envs/vllm-0102 或 $P40_ROOT/envs/vllm-0110
+export VENV="$P40_ROOT/envs/vllm-0102"
+
+# 5.1 检查驱动、四卡拓扑与头文件
+nvidia-smi
+nvidia-smi topo -m
+test -f /usr/include/python3.11/Python.h && echo "System Python 3.11 header OK"
+test -f "$P40_ROOT/runtimes/python3.12/include/python3.12/Python.h" && echo "Standalone Python 3.12 header OK"
+
+# 5.2 检查当前 VENV 核心包版本
+PYTHONNOUSERSITE=1 "$VENV/bin/python" - <<'PY'
+import torch, triton, transformers, vllm
+print("torch:", torch.__version__, "cuda:", torch.version.cuda, "available:", torch.cuda.is_available(), "count:", torch.cuda.device_count())
+print("triton:", triton.__version__)
+print("transformers:", transformers.__version__)
+print("vllm:", vllm.__version__)
+PY
+
+# 5.3 检查 4 个本地离线模型完整性
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONNOUSERSITE=1 \
+  "$VENV/bin/python" - <<'PY'
+from pathlib import Path
+from transformers import AutoConfig, AutoTokenizer
+
+for name in (
+    "TinyLlama-1.1B-Chat-v1.0",
+    "Qwen2.5-0.5B-Instruct",
+    "SmolLM2-360M-Instruct",
+    "opt-125m",
+):
+    path = Path("/data/rue/work/p40-ai/models") / name
+    cfg = AutoConfig.from_pretrained(path, local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    assert list(path.glob("*.safetensors")) or list(path.glob("pytorch_model*.bin"))
+    print(name, cfg.architectures, f"layers={cfg.num_hidden_layers}", f"heads={cfg.num_attention_heads}", f"vocab={tok.vocab_size}")
+PY
+
+# 5.4 验证 4 张 P40 的 PyTorch CUDA FP16 计算
+CUDA_VISIBLE_DEVICES=0,1,2,3 "$VENV/bin/python" "$P40_ROOT/tests/torch_four_gpus.py"
+
+# 5.5 验证 Triton Pascal (arch=61) Kernel 编译与运行
+TRITON_CACHE_DIR="/tmp/triton-check-$$" CUDA_VISIBLE_DEVICES=0 \
+  "$VENV/bin/python" "$P40_ROOT/tests/triton_add.py"
+
+# 5.6 验证多卡 NCCL AllReduce (CUDA_VISIBLE_DEVICES 卡数必须与 --nproc-per-node 一致)
+CUDA_VISIBLE_DEVICES=0,1 "$VENV/bin/torchrun" --standalone --nproc-per-node=2 "$P40_ROOT/tests/nccl_allreduce.py"
+CUDA_VISIBLE_DEVICES=0,1,2,3 "$VENV/bin/torchrun" --standalone --nproc-per-node=4 "$P40_ROOT/tests/nccl_allreduce.py"
+
+
+6. 环境 A (vLLM 0.6.1.post1 / envs/vllm-p40) 启动与 Smoke 命令
+------------------------------------------------------------------------
+export P40_ROOT="/data/rue/work/p40-ai"
+export VENV="$P40_ROOT/envs/vllm-p40"
+export MODEL="$P40_ROOT/models/TinyLlama-1.1B-Chat-v1.0"
+export PYTHONNOUSERSITE=1
+export HF_HOME="$P40_ROOT/models/.cache"
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export TOKENIZERS_PARALLELISM=false
+export VLLM_ATTENTION_BACKEND=XFORMERS
+
+# 6.1 单卡 OpenAI API Server (GPU 0, 端口 8000; 如需 TP=2 改为 CUDA_VISIBLE_DEVICES=0,1 并加 --tensor-parallel-size 2 --distributed-executor-backend mp)
+CUDA_VISIBLE_DEVICES=0 \
+  "$VENV/bin/python" -m vllm.entrypoints.openai.api_server \
+  --model "$MODEL" \
+  --served-model-name tinyllama-p40 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --dtype half \
+  --enforce-eager \
+  --guided-decoding-backend lm-format-enforcer \
+  --max-model-len 2048 \
+  --max-num-seqs 8 \
+  --max-num-batched-tokens 2048 \
+  --gpu-memory-utilization 0.80 \
+  --swap-space 0 \
+  --disable-log-requests
+
+# 另一终端验证接口与 8 请求并发 Smoke:
+curl -fsS http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"tinyllama-p40","prompt":"Linux GPU computing is","max_tokens":32,"temperature":0}'
+
+PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  "$VENV/bin/python" "$P40_ROOT/src/vllm-upstream-0.6.1.post1/benchmarks/benchmark_serving.py" \
+  --backend vllm --base-url http://127.0.0.1:8000 --endpoint /v1/completions \
+  --model tinyllama-p40 --tokenizer "$MODEL" --dataset-name random \
+  --num-prompts 8 --random-input-len 64 --random-output-len 32 --request-rate inf
+
+# 6.2 离线双卡 TP=2 Smoke (无需预先起 HTTP 服务)
+CUDA_VISIBLE_DEVICES=0,1 PYTHONNOUSERSITE=1 HF_HOME="$P40_ROOT/models/.cache" \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_ATTENTION_BACKEND=XFORMERS \
+  "$VENV/bin/python" "$P40_ROOT/src/bench/gpu_smoke.py" \
+  --mode tp --model "$P40_ROOT/models/Qwen2.5-0.5B-Instruct"
+
+# 6.3 自动启停服务的在线混合流式压测脚本 p40_vllm_load.py (支持 single / tp / pp / replicas)
+"$VENV/bin/python" "$P40_ROOT/src/bench/p40_vllm_load.py" \
+  --deployment single --gpu-id 0 --model "$P40_ROOT/models/TinyLlama-1.1B-Chat-v1.0" \
+  --warmup 15 --duration 60 --qps 1.0 --max-inflight 16 --interval 10
+
+
+7. 环境 B (vLLM 0.10.2 / 0.11.0 V1 引擎) 启动与 Smoke 命令
+------------------------------------------------------------------------
+# 版本切换提示:
+# - 使用 vLLM 0.10.2 时: ENV_NAME="vllm-0102", ATTN_BACKEND="TRITON_ATTN_VLLM_V1"
+# - 使用 vLLM 0.11.0 时: ENV_NAME="vllm-0110", ATTN_BACKEND="TRITON_ATTN"
+
+export P40_ROOT="/data/rue/work/p40-ai"
+export ENV_NAME="vllm-0102"
+export ATTN_BACKEND="TRITON_ATTN_VLLM_V1"
+export VENV="$P40_ROOT/envs/$ENV_NAME"
+
+# 7.1 离线 V1 Engine 双卡 TP=2 Smoke (必须运行落盘 .py 脚本, 不可用 <<'PY' 标准输入)
+MODEL="$P40_ROOT/models/Qwen2.5-0.5B-Instruct" \
+CUDA_VISIBLE_DEVICES=0,1 \
+PYTHONNOUSERSITE=1 \
+HF_HOME="$P40_ROOT/models/.cache" \
+HF_HUB_OFFLINE=1 \
+TRANSFORMERS_OFFLINE=1 \
+TOKENIZERS_PARALLELISM=false \
+TRITON_CACHE_DIR="$P40_ROOT/cache/$ENV_NAME/triton" \
+VLLM_CACHE_ROOT="$P40_ROOT/cache/$ENV_NAME/vllm" \
+TORCHINDUCTOR_CACHE_DIR="$P40_ROOT/cache/$ENV_NAME/inductor" \
+VLLM_ATTENTION_BACKEND="$ATTN_BACKEND" \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  "$VENV/bin/python" "$P40_ROOT/tests/vllm_v1_tp_smoke.py"
+
+# 7.2 单卡或多卡启动 vllm serve OpenAI 兼容服务 (以端口 8010 为例; 双卡 TP=2 改为 CUDA_VISIBLE_DEVICES=0,1 并加 --tensor-parallel-size 2 --distributed-executor-backend mp)
+export MODEL="$P40_ROOT/models/TinyLlama-1.1B-Chat-v1.0"
+
+CUDA_VISIBLE_DEVICES=0 \
+PYTHONNOUSERSITE=1 \
+HF_HOME="$P40_ROOT/models/.cache" \
+HF_HUB_OFFLINE=1 \
+TRANSFORMERS_OFFLINE=1 \
+TOKENIZERS_PARALLELISM=false \
+TRITON_CACHE_DIR="$P40_ROOT/cache/$ENV_NAME/triton" \
+VLLM_CACHE_ROOT="$P40_ROOT/cache/$ENV_NAME/vllm" \
+TORCHINDUCTOR_CACHE_DIR="$P40_ROOT/cache/$ENV_NAME/inductor" \
+VLLM_ATTENTION_BACKEND="$ATTN_BACKEND" \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  "$VENV/bin/vllm" serve "$MODEL" \
+  --served-model-name "tinyllama-$ENV_NAME" \
+  --host 127.0.0.1 \
+  --port 8010 \
+  --dtype half \
+  --enforce-eager \
+  --max-model-len 2048 \
+  --max-num-seqs 8 \
+  --max-num-batched-tokens 2048 \
+  --gpu-memory-utilization 0.80 \
+  --swap-space 0 \
+  --no-enable-log-requests
+
+# 7.3 另一终端发送请求与运行内置 vllm bench serve 并发 Smoke
+curl -fsS http://127.0.0.1:8010/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"tinyllama-$ENV_NAME\",\"prompt\":\"Linux GPU computing is\",\"max_tokens\":24,\"temperature\":0}"
+echo
+
+PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  "$VENV/bin/vllm" bench serve \
+  --backend vllm \
+  --base-url http://127.0.0.1:8010 \
+  --endpoint /v1/completions \
+  --model "tinyllama-$ENV_NAME" \
+  --tokenizer "$MODEL" \
+  --dataset-name random \
+  --num-prompts 8 \
+  --random-input-len 64 \
+  --random-output-len 32 \
+  --request-rate inf
+
+# 7.4 四卡运行四个独立 V1 副本 (监听 8010~8013)
+mkdir -p "$P40_ROOT/logs/four-replicas-$ENV_NAME"
+for gpu in 0 1 2 3; do
+  port=$((8010 + gpu))
+  nohup env \
+    CUDA_VISIBLE_DEVICES="$gpu" \
+    PYTHONNOUSERSITE=1 \
+    HF_HOME="$P40_ROOT/models/.cache" \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    TOKENIZERS_PARALLELISM=false \
+    TRITON_CACHE_DIR="$P40_ROOT/cache/$ENV_NAME/triton-gpu$gpu" \
+    VLLM_CACHE_ROOT="$P40_ROOT/cache/$ENV_NAME/vllm-gpu$gpu" \
+    TORCHINDUCTOR_CACHE_DIR="$P40_ROOT/cache/$ENV_NAME/inductor-gpu$gpu" \
+    VLLM_ATTENTION_BACKEND="$ATTN_BACKEND" \
+    VLLM_WORKER_MULTIPROC_METHOD=spawn \
+    "$VENV/bin/vllm" serve "$MODEL" \
+      --served-model-name "tinyllama-$ENV_NAME" \
+      --host 127.0.0.1 \
+      --port "$port" \
+      --dtype half \
+      --enforce-eager \
+      --max-model-len 2048 \
+      --max-num-seqs 8 \
+      --max-num-batched-tokens 2048 \
+      --gpu-memory-utilization 0.80 \
+      --swap-space 0 \
+      --no-enable-log-requests \
+    >"$P40_ROOT/logs/four-replicas-$ENV_NAME/gpu-$gpu.log" 2>&1 &
+  echo "$!" >"$P40_ROOT/logs/four-replicas-$ENV_NAME/gpu-$gpu.pid"
+done
+
+# 停止四个 V1 副本:
+for pidfile in "$P40_ROOT"/logs/four-replicas-"$ENV_NAME"/*.pid; do
+  kill "$(cat "$pidfile")" 2>/dev/null || true
+done
+========================================================================

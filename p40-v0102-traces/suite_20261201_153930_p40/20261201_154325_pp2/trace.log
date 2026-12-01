@@ -1,0 +1,763 @@
+================================================================================================
+# vLLM P40 Execution Trace (vllm=0.10.2+pascal, dist_ver=0.10.2+pascal.cu126)
+# Installed Package : /data/paul/work/p40-ai/envs/vllm-0102/lib/python3.12/site-packages/vllm
+# PyTorch           : 2.8.0+cu126 (CUDA=12.6)
+# GPU               : Tesla P40 (CUDA_VISIBLE_DEVICES=0,1)
+# Attention Backend : TRITON_ATTN_VLLM_V1
+# Case              : pp2 | EngineMP=1
+# Scope             : kv_focus | Phase: kv_init+generate | CollapseLayers: True
+# LLM Kwargs        : {'model': '/data/paul/work/p40-ai/models/Qwen2.5-0.5B-Instruct', 'dtype': 'half', 'enforce_eager': True, 'block_size': 16, 'max_model_len': 256, 'max_num_seqs': 4, 'max_num_batched_tokens': 256, 'gpu_memory_utilization': 0.5, 'num_gpu_blocks_override': 32, 'enable_prefix_caching': True, 'pipeline_parallel_size': 2, 'distributed_executor_backend': 'mp'}
+================================================================================================
+
+
+==================== [+43115.64ms] CASE [pp2]: 3 concurrent requests across 2 Pipeline Stages (microbatch queue) ====================
+000001 43116.650ms [MainThread] -> LLM#1.generate(prompts=[{'prompt_token_ids': <list>}, {'prompt_token_ids': <list>},...], sampling_params=SamplingParams(max_toks=8, temp=0.0), use_tqdm=False, lora_request=None, priority=None)  @ vllm/entrypoints/llm.py:330
+000002 43116.989ms [MainThread]   -> LLM#1._get_modality_specific_lora_reqs(prompts=[{'prompt_token_ids': <list>}, {'prompt_token_ids': <list>},...], lora_request=None)  @ vllm/entrypoints/llm.py:399
+000003 43117.012ms [MainThread]   <- LLM#1._get_modality_specific_lora_reqs => None  [0.022ms]
+000004 43117.329ms [MainThread]   -> LLM#1._validate_and_add_requests(prompts=[{'prompt_token_ids': <list>}, {'prompt_token_ids': <list>},...], params=SamplingParams(max_toks=8, temp=0.0), use_tqdm=False, lora_request=None, priority=None)  @ vllm/entrypoints/llm.py:1456
+000005 43118.019ms [MainThread]     -> vllm.entrypoints.utils::_validate_truncation_size(max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={})  @ vllm/entrypoints/utils.py:172
+000006 43118.048ms [MainThread]     <- vllm.entrypoints.utils::_validate_truncation_size => None  [0.029ms]
+000007 43118.377ms [MainThread]     -> LLM#1._add_request(prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0)  @ vllm/entrypoints/llm.py:1510
+000008 43118.757ms [MainThread]       -> LLMEngine#1.add_request(request_id='0', prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/llm_engine.py:196
+000009 43119.125ms [MainThread]         -> Processor#1.process_inputs(request_id='0', prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/processor.py:314
+000010 43119.436ms [MainThread]           -> Processor#1._validate_lora(lora_request=None)  @ vllm/v1/engine/processor.py:204
+000011 43119.452ms [MainThread]           <- Processor#1._validate_lora => None  [0.017ms]
+000012 43119.750ms [MainThread]           -> Processor#1._validate_params(params=SamplingParams(max_toks=8, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:144
+000013 43120.048ms [MainThread]             -> Processor#1._validate_logprobs(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:62
+000014 43120.066ms [MainThread]             <- Processor#1._validate_logprobs => None  [0.018ms]
+000015 43120.356ms [MainThread]             -> Processor#1._validate_sampling_params(params=SamplingParams(max_toks=8, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:90
+000016 43120.676ms [MainThread]               -> Processor#1._validate_structured_output(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:209
+000017 43120.693ms [MainThread]               <- Processor#1._validate_structured_output => None  [0.016ms]
+000018 43120.975ms [MainThread]               -> Processor#1._validate_logit_bias(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:112
+000019 43120.990ms [MainThread]               <- Processor#1._validate_logit_bias => None  [0.015ms]
+000020 43121.000ms [MainThread]             <- Processor#1._validate_sampling_params => None  [0.644ms]
+000021 43121.291ms [MainThread]             -> Processor#1._validate_supported_sampling_params(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:132
+000022 43121.306ms [MainThread]             <- Processor#1._validate_supported_sampling_params => None  [0.015ms]
+000023 43121.315ms [MainThread]           <- Processor#1._validate_params => None  [1.565ms]
+000024 43121.653ms [MainThread]           -> Processor#1._validate_multi_modal_uuids(prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]})  @ vllm/v1/engine/processor.py:161
+000025 43123.913ms [MainThread]             -> vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt(single_prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]})  @ vllm/v1/engine/processor.py:169
+000026 43123.936ms [MainThread]             <- vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt => None  [0.023ms]
+000027 43123.946ms [MainThread]           <- Processor#1._validate_multi_modal_uuids => None  [2.293ms]
+000028 43128.848ms [MainThread]           -> Processor#1._validate_model_inputs(inputs={'type': 'token', 'prompt_token_ids': [150, 151, 152, 153, .....}, lora_request=None)  @ vllm/v1/engine/processor.py:439
+000029 43129.394ms [MainThread]             -> Processor#1._validate_model_input(prompt_inputs={'type': 'token', 'prompt_token_ids': [150, 151, 152, 153, .....}, lora_request=None, prompt_type='decoder')  @ vllm/v1/engine/processor.py:453
+000030 43129.958ms [MainThread]             <- Processor#1._validate_model_input => None  [0.564ms]
+000031 43129.973ms [MainThread]           <- Processor#1._validate_model_inputs => None  [1.125ms]
+000032 43132.234ms [MainThread]         <- Processor#1.process_inputs => (None, <EngineCoreRequest>)  [13.110ms]
+000033 43132.591ms [MainThread]         -> OutputProcessor#1.add_request(request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None)  @ vllm/v1/engine/output_processor.py:338
+000034 43132.921ms [MainThread]           -> RequestState.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...)  @ vllm/v1/engine/output_processor.py:122
+000035 43133.231ms [MainThread]             -> LogprobsProcessor.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/logprobs.py:35
+000036 43133.262ms [MainThread]             <- LogprobsProcessor.from_new_request => LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)  [0.032ms]
+000037 43133.822ms [MainThread]             -> IncrementalDetokenizer.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:46
+000038 43134.163ms [MainThread]               -> FastIncrementalDetokenizer#1.__init__(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:167
+000039 43134.489ms [MainThread]                 -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).__init__(request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:70
+000040 43134.787ms [MainThread]                   -> FastIncrementalDetokenizer#1(IncrementalDetokenizer).__init__()  @ vllm/v1/engine/detokenizer.py:31
+000041 43134.803ms [MainThread]                   <- FastIncrementalDetokenizer#1(IncrementalDetokenizer).__init__ => None  [0.016ms]
+000042 43134.817ms [MainThread]                 <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).__init__ => None  [0.328ms]
+000043 43135.326ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=150)  @ vllm/v1/engine/detokenizer.py:230
+000044 43135.353ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.027ms]
+000045 43135.381ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=151)  @ vllm/v1/engine/detokenizer.py:230
+000046 43135.395ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+000047 43135.433ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=152)  @ vllm/v1/engine/detokenizer.py:230
+000048 43135.446ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.013ms]
+000049 43135.463ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=153)  @ vllm/v1/engine/detokenizer.py:230
+000050 43135.474ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.010ms]
+000051 43135.502ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=154)  @ vllm/v1/engine/detokenizer.py:230
+000052 43135.528ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.025ms]
+000053 43135.545ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=155)  @ vllm/v1/engine/detokenizer.py:230
+000054 43135.556ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.011ms]
+000055 43135.571ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=156)  @ vllm/v1/engine/detokenizer.py:230
+000056 43135.584ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.013ms]
+000057 43135.599ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=157)  @ vllm/v1/engine/detokenizer.py:230
+000058 43135.611ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.012ms]
+000059 43135.626ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=158)  @ vllm/v1/engine/detokenizer.py:230
+000060 43135.640ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+000061 43135.655ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=159)  @ vllm/v1/engine/detokenizer.py:230
+000062 43135.669ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+000063 43135.684ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=160)  @ vllm/v1/engine/detokenizer.py:230
+000064 43135.698ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+000065 43135.713ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=161)  @ vllm/v1/engine/detokenizer.py:230
+000066 43135.727ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+000067 43135.741ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=162)  @ vllm/v1/engine/detokenizer.py:230
+000068 43135.755ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+000069 43135.769ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=163)  @ vllm/v1/engine/detokenizer.py:230
+000070 43135.783ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+000071 43135.797ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=164)  @ vllm/v1/engine/detokenizer.py:230
+000072 43135.814ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.016ms]
+000073 43135.828ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=165)  @ vllm/v1/engine/detokenizer.py:230
+000074 43135.843ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.015ms]
+000075 43135.857ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=166)  @ vllm/v1/engine/detokenizer.py:230
+000076 43135.874ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.018ms]
+000077 43135.889ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=167)  @ vllm/v1/engine/detokenizer.py:230
+000078 43135.906ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.017ms]
+000079 43135.921ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=168)  @ vllm/v1/engine/detokenizer.py:230
+000080 43135.938ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.017ms]
+000081 43135.952ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=169)  @ vllm/v1/engine/detokenizer.py:230
+000082 43135.969ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.017ms]
+000083 43135.977ms [MainThread]               <- FastIncrementalDetokenizer#1.__init__ => None  [1.813ms]
+000084 43135.983ms [MainThread]             <- IncrementalDetokenizer.from_new_request => <FastIncrementalDetokenizer>  [2.161ms]
+000085 43136.332ms [MainThread]             -> RequestState#1.__init__(request_id='0', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...)  @ vllm/v1/engine/output_processor.py:82
+000086 43136.355ms [MainThread]             <- RequestState#1.__init__ => None  [0.023ms]
+000087 43136.366ms [MainThread]           <- RequestState.from_new_request => <RequestState>  [3.445ms]
+000088 43136.935ms [MainThread]         <- OutputProcessor#1.add_request => None  [4.344ms]
+000089 43137.221ms [MainThread]         -> SyncMPClient#1.add_request(request=<EngineCoreRequest>)  @ vllm/v1/engine/core_client.py:702
+000090 43137.539ms [MainThread]           -> SyncMPClient#1._send_input(request_type=EngineCoreRequestType.ADD, request=<EngineCoreRequest>)  @ vllm/v1/engine/core_client.py:675
+000091 43137.814ms [MainThread]             -> SyncMPClient#1(MPClient).ensure_alive()  @ vllm/v1/engine/core_client.py:526
+000092 43137.829ms [MainThread]             <- SyncMPClient#1(MPClient).ensure_alive => None  [0.015ms]
+000093 43138.104ms [MainThread]             -> SyncMPClient#1(MPClient).free_pending_messages()  @ vllm/v1/engine/core_client.py:534
+000094 43138.119ms [MainThread]             <- SyncMPClient#1(MPClient).free_pending_messages => None  [0.015ms]
+000095 43139.390ms [MainThread]           <- SyncMPClient#1._send_input => None  [1.851ms]
+000096 43139.417ms [MainThread]         <- SyncMPClient#1.add_request => None  [2.196ms]
+000097 43139.425ms [MainThread]       <- LLMEngine#1.add_request => None  [20.668ms]
+000098 43139.434ms [MainThread]     <- LLM#1._add_request => None  [21.057ms]
+000099 43139.472ms [MainThread]     -> vllm.entrypoints.utils::_validate_truncation_size(max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={})  @ vllm/entrypoints/utils.py:172
+000100 43139.492ms [MainThread]     <- vllm.entrypoints.utils::_validate_truncation_size => None  [0.020ms]
+000101 43139.560ms [MainThread]     -> LLM#1._add_request(prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0)  @ vllm/entrypoints/llm.py:1510
+000102 43139.617ms [MainThread]       -> LLMEngine#1.add_request(request_id='1', prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/llm_engine.py:196
+000103 43139.666ms [MainThread]         -> Processor#1.process_inputs(request_id='1', prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/processor.py:314
+000104 43139.687ms [MainThread]           -> Processor#1._validate_lora(lora_request=None)  @ vllm/v1/engine/processor.py:204
+000105 43139.694ms [MainThread]           <- Processor#1._validate_lora => None  [0.007ms]
+000106 43139.713ms [MainThread]           -> Processor#1._validate_params(params=SamplingParams(max_toks=8, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:144
+000107 43139.733ms [MainThread]             -> Processor#1._validate_logprobs(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:62
+000108 43139.740ms [MainThread]             <- Processor#1._validate_logprobs => None  [0.008ms]
+000109 43139.762ms [MainThread]             -> Processor#1._validate_sampling_params(params=SamplingParams(max_toks=8, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:90
+000110 43139.781ms [MainThread]               -> Processor#1._validate_structured_output(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:209
+000111 43139.787ms [MainThread]               <- Processor#1._validate_structured_output => None  [0.006ms]
+000112 43139.814ms [MainThread]               -> Processor#1._validate_logit_bias(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:112
+000113 43139.821ms [MainThread]               <- Processor#1._validate_logit_bias => None  [0.007ms]
+000114 43139.826ms [MainThread]             <- Processor#1._validate_sampling_params => None  [0.064ms]
+000115 43139.843ms [MainThread]             -> Processor#1._validate_supported_sampling_params(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:132
+000116 43139.849ms [MainThread]             <- Processor#1._validate_supported_sampling_params => None  [0.006ms]
+000117 43139.854ms [MainThread]           <- Processor#1._validate_params => None  [0.141ms]
+000118 43139.888ms [MainThread]           -> Processor#1._validate_multi_modal_uuids(prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]})  @ vllm/v1/engine/processor.py:161
+000119 43139.928ms [MainThread]             -> vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt(single_prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]})  @ vllm/v1/engine/processor.py:169
+000120 43139.940ms [MainThread]             <- vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt => None  [0.012ms]
+000121 43139.947ms [MainThread]           <- Processor#1._validate_multi_modal_uuids => None  [0.059ms]
+000122 43140.205ms [MainThread]           -> Processor#1._validate_model_inputs(inputs={'type': 'token', 'prompt_token_ids': [200, 201, 202, 203, .....}, lora_request=None)  @ vllm/v1/engine/processor.py:439
+000123 43140.253ms [MainThread]             -> Processor#1._validate_model_input(prompt_inputs={'type': 'token', 'prompt_token_ids': [200, 201, 202, 203, .....}, lora_request=None, prompt_type='decoder')  @ vllm/v1/engine/processor.py:453
+000124 43140.291ms [MainThread]             <- Processor#1._validate_model_input => None  [0.038ms]
+000125 43140.299ms [MainThread]           <- Processor#1._validate_model_inputs => None  [0.095ms]
+000126 43140.903ms [MainThread]         <- Processor#1.process_inputs => (None, <EngineCoreRequest>)  [1.237ms]
+000127 43140.960ms [MainThread]         -> OutputProcessor#1.add_request(request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None)  @ vllm/v1/engine/output_processor.py:338
+000128 43141.009ms [MainThread]           -> RequestState.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...)  @ vllm/v1/engine/output_processor.py:122
+000129 43141.043ms [MainThread]             -> LogprobsProcessor.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/logprobs.py:35
+000130 43141.060ms [MainThread]             <- LogprobsProcessor.from_new_request => LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)  [0.017ms]
+000131 43141.111ms [MainThread]             -> IncrementalDetokenizer.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:46
+000132 43141.146ms [MainThread]               -> FastIncrementalDetokenizer#2.__init__(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:167
+000133 43141.170ms [MainThread]                 -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).__init__(request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:70
+000134 43141.185ms [MainThread]                   -> FastIncrementalDetokenizer#2(IncrementalDetokenizer).__init__()  @ vllm/v1/engine/detokenizer.py:31
+000135 43141.192ms [MainThread]                   <- FastIncrementalDetokenizer#2(IncrementalDetokenizer).__init__ => None  [0.006ms]
+000136 43141.201ms [MainThread]                 <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).__init__ => None  [0.031ms]
+000137 43141.243ms [MainThread]                 -> FastIncrementalDetokenizer#2._protected_step(next_token_id=216)  @ vllm/v1/engine/detokenizer.py:230
+000138 43141.257ms [MainThread]                 <- FastIncrementalDetokenizer#2._protected_step => '\x1c'  [0.014ms]
+000139 43141.275ms [MainThread]                 -> FastIncrementalDetokenizer#2._protected_step(next_token_id=217)  @ vllm/v1/engine/detokenizer.py:230
+000140 43141.285ms [MainThread]                 <- FastIncrementalDetokenizer#2._protected_step => '\x1d'  [0.010ms]
+000141 43141.301ms [MainThread]                 -> FastIncrementalDetokenizer#2._protected_step(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:230
+000142 43141.310ms [MainThread]                 <- FastIncrementalDetokenizer#2._protected_step => '\x1e'  [0.009ms]
+000143 43141.325ms [MainThread]                 -> FastIncrementalDetokenizer#2._protected_step(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:230
+000144 43141.333ms [MainThread]                 <- FastIncrementalDetokenizer#2._protected_step => '\x1f'  [0.009ms]
+000145 43141.340ms [MainThread]               <- FastIncrementalDetokenizer#2.__init__ => None  [0.194ms]
+000146 43141.346ms [MainThread]             <- IncrementalDetokenizer.from_new_request => <FastIncrementalDetokenizer>  [0.235ms]
+000147 43141.383ms [MainThread]             -> RequestState#2.__init__(request_id='1', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...)  @ vllm/v1/engine/output_processor.py:82
+000148 43141.393ms [MainThread]             <- RequestState#2.__init__ => None  [0.011ms]
+000149 43141.413ms [MainThread]           <- RequestState.from_new_request => <RequestState>  [0.404ms]
+000150 43141.434ms [MainThread]         <- OutputProcessor#1.add_request => None  [0.474ms]
+000151 43141.454ms [MainThread]         -> SyncMPClient#1.add_request(request=<EngineCoreRequest>)  @ vllm/v1/engine/core_client.py:702
+000152 43141.485ms [MainThread]           -> SyncMPClient#1._send_input(request_type=EngineCoreRequestType.ADD, request=<EngineCoreRequest>)  @ vllm/v1/engine/core_client.py:675
+000153 43141.502ms [MainThread]             -> SyncMPClient#1(MPClient).ensure_alive()  @ vllm/v1/engine/core_client.py:526
+000154 43141.508ms [MainThread]             <- SyncMPClient#1(MPClient).ensure_alive => None  [0.006ms]
+000155 43141.520ms [MainThread]             -> SyncMPClient#1(MPClient).free_pending_messages()  @ vllm/v1/engine/core_client.py:534
+000156 43141.526ms [MainThread]             <- SyncMPClient#1(MPClient).free_pending_messages => None  [0.005ms]
+000157 43141.669ms [MainThread]           <- SyncMPClient#1._send_input => None  [0.185ms]
+000158 43141.679ms [MainThread]         <- SyncMPClient#1.add_request => None  [0.225ms]
+000159 43141.685ms [MainThread]       <- LLMEngine#1.add_request => None  [2.068ms]
+000160 43141.692ms [MainThread]     <- LLM#1._add_request => None  [2.133ms]
+000161 43141.724ms [MainThread]     -> vllm.entrypoints.utils::_validate_truncation_size(max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={})  @ vllm/entrypoints/utils.py:172
+000162 43141.732ms [MainThread]     <- vllm.entrypoints.utils::_validate_truncation_size => None  [0.008ms]
+000163 43141.788ms [MainThread]     -> LLM#1._add_request(prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0)  @ vllm/entrypoints/llm.py:1510
+000164 43141.837ms [MainThread]       -> LLMEngine#1.add_request(request_id='2', prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/llm_engine.py:196
+000165 43141.884ms [MainThread]         -> Processor#1.process_inputs(request_id='2', prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/processor.py:314
+000166 43141.903ms [MainThread]           -> Processor#1._validate_lora(lora_request=None)  @ vllm/v1/engine/processor.py:204
+000167 43141.910ms [MainThread]           <- Processor#1._validate_lora => None  [0.006ms]
+000168 43141.935ms [MainThread]           -> Processor#1._validate_params(params=SamplingParams(max_toks=8, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:144
+000169 43141.954ms [MainThread]             -> Processor#1._validate_logprobs(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:62
+000170 43141.961ms [MainThread]             <- Processor#1._validate_logprobs => None  [0.007ms]
+000171 43141.979ms [MainThread]             -> Processor#1._validate_sampling_params(params=SamplingParams(max_toks=8, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:90
+000172 43141.997ms [MainThread]               -> Processor#1._validate_structured_output(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:209
+000173 43142.002ms [MainThread]               <- Processor#1._validate_structured_output => None  [0.005ms]
+000174 43142.018ms [MainThread]               -> Processor#1._validate_logit_bias(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:112
+000175 43142.023ms [MainThread]               <- Processor#1._validate_logit_bias => None  [0.005ms]
+000176 43142.028ms [MainThread]             <- Processor#1._validate_sampling_params => None  [0.049ms]
+000177 43142.043ms [MainThread]             -> Processor#1._validate_supported_sampling_params(params=SamplingParams(max_toks=8, temp=0.0))  @ vllm/v1/engine/processor.py:132
+000178 43142.048ms [MainThread]             <- Processor#1._validate_supported_sampling_params => None  [0.005ms]
+000179 43142.052ms [MainThread]           <- Processor#1._validate_params => None  [0.117ms]
+000180 43142.083ms [MainThread]           -> Processor#1._validate_multi_modal_uuids(prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]})  @ vllm/v1/engine/processor.py:161
+000181 43142.120ms [MainThread]             -> vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt(single_prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]})  @ vllm/v1/engine/processor.py:169
+000182 43142.131ms [MainThread]             <- vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt => None  [0.011ms]
+000183 43142.137ms [MainThread]           <- Processor#1._validate_multi_modal_uuids => None  [0.053ms]
+000184 43142.379ms [MainThread]           -> Processor#1._validate_model_inputs(inputs={'type': 'token', 'prompt_token_ids': [250, 251, 252, 253, .....}, lora_request=None)  @ vllm/v1/engine/processor.py:439
+000185 43142.440ms [MainThread]             -> Processor#1._validate_model_input(prompt_inputs={'type': 'token', 'prompt_token_ids': [250, 251, 252, 253, .....}, lora_request=None, prompt_type='decoder')  @ vllm/v1/engine/processor.py:453
+000186 43142.486ms [MainThread]             <- Processor#1._validate_model_input => None  [0.046ms]
+000187 43142.495ms [MainThread]           <- Processor#1._validate_model_inputs => None  [0.116ms]
+000188 43143.064ms [MainThread]         <- Processor#1.process_inputs => (None, <EngineCoreRequest>)  [1.180ms]
+000189 43143.115ms [MainThread]         -> OutputProcessor#1.add_request(request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None)  @ vllm/v1/engine/output_processor.py:338
+000190 43143.163ms [MainThread]           -> RequestState.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...)  @ vllm/v1/engine/output_processor.py:122
+000191 43143.194ms [MainThread]             -> LogprobsProcessor.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/logprobs.py:35
+000192 43143.209ms [MainThread]             <- LogprobsProcessor.from_new_request => LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)  [0.015ms]
+000193 43143.256ms [MainThread]             -> IncrementalDetokenizer.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:46
+000194 43143.290ms [MainThread]               -> FastIncrementalDetokenizer#3.__init__(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:167
+000195 43143.313ms [MainThread]                 -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).__init__(request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:70
+000196 43143.328ms [MainThread]                   -> FastIncrementalDetokenizer#3(IncrementalDetokenizer).__init__()  @ vllm/v1/engine/detokenizer.py:31
+000197 43143.334ms [MainThread]                   <- FastIncrementalDetokenizer#3(IncrementalDetokenizer).__init__ => None  [0.006ms]
+000198 43143.342ms [MainThread]                 <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).__init__ => None  [0.029ms]
+000199 43143.382ms [MainThread]                 -> FastIncrementalDetokenizer#3._protected_step(next_token_id=266)  @ vllm/v1/engine/detokenizer.py:230
+000200 43143.395ms [MainThread]                 <- FastIncrementalDetokenizer#3._protected_step => 'at'  [0.012ms]
+000201 43143.426ms [MainThread]                 -> FastIncrementalDetokenizer#3._protected_step(next_token_id=267)  @ vllm/v1/engine/detokenizer.py:230
+000202 43143.437ms [MainThread]                 <- FastIncrementalDetokenizer#3._protected_step => 'st'  [0.011ms]
+000203 43143.453ms [MainThread]                 -> FastIncrementalDetokenizer#3._protected_step(next_token_id=268)  @ vllm/v1/engine/detokenizer.py:230
+000204 43143.461ms [MainThread]                 <- FastIncrementalDetokenizer#3._protected_step => 'en'  [0.009ms]
+000205 43143.486ms [MainThread]                 -> FastIncrementalDetokenizer#3._protected_step(next_token_id=269)  @ vllm/v1/engine/detokenizer.py:230
+000206 43143.497ms [MainThread]                 <- FastIncrementalDetokenizer#3._protected_step => 'or'  [0.011ms]
+000207 43143.504ms [MainThread]               <- FastIncrementalDetokenizer#3.__init__ => None  [0.214ms]
+000208 43143.510ms [MainThread]             <- IncrementalDetokenizer.from_new_request => <FastIncrementalDetokenizer>  [0.253ms]
+000209 43143.547ms [MainThread]             -> RequestState#3.__init__(request_id='2', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...)  @ vllm/v1/engine/output_processor.py:82
+000210 43143.556ms [MainThread]             <- RequestState#3.__init__ => None  [0.009ms]
+000211 43143.563ms [MainThread]           <- RequestState.from_new_request => <RequestState>  [0.401ms]
+000212 43143.581ms [MainThread]         <- OutputProcessor#1.add_request => None  [0.466ms]
+000213 43143.598ms [MainThread]         -> SyncMPClient#1.add_request(request=<EngineCoreRequest>)  @ vllm/v1/engine/core_client.py:702
+000214 43143.619ms [MainThread]           -> SyncMPClient#1._send_input(request_type=EngineCoreRequestType.ADD, request=<EngineCoreRequest>)  @ vllm/v1/engine/core_client.py:675
+000215 43143.633ms [MainThread]             -> SyncMPClient#1(MPClient).ensure_alive()  @ vllm/v1/engine/core_client.py:526
+000216 43143.639ms [MainThread]             <- SyncMPClient#1(MPClient).ensure_alive => None  [0.006ms]
+000217 43143.651ms [MainThread]             -> SyncMPClient#1(MPClient).free_pending_messages()  @ vllm/v1/engine/core_client.py:534
+000218 43143.657ms [MainThread]             <- SyncMPClient#1(MPClient).free_pending_messages => None  [0.005ms]
+000219 43143.798ms [MainThread]           <- SyncMPClient#1._send_input => None  [0.179ms]
+000220 43143.808ms [MainThread]         <- SyncMPClient#1.add_request => None  [0.210ms]
+000221 43143.814ms [MainThread]       <- LLMEngine#1.add_request => None  [1.976ms]
+000222 43143.821ms [MainThread]     <- LLM#1._add_request => None  [2.033ms]
+000223 43143.827ms [MainThread]   <- LLM#1._validate_and_add_requests => None  [26.498ms]
+000224 43144.150ms [MainThread]   -> LLM#1._run_engine(use_tqdm=False)  @ vllm/entrypoints/llm.py:1528
+000225 43144.451ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000226 43144.735ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000227 43144.761ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.026ms]
+000228 43144.771ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.320ms]
+000229 43145.039ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000230 43145.308ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000231 48400.642ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [5255.334ms]
+000232 48401.057ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000233 48401.366ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000234 48401.382ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.016ms]
+000235 48401.728ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[252], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000236 48402.017ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=252)  @ vllm/v1/engine/detokenizer.py:217
+000237 48402.049ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=252)  @ vllm/v1/engine/detokenizer.py:230
+000238 48402.125ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => None  [0.077ms]
+000239 48402.136ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => ''  [0.119ms]
+000240 48402.148ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.419ms]
+000241 48402.456ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000242 48402.482ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.025ms]
+000243 48402.774ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[252], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000244 48402.792ms [MainThread]         <- RequestState#1.make_request_output => None  [0.018ms]
+000245 48403.076ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [2.019ms]
+000246 48403.393ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000247 48403.421ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.029ms]
+000248 48403.432ms [MainThread]     <- LLMEngine#1.step => []  [5258.393ms]
+000249 48403.473ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000250 48403.494ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000251 48403.504ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.010ms]
+000252 48403.512ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.039ms]
+000253 48403.531ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000254 48403.547ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000255 48426.718ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [23.171ms]
+000256 48426.792ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000257 48426.833ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000258 48426.842ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.009ms]
+000259 48426.877ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[218], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000260 48426.915ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:217
+000261 48426.933ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:230
+000262 48426.953ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1e'  [0.019ms]
+000263 48426.963ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1e'  [0.048ms]
+000264 48426.971ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.093ms]
+000265 48426.992ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000266 48426.999ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.007ms]
+000267 48427.026ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000268 48427.035ms [MainThread]         <- RequestState#2.make_request_output => None  [0.009ms]
+000269 48427.062ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000270 48427.068ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.006ms]
+000271 48427.092ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[220], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000272 48427.111ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=220)  @ vllm/v1/engine/detokenizer.py:217
+000273 48427.126ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=220)  @ vllm/v1/engine/detokenizer.py:230
+000274 48427.140ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => ' '  [0.014ms]
+000275 48427.147ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => ' '  [0.035ms]
+000276 48427.153ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.060ms]
+000277 48427.171ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000278 48427.176ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.005ms]
+000279 48427.199ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[220], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000280 48427.206ms [MainThread]         <- RequestState#3.make_request_output => None  [0.007ms]
+000281 48427.224ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.432ms]
+000282 48427.258ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000283 48427.265ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.007ms]
+000284 48427.270ms [MainThread]     <- LLMEngine#1.step => []  [23.739ms]
+000285 48427.289ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000286 48427.302ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000287 48427.309ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000288 48427.316ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.027ms]
+000289 48427.345ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000290 48427.359ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000291 48762.726ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [335.367ms]
+000292 48762.799ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000293 48762.839ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000294 48762.848ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.009ms]
+000295 48762.880ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[271], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000296 48762.902ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=271)  @ vllm/v1/engine/detokenizer.py:217
+000297 48762.918ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=271)  @ vllm/v1/engine/detokenizer.py:230
+000298 48762.965ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => '��������������������\n\n'  [0.046ms]
+000299 48762.978ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => '��������������������\n\n'  [0.076ms]
+000300 48762.986ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.106ms]
+000301 48763.007ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000302 48763.013ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.006ms]
+000303 48763.040ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[271], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000304 48763.048ms [MainThread]         <- RequestState#1.make_request_output => None  [0.008ms]
+000305 48763.065ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.265ms]
+000306 48763.098ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000307 48763.105ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.007ms]
+000308 48763.111ms [MainThread]     <- LLMEngine#1.step => []  [335.766ms]
+000309 48763.129ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000310 48763.142ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000311 48763.149ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000312 48763.155ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.026ms]
+000313 48763.170ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000314 48763.184ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000315 48829.710ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [66.526ms]
+000316 48829.783ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000317 48829.823ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000318 48829.832ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.009ms]
+000319 48829.863ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[219], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000320 48829.886ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:217
+000321 48829.902ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:230
+000322 48829.920ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1f'  [0.018ms]
+000323 48829.929ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1f'  [0.043ms]
+000324 48829.935ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.072ms]
+000325 48829.954ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000326 48829.960ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.006ms]
+000327 48829.986ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[219], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000328 48829.993ms [MainThread]         <- RequestState#2.make_request_output => None  [0.008ms]
+000329 48830.019ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000330 48830.025ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.007ms]
+000331 48830.049ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[16], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000332 48830.069ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=16)  @ vllm/v1/engine/detokenizer.py:217
+000333 48830.083ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=16)  @ vllm/v1/engine/detokenizer.py:230
+000334 48830.095ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => '1'  [0.012ms]
+000335 48830.102ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => '1'  [0.034ms]
+000336 48830.108ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.059ms]
+000337 48830.142ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000338 48830.148ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.006ms]
+000339 48830.172ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[16], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000340 48830.179ms [MainThread]         <- RequestState#3.make_request_output => None  [0.007ms]
+000341 48830.196ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.413ms]
+000342 48830.230ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000343 48830.236ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.006ms]
+000344 48830.242ms [MainThread]     <- LLMEngine#1.step => []  [67.072ms]
+000345 48830.260ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000346 48830.274ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000347 48830.281ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000348 48830.287ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.027ms]
+000349 48830.302ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000350 48830.327ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000351 48856.698ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [26.372ms]
+000352 48856.762ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000353 48856.798ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000354 48856.807ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000355 48856.836ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[27473], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000356 48856.858ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=27473)  @ vllm/v1/engine/detokenizer.py:217
+000357 48856.874ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=27473)  @ vllm/v1/engine/detokenizer.py:230
+000358 48856.909ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => 'Translate'  [0.036ms]
+000359 48856.918ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => 'Translate'  [0.061ms]
+000360 48856.925ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.089ms]
+000361 48856.944ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000362 48856.950ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.006ms]
+000363 48856.976ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[27473], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000364 48856.983ms [MainThread]         <- RequestState#1.make_request_output => None  [0.007ms]
+000365 48857.000ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.238ms]
+000366 48857.032ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000367 48857.038ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.007ms]
+000368 48857.044ms [MainThread]     <- LLMEngine#1.step => []  [26.742ms]
+000369 48857.061ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000370 48857.075ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000371 48857.082ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000372 48857.088ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.026ms]
+000373 48857.103ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000374 48857.116ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000375 48928.948ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [71.832ms]
+000376 48929.016ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000377 48929.053ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000378 48929.061ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000379 48929.091ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[218], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000380 48929.112ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:217
+000381 48929.128ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:230
+000382 48929.145ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1e'  [0.017ms]
+000383 48929.154ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1e'  [0.042ms]
+000384 48929.160ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.069ms]
+000385 48929.178ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000386 48929.184ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.006ms]
+000387 48929.210ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000388 48929.218ms [MainThread]         <- RequestState#2.make_request_output => None  [0.008ms]
+000389 48929.243ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000390 48929.249ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.006ms]
+000391 48929.273ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[15], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000392 48929.292ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:217
+000393 48929.307ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:230
+000394 48929.319ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => '0'  [0.012ms]
+000395 48929.326ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => '0'  [0.034ms]
+000396 48929.332ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.059ms]
+000397 48929.349ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000398 48929.355ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.005ms]
+000399 48929.378ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000400 48929.385ms [MainThread]         <- RequestState#3.make_request_output => None  [0.007ms]
+000401 48929.422ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.405ms]
+000402 48929.468ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000403 48929.477ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.009ms]
+000404 48929.482ms [MainThread]     <- LLMEngine#1.step => []  [72.380ms]
+000405 48929.502ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000406 48929.515ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000407 48929.522ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.006ms]
+000408 48929.527ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.025ms]
+000409 48929.542ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000410 48929.555ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000411 48929.742ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [0.186ms]
+000412 48929.820ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000413 48929.853ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000414 48929.860ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.007ms]
+000415 48929.887ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[419], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000416 48929.907ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=419)  @ vllm/v1/engine/detokenizer.py:217
+000417 48929.923ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=419)  @ vllm/v1/engine/detokenizer.py:230
+000418 48929.938ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => ' this'  [0.016ms]
+000419 48929.946ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => ' this'  [0.039ms]
+000420 48929.952ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.065ms]
+000421 48929.970ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000422 48929.976ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.006ms]
+000423 48930.000ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[419], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000424 48930.007ms [MainThread]         <- RequestState#1.make_request_output => None  [0.008ms]
+000425 48930.023ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.204ms]
+000426 48930.054ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000427 48930.061ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.006ms]
+000428 48930.066ms [MainThread]     <- LLMEngine#1.step => []  [0.524ms]
+000429 48930.082ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000430 48930.095ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000431 48930.101ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.006ms]
+000432 48930.107ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.025ms]
+000433 48930.121ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000434 48930.134ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000435 49002.732ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [72.598ms]
+000436 49002.802ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000437 49002.839ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000438 49002.848ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000439 49002.878ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[219], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000440 49002.899ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:217
+000441 49002.929ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:230
+000442 49002.947ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1f'  [0.018ms]
+000443 49002.956ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1f'  [0.057ms]
+000444 49002.963ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.085ms]
+000445 49002.982ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000446 49002.988ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.006ms]
+000447 49003.015ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[219], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000448 49003.022ms [MainThread]         <- RequestState#2.make_request_output => None  [0.008ms]
+000449 49003.048ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000450 49003.054ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.007ms]
+000451 49003.078ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[15], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000452 49003.096ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:217
+000453 49003.111ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:230
+000454 49003.122ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => '0'  [0.011ms]
+000455 49003.129ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => '0'  [0.033ms]
+000456 49003.135ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.057ms]
+000457 49003.151ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000458 49003.157ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.006ms]
+000459 49003.179ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000460 49003.186ms [MainThread]         <- RequestState#3.make_request_output => None  [0.007ms]
+000461 49003.202ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.400ms]
+000462 49003.234ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000463 49003.241ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.007ms]
+000464 49003.247ms [MainThread]     <- LLMEngine#1.step => []  [73.125ms]
+000465 49003.265ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000466 49003.278ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000467 49003.285ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000468 49003.291ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.026ms]
+000469 49003.305ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000470 49003.318ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000471 49041.683ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [38.365ms]
+000472 49041.742ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000473 49041.867ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000474 49041.876ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.009ms]
+000475 49041.906ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[311], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000476 49041.927ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=311)  @ vllm/v1/engine/detokenizer.py:217
+000477 49041.944ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=311)  @ vllm/v1/engine/detokenizer.py:230
+000478 49041.960ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => ' to'  [0.017ms]
+000479 49041.968ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => ' to'  [0.041ms]
+000480 49041.975ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.069ms]
+000481 49041.994ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000482 49042.000ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.006ms]
+000483 49042.026ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[311], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000484 49042.033ms [MainThread]         <- RequestState#1.make_request_output => None  [0.007ms]
+000485 49042.049ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.306ms]
+000486 49042.082ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000487 49042.088ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.006ms]
+000488 49042.094ms [MainThread]     <- LLMEngine#1.step => []  [38.788ms]
+000489 49042.111ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000490 49042.125ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000491 49042.131ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.006ms]
+000492 49042.137ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.026ms]
+000493 49042.153ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000494 49042.167ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000495 49075.290ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [33.122ms]
+000496 49075.353ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000497 49075.388ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000498 49075.396ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000499 49075.445ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[218], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000500 49075.480ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:217
+000501 49075.498ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:230
+000502 49075.515ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1e'  [0.017ms]
+000503 49075.525ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1e'  [0.045ms]
+000504 49075.531ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.086ms]
+000505 49075.550ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000506 49075.556ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.007ms]
+000507 49075.591ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000508 49075.601ms [MainThread]         <- RequestState#2.make_request_output => None  [0.009ms]
+000509 49075.628ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000510 49075.634ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.006ms]
+000511 49075.658ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[15], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000512 49075.676ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:217
+000513 49075.691ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:230
+000514 49075.703ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => '0'  [0.012ms]
+000515 49075.710ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => '0'  [0.034ms]
+000516 49075.716ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.058ms]
+000517 49075.732ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000518 49075.737ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.005ms]
+000519 49075.760ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000520 49075.767ms [MainThread]         <- RequestState#3.make_request_output => None  [0.007ms]
+000521 49075.783ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.430ms]
+000522 49075.815ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000523 49075.821ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.006ms]
+000524 49075.827ms [MainThread]     <- LLMEngine#1.step => []  [33.673ms]
+000525 49075.844ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000526 49075.858ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000527 49075.865ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000528 49075.870ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.026ms]
+000529 49075.885ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000530 49075.898ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000531 49114.716ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [38.818ms]
+000532 49114.796ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000533 49114.836ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000534 49114.852ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.015ms]
+000535 49114.883ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[6364], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000536 49114.905ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=6364)  @ vllm/v1/engine/detokenizer.py:217
+000537 49114.922ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=6364)  @ vllm/v1/engine/detokenizer.py:230
+000538 49114.940ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => ' English'  [0.018ms]
+000539 49114.948ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => ' English'  [0.043ms]
+000540 49114.955ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.071ms]
+000541 49114.973ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000542 49114.979ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.006ms]
+000543 49115.005ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[6364], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000544 49115.012ms [MainThread]         <- RequestState#1.make_request_output => None  [0.008ms]
+000545 49115.029ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.232ms]
+000546 49115.061ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000547 49115.068ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.006ms]
+000548 49115.074ms [MainThread]     <- LLMEngine#1.step => []  [39.189ms]
+000549 49115.091ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000550 49115.104ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000551 49115.110ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000552 49115.116ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.026ms]
+000553 49115.131ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000554 49115.145ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000555 49140.938ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [25.793ms]
+000556 49141.000ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000557 49141.034ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000558 49141.041ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.007ms]
+000559 49141.069ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[219], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000560 49141.089ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:217
+000561 49141.105ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:230
+000562 49141.121ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1f'  [0.016ms]
+000563 49141.129ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1f'  [0.040ms]
+000564 49141.135ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.066ms]
+000565 49141.152ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000566 49141.158ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.006ms]
+000567 49141.183ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[219], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000568 49141.191ms [MainThread]         <- RequestState#2.make_request_output => None  [0.007ms]
+000569 49141.215ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000570 49141.221ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.006ms]
+000571 49141.244ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[15], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000572 49141.263ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:217
+000573 49141.277ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:230
+000574 49141.289ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => '0'  [0.011ms]
+000575 49141.296ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => '0'  [0.033ms]
+000576 49141.301ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.057ms]
+000577 49141.318ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000578 49141.323ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.006ms]
+000579 49141.346ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000580 49141.353ms [MainThread]         <- RequestState#3.make_request_output => None  [0.007ms]
+000581 49141.368ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.368ms]
+000582 49141.415ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000583 49141.423ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.008ms]
+000584 49141.429ms [MainThread]     <- LLMEngine#1.step => []  [26.298ms]
+000585 49141.447ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000586 49141.474ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000587 49141.483ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.009ms]
+000588 49141.489ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.042ms]
+000589 49141.517ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000590 49141.532ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000591 49225.680ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [84.148ms]
+000592 49225.744ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000593 49225.779ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000594 49225.787ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000595 49225.817ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[271], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000596 49225.846ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=271)  @ vllm/v1/engine/detokenizer.py:217
+000597 49225.863ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=271)  @ vllm/v1/engine/detokenizer.py:230
+000598 49225.879ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => '\n\n'  [0.017ms]
+000599 49225.888ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => '\n\n'  [0.042ms]
+000600 49225.894ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.078ms]
+000601 49225.913ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000602 49225.919ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.006ms]
+000603 49225.945ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[271], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000604 49225.953ms [MainThread]         <- RequestState#1.make_request_output => None  [0.008ms]
+000605 49225.970ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.226ms]
+000606 49226.003ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000607 49226.009ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.007ms]
+000608 49226.015ms [MainThread]     <- LLMEngine#1.step => []  [84.498ms]
+000609 49226.032ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000610 49226.046ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000611 49226.053ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.007ms]
+000612 49226.058ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.026ms]
+000613 49226.073ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000614 49226.086ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000615 49248.657ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [22.571ms]
+000616 49248.718ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000617 49248.752ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000618 49248.760ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000619 49248.788ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[218], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000620 49248.809ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:217
+000621 49248.825ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=218)  @ vllm/v1/engine/detokenizer.py:230
+000622 49248.841ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1e'  [0.016ms]
+000623 49248.849ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1e'  [0.040ms]
+000624 49248.855ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.067ms]
+000625 49248.872ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000626 49248.878ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.006ms]
+000627 49248.903ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000628 49248.911ms [MainThread]         <- RequestState#2.make_request_output => None  [0.007ms]
+000629 49248.935ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000630 49248.941ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.006ms]
+000631 49248.964ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[15], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000632 49248.983ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:217
+000633 49248.998ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:230
+000634 49249.009ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => '0'  [0.012ms]
+000635 49249.016ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => '0'  [0.034ms]
+000636 49249.022ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.058ms]
+000637 49249.039ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000638 49249.045ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.006ms]
+000639 49249.068ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000640 49249.075ms [MainThread]         <- RequestState#3.make_request_output => None  [0.007ms]
+000641 49249.091ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [0.372ms]
+000642 49249.123ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000643 49249.129ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.006ms]
+000644 49249.135ms [MainThread]     <- LLMEngine#1.step => []  [23.062ms]
+000645 49249.152ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000646 49249.165ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000647 49249.171ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.006ms]
+000648 49249.177ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.025ms]
+000649 49249.191ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000650 49249.204ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000651 49301.696ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [52.492ms]
+000652 49301.759ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000653 49301.795ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000654 49301.802ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000655 49301.832ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[785], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000656 49301.853ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=785)  @ vllm/v1/engine/detokenizer.py:217
+000657 49301.868ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=785)  @ vllm/v1/engine/detokenizer.py:230
+000658 49301.891ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => 'The'  [0.023ms]
+000659 49301.900ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => 'The'  [0.047ms]
+000660 49301.907ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.075ms]
+000661 49301.926ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000662 49301.932ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.006ms]
+000663 49301.969ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[785], pooling_output=None, finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000664 49302.318ms [MainThread]           -> RequestState#1._new_completion_output(token_ids=[785], finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None)  @ vllm/v1/engine/output_processor.py:251
+000665 49302.656ms [MainThread]             -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).get_next_output_text(finished=True, delta=False)  @ vllm/v1/engine/detokenizer.py:148
+000666 49302.678ms [MainThread]             <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).get_next_output_text => '��������������������\n\nTranslate this ...'  [0.022ms]
+000667 49302.957ms [MainThread]             -> FastIncrementalDetokenizer#1(IncrementalDetokenizer).output_token_ids()  @ vllm/v1/engine/detokenizer.py:34
+000668 49302.972ms [MainThread]             <- FastIncrementalDetokenizer#1(IncrementalDetokenizer).output_token_ids => [252, 271, 27473, 419, 311, 6364, 271, 785]  [0.015ms]
+000669 49303.034ms [MainThread]           <- RequestState#1._new_completion_output => CompletionOutput(index=0, text='��������������������\n\nTranslate this ...', token_ids=[252, 271, 27473, 419, 311, 6364, 271, 785]...)  [0.717ms]
+000670 49303.387ms [MainThread]           -> RequestState#1._new_request_output(request_id='0', outputs=[CompletionOutput(index=0, text='��������������������\n\nTra...], finished=True, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:216
+000671 49303.694ms [MainThread]           <- RequestState#1._new_request_output => <RequestOutput>  [0.307ms]
+000672 49303.718ms [MainThread]         <- RequestState#1.make_request_output => <RequestOutput>  [1.749ms]
+000673 49304.002ms [MainThread]         -> EngineCoreOutput#1.finished()  @ vllm/v1/engine/__init__.py:121
+000674 49304.017ms [MainThread]         <- EngineCoreOutput#1.finished => True  [0.015ms]
+000675 49304.299ms [MainThread]         -> OutputProcessor#1._update_stats_from_finished(req_state=<RequestState>, finish_reason=<FinishReason.LENGTH: 1>, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:541
+000676 49304.314ms [MainThread]         <- OutputProcessor#1._update_stats_from_finished => None  [0.015ms]
+000677 49304.337ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[<RequestOutput>], reqs_to_abort=[])  [2.577ms]
+000678 49304.392ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000679 49304.416ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.024ms]
+000680 49304.424ms [MainThread]     <- LLMEngine#1.step => [<RequestOutput>]  [55.233ms]
+000681 49304.467ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000682 49304.485ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000683 49304.493ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.008ms]
+000684 49304.500ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.033ms]
+000685 49304.516ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+000686 49304.531ms [MainThread]       -> SyncMPClient#1.get_output()  @ vllm/v1/engine/core_client.py:664
+000687 49311.997ms [MainThread]       <- SyncMPClient#1.get_output => <EngineCoreOutputs>  [7.466ms]
+000688 49312.063ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+000689 49312.098ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000690 49312.106ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.008ms]
+000691 49312.136ms [MainThread]         -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update(new_token_ids=[219], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000692 49312.157ms [MainThread]           -> FastIncrementalDetokenizer#2.decode_next(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:217
+000693 49312.173ms [MainThread]             -> FastIncrementalDetokenizer#2._protected_step(next_token_id=219)  @ vllm/v1/engine/detokenizer.py:230
+000694 49312.190ms [MainThread]             <- FastIncrementalDetokenizer#2._protected_step => '\x1f'  [0.016ms]
+000695 49312.198ms [MainThread]           <- FastIncrementalDetokenizer#2.decode_next => '\x1f'  [0.041ms]
+000696 49312.205ms [MainThread]         <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update => None  [0.069ms]
+000697 49312.224ms [MainThread]         -> LogprobsProcessor#2.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000698 49312.229ms [MainThread]         <- LogprobsProcessor#2.update_from_output => None  [0.006ms]
+000699 49312.259ms [MainThread]         -> RequestState#2.make_request_output(new_token_ids=[219], pooling_output=None, finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000700 49312.287ms [MainThread]           -> RequestState#2._new_completion_output(token_ids=[219], finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None)  @ vllm/v1/engine/output_processor.py:251
+000701 49312.308ms [MainThread]             -> FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).get_next_output_text(finished=True, delta=False)  @ vllm/v1/engine/detokenizer.py:148
+000702 49312.317ms [MainThread]             <- FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).get_next_output_text => '\x1e\x1f\x1e\x1f\x1e\x1f\x1e\x1f'  [0.009ms]
+000703 49312.333ms [MainThread]             -> FastIncrementalDetokenizer#2(IncrementalDetokenizer).output_token_ids()  @ vllm/v1/engine/detokenizer.py:34
+000704 49312.338ms [MainThread]             <- FastIncrementalDetokenizer#2(IncrementalDetokenizer).output_token_ids => [218, 219, 218, 219, 218, 219, 218, 219]  [0.006ms]
+000705 49312.376ms [MainThread]           <- RequestState#2._new_completion_output => CompletionOutput(index=0, text='\x1e\x1f\x1e\x1f\x1e\x1f\x1e\x1f', token_ids=[218, 219, 218, 219, 218, 219, 218, 219]...)  [0.089ms]
+000706 49312.469ms [MainThread]           -> RequestState#2._new_request_output(request_id='1', outputs=[CompletionOutput(index=0, text='\x1e\x1f\x1e\x1f\x1e\x1f\x1...], finished=True, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:216
+000707 49312.500ms [MainThread]           <- RequestState#2._new_request_output => <RequestOutput>  [0.032ms]
+000708 49312.511ms [MainThread]         <- RequestState#2.make_request_output => <RequestOutput>  [0.252ms]
+000709 49312.535ms [MainThread]         -> EngineCoreOutput#2.finished()  @ vllm/v1/engine/__init__.py:121
+000710 49312.542ms [MainThread]         <- EngineCoreOutput#2.finished => True  [0.007ms]
+000711 49312.565ms [MainThread]         -> OutputProcessor#1._update_stats_from_finished(req_state=<RequestState>, finish_reason=<FinishReason.LENGTH: 1>, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:541
+000712 49312.572ms [MainThread]         <- OutputProcessor#1._update_stats_from_finished => None  [0.007ms]
+000713 49312.613ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+000714 49312.620ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.007ms]
+000715 49312.647ms [MainThread]         -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update(new_token_ids=[15], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+000716 49312.667ms [MainThread]           -> FastIncrementalDetokenizer#3.decode_next(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:217
+000717 49312.682ms [MainThread]             -> FastIncrementalDetokenizer#3._protected_step(next_token_id=15)  @ vllm/v1/engine/detokenizer.py:230
+000718 49312.696ms [MainThread]             <- FastIncrementalDetokenizer#3._protected_step => '0'  [0.013ms]
+000719 49312.703ms [MainThread]           <- FastIncrementalDetokenizer#3.decode_next => '0'  [0.036ms]
+000720 49312.709ms [MainThread]         <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update => None  [0.062ms]
+000721 49312.727ms [MainThread]         -> LogprobsProcessor#3.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+000722 49312.734ms [MainThread]         <- LogprobsProcessor#3.update_from_output => None  [0.006ms]
+000723 49312.762ms [MainThread]         -> RequestState#3.make_request_output(new_token_ids=[15], pooling_output=None, finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+000724 49312.788ms [MainThread]           -> RequestState#3._new_completion_output(token_ids=[15], finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None)  @ vllm/v1/engine/output_processor.py:251
+000725 49312.807ms [MainThread]             -> FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).get_next_output_text(finished=True, delta=False)  @ vllm/v1/engine/detokenizer.py:148
+000726 49312.814ms [MainThread]             <- FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).get_next_output_text => ' 1000000'  [0.007ms]
+000727 49312.828ms [MainThread]             -> FastIncrementalDetokenizer#3(IncrementalDetokenizer).output_token_ids()  @ vllm/v1/engine/detokenizer.py:34
+000728 49312.833ms [MainThread]             <- FastIncrementalDetokenizer#3(IncrementalDetokenizer).output_token_ids => [220, 16, 15, 15, 15, 15, 15, 15]  [0.005ms]
+000729 49312.866ms [MainThread]           <- RequestState#3._new_completion_output => CompletionOutput(index=0, text=' 1000000', token_ids=[220, 16, 15, 15, 15, 15, 15, 15]...)  [0.078ms]
+000730 49312.936ms [MainThread]           -> RequestState#3._new_request_output(request_id='2', outputs=[CompletionOutput(index=0, text=' 1000000', token_ids=<list>...], finished=True, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:216
+000731 49312.962ms [MainThread]           <- RequestState#3._new_request_output => <RequestOutput>  [0.026ms]
+000732 49312.971ms [MainThread]         <- RequestState#3.make_request_output => <RequestOutput>  [0.209ms]
+000733 49312.992ms [MainThread]         -> EngineCoreOutput#3.finished()  @ vllm/v1/engine/__init__.py:121
+000734 49312.998ms [MainThread]         <- EngineCoreOutput#3.finished => True  [0.006ms]
+000735 49313.019ms [MainThread]         -> OutputProcessor#1._update_stats_from_finished(req_state=<RequestState>, finish_reason=<FinishReason.LENGTH: 1>, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:541
+000736 49313.026ms [MainThread]         <- OutputProcessor#1._update_stats_from_finished => None  [0.007ms]
+000737 49313.041ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[<RequestOutput>, <Reque...], reqs_to_abort=[])  [0.978ms]
+000738 49313.083ms [MainThread]       -> SyncMPClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:707
+000739 49313.090ms [MainThread]       <- SyncMPClient#1.abort_requests => None  [0.007ms]
+000740 49313.095ms [MainThread]     <- LLMEngine#1.step => [<RequestOutput>, <RequestOutput>]  [8.579ms]
+000741 49313.125ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+000742 49313.155ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+000743 49313.163ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => False  [0.007ms]
+000744 49313.518ms [MainThread]       -> SyncMPClient#1(MPClient).dp_engines_running()  @ vllm/v1/engine/core_client.py:538
+000745 49313.535ms [MainThread]       <- SyncMPClient#1(MPClient).dp_engines_running => False  [0.017ms]
+000746 49313.545ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => False  [0.420ms]
+000747 49313.576ms [MainThread]   <- LLM#1._run_engine => [<RequestOutput>, <RequestOutput>, <RequestOutput>]  [6169.426ms]
+000748 49313.907ms [MainThread]   -> LLMEngine.validate_outputs(outputs=[<RequestOutput>, <RequestOutput>, <RequestOutput>], output_type=<type>)  @ vllm/v1/engine/llm_engine.py:183
+000749 49313.922ms [MainThread]   <- LLMEngine.validate_outputs => [<RequestOutput>, <RequestOutput>, <RequestOutput>]  [0.015ms]
+000750 49313.944ms [MainThread] <- LLM#1.generate => [<RequestOutput>, <RequestOutput>, <RequestOutput>]  [6197.294ms]

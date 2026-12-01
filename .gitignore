@@ -219,3 +219,6 @@ csrc/moe/marlin_moe_wna16/kernel_*
 # Ignore ep_kernels_workspace folder
 ep_kernels_workspace/
 .venv-vllm-0.6.1-cpu/
+
+# Track execution trace logs under p40-v0102-traces/ while keeping *.log ignored elsewhere
+!p40-v0102-traces/**/*.log

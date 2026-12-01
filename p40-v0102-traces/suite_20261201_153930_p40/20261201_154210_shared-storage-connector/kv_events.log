@@ -1,0 +1,25 @@
+# High-level KV Semantic Timeline — case=shared-storage-connector
+
+[+14278.66ms] [seq~000000] [KV-INIT-START] Starting KV Cache spec query, memory profile & allocation
+[+15776.46ms] [seq~000555] [KV-INIT-DONE] num_gpu_blocks=32, num_cpu_blocks=0, groups=1
+[+16349.60ms] [seq~000707] [ALLOC-SLOTS] req=0 comp=0 +new_toks=36 -> new_blocks=([1, 2, 3],) req_table=[[1, 2, 3]] free_left=28
+[+16356.93ms] [seq~000754] [STEP-001] scheduled_toks={'0': 36} total=36 free_blocks=28
+[+16375.66ms] [seq~000865] [SLOT-MAP] toks=36 pos=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35] slots=[16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51]
+[+19123.52ms] [seq~001198] [ALLOC-SLOTS] req=0 comp=36 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2, 3]] free_left=28
+[+19124.27ms] [seq~001225] [STEP-002] scheduled_toks={'0': 1} total=1 free_blocks=28
+[+19126.22ms] [seq~001286] [SLOT-MAP] toks=1 pos=[36] slots=[52]
+[+19289.13ms] [seq~001609] [ALLOC-SLOTS] req=0 comp=37 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2, 3]] free_left=28
+[+19289.85ms] [seq~001636] [STEP-003] scheduled_toks={'0': 1} total=1 free_blocks=28
+[+19291.68ms] [seq~001697] [SLOT-MAP] toks=1 pos=[37] slots=[53]
+[+19349.67ms] [seq~001992] [FINISH-FREE] req=0 free_blocks_now=31 cached_hash_entries=0
+[+19358.58ms] [seq~002176] [SHARED-STORAGE-HIT] req=1 gpu_hit=0 ext_hit_tokens=32 async_load=False
+[+19359.28ms] [seq~002204] [ALLOC-SLOTS] req=1 comp=0 +new_toks=36 -> new_blocks=([4, 5, 6],) req_table=[[4, 5, 6]] free_left=28
+[+19360.60ms] [seq~002245] [STEP-004] scheduled_toks={'1': 4} total=4 free_blocks=28
+[+19364.15ms] [seq~002360] [SLOT-MAP] toks=4 pos=[32, 33, 34, 35] slots=[96, 97, 98, 99]
+[+19431.77ms] [seq~002825] [ALLOC-SLOTS] req=1 comp=36 +new_toks=1 -> new_blocks=([],) req_table=[[4, 5, 6]] free_left=28
+[+19432.42ms] [seq~002852] [STEP-005] scheduled_toks={'1': 1} total=1 free_blocks=28
+[+19434.11ms] [seq~002913] [SLOT-MAP] toks=1 pos=[36] slots=[100]
+[+19487.64ms] [seq~003236] [ALLOC-SLOTS] req=1 comp=37 +new_toks=1 -> new_blocks=([],) req_table=[[4, 5, 6]] free_left=28
+[+19488.28ms] [seq~003263] [STEP-006] scheduled_toks={'1': 1} total=1 free_blocks=28
+[+19489.97ms] [seq~003324] [SLOT-MAP] toks=1 pos=[37] slots=[101]
+[+19542.95ms] [seq~003619] [FINISH-FREE] req=1 free_blocks_now=31 cached_hash_entries=0

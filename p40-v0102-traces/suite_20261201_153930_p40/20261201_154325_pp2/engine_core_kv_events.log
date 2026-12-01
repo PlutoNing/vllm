@@ -1,0 +1,47 @@
+# EngineCoreProc KV Semantic Timeline — case=pp2
+
+[+13482.64ms] [seq~000000] [KV-INIT-START] Starting KV Cache spec query, memory profile & allocation
+[+15433.25ms] [seq~144602] [KV-INIT-DONE] num_gpu_blocks=32, num_cpu_blocks=0, groups=1
+[+25559.71ms] [seq~144804] [ALLOC-SLOTS] req=0 comp=0 +new_toks=20 -> new_blocks=([1, 2],) req_table=[[1, 2]] free_left=29
+[+25564.51ms] [seq~144833] [STEP-001] scheduled_toks={'0': 20} total=20 free_blocks=29
+[+25622.83ms] [seq~148342] [ALLOC-SLOTS] req=1 comp=0 +new_toks=20 -> new_blocks=([3, 4],) req_table=[[3, 4]] free_left=27
+[+25625.88ms] [seq~148417] [ALLOC-SLOTS] req=2 comp=0 +new_toks=20 -> new_blocks=([5, 6],) req_table=[[5, 6]] free_left=25
+[+25654.36ms] [seq~148450] [STEP-002] scheduled_toks={'1': 20, '2': 20} total=40 free_blocks=25
+[+30798.92ms] [seq~250001] [ALLOC-SLOTS] req=0 comp=20 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=25
+[+30806.73ms] [seq~250001] [STEP-003] scheduled_toks={'0': 1} total=1 free_blocks=25
+[+30830.79ms] [seq~250001] [ALLOC-SLOTS] req=1 comp=20 +new_toks=1 -> new_blocks=([],) req_table=[[3, 4]] free_left=25
+[+30833.64ms] [seq~250001] [ALLOC-SLOTS] req=2 comp=20 +new_toks=1 -> new_blocks=([],) req_table=[[5, 6]] free_left=25
+[+30833.76ms] [seq~250001] [STEP-004] scheduled_toks={'1': 1, '2': 1} total=2 free_blocks=25
+[+31168.71ms] [seq~250001] [ALLOC-SLOTS] req=0 comp=21 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=25
+[+31184.61ms] [seq~250001] [STEP-005] scheduled_toks={'0': 1} total=1 free_blocks=25
+[+31228.71ms] [seq~250001] [ALLOC-SLOTS] req=1 comp=21 +new_toks=1 -> new_blocks=([],) req_table=[[3, 4]] free_left=25
+[+31236.68ms] [seq~250001] [ALLOC-SLOTS] req=2 comp=21 +new_toks=1 -> new_blocks=([],) req_table=[[5, 6]] free_left=25
+[+31236.83ms] [seq~250001] [STEP-006] scheduled_toks={'1': 1, '2': 1} total=2 free_blocks=25
+[+31252.70ms] [seq~250001] [ALLOC-SLOTS] req=0 comp=22 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=25
+[+31252.82ms] [seq~250001] [STEP-007] scheduled_toks={'0': 1} total=1 free_blocks=25
+[+31311.74ms] [seq~250001] [ALLOC-SLOTS] req=1 comp=22 +new_toks=1 -> new_blocks=([],) req_table=[[3, 4]] free_left=25
+[+31335.94ms] [seq~250001] [ALLOC-SLOTS] req=2 comp=22 +new_toks=1 -> new_blocks=([],) req_table=[[5, 6]] free_left=25
+[+31336.10ms] [seq~250001] [STEP-008] scheduled_toks={'1': 1, '2': 1} total=2 free_blocks=25
+[+31336.44ms] [seq~250001] [ALLOC-SLOTS] req=0 comp=23 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=25
+[+31336.58ms] [seq~250001] [STEP-009] scheduled_toks={'0': 1} total=1 free_blocks=25
+[+31407.75ms] [seq~250001] [ALLOC-SLOTS] req=1 comp=23 +new_toks=1 -> new_blocks=([],) req_table=[[3, 4]] free_left=25
+[+31409.66ms] [seq~250001] [ALLOC-SLOTS] req=2 comp=23 +new_toks=1 -> new_blocks=([],) req_table=[[5, 6]] free_left=25
+[+31409.79ms] [seq~250001] [STEP-010] scheduled_toks={'1': 1, '2': 1} total=2 free_blocks=25
+[+31447.70ms] [seq~250001] [ALLOC-SLOTS] req=0 comp=24 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=25
+[+31448.69ms] [seq~250001] [STEP-011] scheduled_toks={'0': 1} total=1 free_blocks=25
+[+31481.67ms] [seq~250001] [ALLOC-SLOTS] req=1 comp=24 +new_toks=1 -> new_blocks=([],) req_table=[[3, 4]] free_left=25
+[+31481.78ms] [seq~250001] [ALLOC-SLOTS] req=2 comp=24 +new_toks=1 -> new_blocks=([],) req_table=[[5, 6]] free_left=25
+[+31481.88ms] [seq~250001] [STEP-012] scheduled_toks={'1': 1, '2': 1} total=2 free_blocks=25
+[+31516.70ms] [seq~250001] [ALLOC-SLOTS] req=0 comp=25 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=25
+[+31520.66ms] [seq~250001] [STEP-013] scheduled_toks={'0': 1} total=1 free_blocks=25
+[+31547.72ms] [seq~250001] [ALLOC-SLOTS] req=1 comp=25 +new_toks=1 -> new_blocks=([],) req_table=[[3, 4]] free_left=25
+[+31547.95ms] [seq~250001] [ALLOC-SLOTS] req=2 comp=25 +new_toks=1 -> new_blocks=([],) req_table=[[5, 6]] free_left=25
+[+31548.06ms] [seq~250001] [STEP-014] scheduled_toks={'1': 1, '2': 1} total=2 free_blocks=25
+[+31584.70ms] [seq~250001] [ALLOC-SLOTS] req=0 comp=26 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=25
+[+31618.59ms] [seq~250001] [STEP-015] scheduled_toks={'0': 1} total=1 free_blocks=25
+[+31618.96ms] [seq~250001] [ALLOC-SLOTS] req=1 comp=26 +new_toks=1 -> new_blocks=([],) req_table=[[3, 4]] free_left=25
+[+31619.05ms] [seq~250001] [ALLOC-SLOTS] req=2 comp=26 +new_toks=1 -> new_blocks=([],) req_table=[[5, 6]] free_left=25
+[+31619.17ms] [seq~250001] [STEP-016] scheduled_toks={'1': 1, '2': 1} total=2 free_blocks=25
+[+31694.63ms] [seq~250001] [FINISH-FREE] req=0 free_blocks_now=27 cached_hash_entries=3
+[+31718.35ms] [seq~250001] [FINISH-FREE] req=1 free_blocks_now=29 cached_hash_entries=3
+[+31718.45ms] [seq~250001] [FINISH-FREE] req=2 free_blocks_now=31 cached_hash_entries=3

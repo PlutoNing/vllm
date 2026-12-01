@@ -98,6 +98,10 @@ NOISY_FUNC_NAMES: frozenset[str] = frozenset(
         "__torch_function__",
         "init_logger",
         "_maybe_add_hidden_state",
+        # 过滤多进程共享内存环形队列等待 GPU 返回时的忙等自旋噪音
+        "get_metadata",
+        "spin",
+        "sched_yield",
     }
 )
 

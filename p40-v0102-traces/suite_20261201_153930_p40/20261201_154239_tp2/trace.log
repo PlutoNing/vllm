@@ -1,0 +1,908 @@
+================================================================================================
+# vLLM P40 Execution Trace (vllm=0.10.2+pascal, dist_ver=0.10.2+pascal.cu126)
+# Installed Package : /data/paul/work/p40-ai/envs/vllm-0102/lib/python3.12/site-packages/vllm
+# PyTorch           : 2.8.0+cu126 (CUDA=12.6)
+# GPU               : Tesla P40 (CUDA_VISIBLE_DEVICES=0,1)
+# Attention Backend : TRITON_ATTN_VLLM_V1
+# Case              : tp2 | EngineMP=0
+# Scope             : kv_focus | Phase: kv_init+generate | CollapseLayers: True
+# LLM Kwargs        : {'model': '/data/paul/work/p40-ai/models/Qwen2.5-0.5B-Instruct', 'dtype': 'half', 'enforce_eager': True, 'block_size': 16, 'max_model_len': 256, 'max_num_seqs': 4, 'max_num_batched_tokens': 256, 'gpu_memory_utilization': 0.5, 'num_gpu_blocks_override': 32, 'enable_prefix_caching': True, 'tensor_parallel_size': 2, 'distributed_executor_backend': 'mp', 'disable_custom_all_reduce': True}
+================================================================================================
+
+
+==================== [+23145.43ms] PHASE 1: EngineCore._initialize_kv_caches ====================
+000001 23146.322ms [MainThread] -> EngineCore#1._initialize_kv_caches(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/engine/core.py:162
+000002 23146.701ms [MainThread]   -> MultiprocExecutor#1(Executor).get_kv_cache_specs()  @ vllm/v1/executor/abstract.py:86
+000003 23147.054ms [MainThread]     -> MultiprocExecutor#1.collective_rpc(method='get_kv_cache_spec', timeout=None, args=(), kwargs=None, non_block=False, ...)  @ vllm/v1/executor/multiproc_executor.py:207
+000004 23147.427ms [MainThread]       -> MessageQueue#1.enqueue(obj=('get_kv_cache_spec', (), {}, None), timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:486
+000005 23148.105ms [MainThread]         -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:372
+000008 23148.973ms [MainThread]           -> ShmRingBuffer#1.get_data(current_idx=0)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+000009 23149.001ms [MainThread]           <- ShmRingBuffer#1.get_data => <memoryview>  [0.027ms]
+000010 23149.020ms [MainThread]         <- MessageQueue#1.acquire_write => <memoryview>  [0.915ms]
+000011 23149.086ms [MainThread]         -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:414
+000012 23149.114ms [MainThread]           -> ShmRingBuffer#1.get_data(current_idx=0)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+000013 23149.123ms [MainThread]           <- ShmRingBuffer#1.get_data => None  [0.009ms]
+000016 23149.171ms [MainThread]         <- MessageQueue#1.acquire_write => None  [0.085ms]
+000017 23149.180ms [MainThread]       <- MessageQueue#1.enqueue => None  [1.754ms]
+000018 23149.722ms [MainThread]       -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+000019 23150.041ms [MainThread]         -> MessageQueue#2.dequeue(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+000020 23150.400ms [MainThread]           -> MessageQueue#2.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+000071 23152.047ms [MainThread]             -> ShmRingBuffer#2.get_data(current_idx=0)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+000072 23152.058ms [MainThread]             <- ShmRingBuffer#2.get_data => <memoryview>  [0.012ms]
+000073 23152.068ms [MainThread]           <- MessageQueue#2.acquire_read => <memoryview>  [1.668ms]
+000074 23152.436ms [MainThread]           -> MessageQueue#2.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:475
+000075 23152.467ms [MainThread]             -> ShmRingBuffer#2.get_data(current_idx=0)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+000076 23152.477ms [MainThread]             <- ShmRingBuffer#2.get_data => None  [0.010ms]
+000077 23152.997ms [MainThread]             -> SpinTimer#1.record_activity()  @ vllm/distributed/device_communicators/shm_broadcast.py:33
+000078 23153.015ms [MainThread]             <- SpinTimer#1.record_activity => None  [0.018ms]
+000081 23153.068ms [MainThread]           <- MessageQueue#2.acquire_read => None  [0.632ms]
+000082 23153.078ms [MainThread]         <- MessageQueue#2.dequeue => (ResponseStatus.SUCCESS, {'model.layers.0.self_attn.attn':...})  [3.037ms]
+000083 23153.128ms [MainThread]       <- vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response => {'model.layers.0.self_attn.attn': FullAttentionSpec(block_size=16, num_kv_heads=1...}  [3.407ms]
+000084 23153.217ms [MainThread]       -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=1, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+000085 23153.257ms [MainThread]         -> MessageQueue#3.dequeue(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+000086 23153.304ms [MainThread]           -> MessageQueue#3.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+000089 23153.410ms [MainThread]             -> ShmRingBuffer#3.get_data(current_idx=0)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+000090 23153.424ms [MainThread]             <- ShmRingBuffer#3.get_data => <memoryview>  [0.014ms]
+000091 23153.435ms [MainThread]           <- MessageQueue#3.acquire_read => <memoryview>  [0.131ms]
+000092 23153.545ms [MainThread]           -> MessageQueue#3.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:475
+000093 23153.570ms [MainThread]             -> ShmRingBuffer#3.get_data(current_idx=0)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+000094 23153.578ms [MainThread]             <- ShmRingBuffer#3.get_data => None  [0.008ms]
+000095 23153.601ms [MainThread]             -> SpinTimer#2.record_activity()  @ vllm/distributed/device_communicators/shm_broadcast.py:33
+000096 23153.608ms [MainThread]             <- SpinTimer#2.record_activity => None  [0.006ms]
+000099 23153.642ms [MainThread]           <- MessageQueue#3.acquire_read => None  [0.096ms]
+000100 23153.650ms [MainThread]         <- MessageQueue#3.dequeue => (ResponseStatus.SUCCESS, {'model.layers.0.self_attn.attn':...})  [0.393ms]
+000101 23153.686ms [MainThread]       <- vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response => {'model.layers.0.self_attn.attn': FullAttentionSpec(block_size=16, num_kv_heads=1...}  [0.469ms]
+000102 23153.733ms [MainThread]     <- MultiprocExecutor#1.collective_rpc => [{'model.layers.0.self_attn.attn':...}, {'model.layers.0.self_attn.attn':...}]  [6.679ms]
+000103 23153.769ms [MainThread]   <- MultiprocExecutor#1(Executor).get_kv_cache_specs => [{'model.layers.0.self_attn.attn':...}, {'model.layers.0.self_attn.attn':...}]  [7.067ms]
+000104 23154.165ms [MainThread]   -> MultiprocExecutor#1(Executor).determine_available_memory()  @ vllm/v1/executor/abstract.py:83
+000105 28164.255ms [MainThread]   <- MultiprocExecutor#1(Executor).determine_available_memory => [12175451136, 12175451136]  [5010.090ms] (skipped 2491624 internal warmup sub-calls)
+000106 28164.917ms [MainThread]   -> vllm.v1.core.kv_cache_utils::get_kv_cache_config(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136)  @ vllm/v1/core/kv_cache_utils.py:1094
+000107 28165.366ms [MainThread]     -> vllm.v1.core.kv_cache_utils::check_enough_kv_cache_memory(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136)  @ vllm/v1/core/kv_cache_utils.py:670
+000108 28165.754ms [MainThread]       -> vllm.v1.core.kv_cache_utils::max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<dict_values>)  @ vllm/v1/core/kv_cache_utils.py:616
+000109 28166.136ms [MainThread]         -> FullAttentionSpec#1.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000110 28166.657ms [MainThread]           -> FullAttentionSpec#1(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000111 28167.080ms [MainThread]           <- FullAttentionSpec#1(AttentionSpec).page_size_bytes => 4096  [0.423ms]
+000112 28167.097ms [MainThread]         <- FullAttentionSpec#1.max_memory_usage_bytes => 65536  [0.961ms]
+000113 28167.199ms [MainThread]         -> FullAttentionSpec#2.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000114 28167.269ms [MainThread]           -> FullAttentionSpec#2(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000115 28167.311ms [MainThread]           <- FullAttentionSpec#2(AttentionSpec).page_size_bytes => 4096  [0.041ms]
+000116 28167.321ms [MainThread]         <- FullAttentionSpec#2.max_memory_usage_bytes => 65536  [0.122ms]
+000117 28167.404ms [MainThread]         -> FullAttentionSpec#3.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000118 28167.429ms [MainThread]           -> FullAttentionSpec#3(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000119 28167.458ms [MainThread]           <- FullAttentionSpec#3(AttentionSpec).page_size_bytes => 4096  [0.029ms]
+000120 28167.466ms [MainThread]         <- FullAttentionSpec#3.max_memory_usage_bytes => 65536  [0.062ms]
+000121 28167.544ms [MainThread]         -> FullAttentionSpec#4.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000122 28167.567ms [MainThread]           -> FullAttentionSpec#4(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000123 28167.593ms [MainThread]           <- FullAttentionSpec#4(AttentionSpec).page_size_bytes => 4096  [0.026ms]
+000124 28167.601ms [MainThread]         <- FullAttentionSpec#4.max_memory_usage_bytes => 65536  [0.057ms]
+000125 28167.677ms [MainThread]         -> FullAttentionSpec#5.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000126 28167.698ms [MainThread]           -> FullAttentionSpec#5(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000127 28167.733ms [MainThread]           <- FullAttentionSpec#5(AttentionSpec).page_size_bytes => 4096  [0.035ms]
+000128 28167.741ms [MainThread]         <- FullAttentionSpec#5.max_memory_usage_bytes => 65536  [0.064ms]
+000129 28167.823ms [MainThread]         -> FullAttentionSpec#6.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000130 28167.845ms [MainThread]           -> FullAttentionSpec#6(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000131 28167.872ms [MainThread]           <- FullAttentionSpec#6(AttentionSpec).page_size_bytes => 4096  [0.027ms]
+000132 28167.880ms [MainThread]         <- FullAttentionSpec#6.max_memory_usage_bytes => 65536  [0.056ms]
+000133 28167.953ms [MainThread]         -> FullAttentionSpec#7.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000134 28167.989ms [MainThread]           -> FullAttentionSpec#7(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000135 28168.018ms [MainThread]           <- FullAttentionSpec#7(AttentionSpec).page_size_bytes => 4096  [0.029ms]
+000136 28168.025ms [MainThread]         <- FullAttentionSpec#7.max_memory_usage_bytes => 65536  [0.072ms]
+000137 28168.099ms [MainThread]         -> FullAttentionSpec#8.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000138 28168.120ms [MainThread]           -> FullAttentionSpec#8(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000139 28168.146ms [MainThread]           <- FullAttentionSpec#8(AttentionSpec).page_size_bytes => 4096  [0.026ms]
+000140 28168.154ms [MainThread]         <- FullAttentionSpec#8.max_memory_usage_bytes => 65536  [0.054ms]
+000141 28168.228ms [MainThread]         -> FullAttentionSpec#9.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000142 28168.262ms [MainThread]           -> FullAttentionSpec#9(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000143 28168.289ms [MainThread]           <- FullAttentionSpec#9(AttentionSpec).page_size_bytes => 4096  [0.028ms]
+000144 28168.297ms [MainThread]         <- FullAttentionSpec#9.max_memory_usage_bytes => 65536  [0.069ms]
+000145 28168.374ms [MainThread]         -> FullAttentionSpec#10.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000146 28168.396ms [MainThread]           -> FullAttentionSpec#10(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000147 28168.421ms [MainThread]           <- FullAttentionSpec#10(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000148 28168.429ms [MainThread]         <- FullAttentionSpec#10.max_memory_usage_bytes => 65536  [0.055ms]
+000149 28168.502ms [MainThread]         -> FullAttentionSpec#11.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000150 28168.523ms [MainThread]           -> FullAttentionSpec#11(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000151 28168.547ms [MainThread]           <- FullAttentionSpec#11(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000152 28168.555ms [MainThread]         <- FullAttentionSpec#11.max_memory_usage_bytes => 65536  [0.052ms]
+000153 28168.631ms [MainThread]         -> FullAttentionSpec#12.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000154 28168.659ms [MainThread]           -> FullAttentionSpec#12(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000155 28168.694ms [MainThread]           <- FullAttentionSpec#12(AttentionSpec).page_size_bytes => 4096  [0.035ms]
+000156 28168.702ms [MainThread]         <- FullAttentionSpec#12.max_memory_usage_bytes => 65536  [0.072ms]
+000157 28168.777ms [MainThread]         -> FullAttentionSpec#13.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000158 28168.798ms [MainThread]           -> FullAttentionSpec#13(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000159 28168.822ms [MainThread]           <- FullAttentionSpec#13(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000160 28168.830ms [MainThread]         <- FullAttentionSpec#13.max_memory_usage_bytes => 65536  [0.053ms]
+000161 28168.902ms [MainThread]         -> FullAttentionSpec#14.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000162 28168.923ms [MainThread]           -> FullAttentionSpec#14(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000163 28168.946ms [MainThread]           <- FullAttentionSpec#14(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000164 28168.954ms [MainThread]         <- FullAttentionSpec#14.max_memory_usage_bytes => 65536  [0.052ms]
+000165 28169.053ms [MainThread]         -> FullAttentionSpec#15.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000166 28169.076ms [MainThread]           -> FullAttentionSpec#15(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000167 28169.104ms [MainThread]           <- FullAttentionSpec#15(AttentionSpec).page_size_bytes => 4096  [0.028ms]
+000168 28169.112ms [MainThread]         <- FullAttentionSpec#15.max_memory_usage_bytes => 65536  [0.059ms]
+000169 28169.185ms [MainThread]         -> FullAttentionSpec#16.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000170 28169.206ms [MainThread]           -> FullAttentionSpec#16(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000171 28169.240ms [MainThread]           <- FullAttentionSpec#16(AttentionSpec).page_size_bytes => 4096  [0.033ms]
+000172 28169.248ms [MainThread]         <- FullAttentionSpec#16.max_memory_usage_bytes => 65536  [0.063ms]
+000173 28169.329ms [MainThread]         -> FullAttentionSpec#17.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000174 28169.352ms [MainThread]           -> FullAttentionSpec#17(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000175 28169.379ms [MainThread]           <- FullAttentionSpec#17(AttentionSpec).page_size_bytes => 4096  [0.027ms]
+000176 28169.387ms [MainThread]         <- FullAttentionSpec#17.max_memory_usage_bytes => 65536  [0.057ms]
+000177 28169.460ms [MainThread]         -> FullAttentionSpec#18.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000178 28169.481ms [MainThread]           -> FullAttentionSpec#18(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000179 28169.505ms [MainThread]           <- FullAttentionSpec#18(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000180 28169.513ms [MainThread]         <- FullAttentionSpec#18.max_memory_usage_bytes => 65536  [0.053ms]
+000181 28169.585ms [MainThread]         -> FullAttentionSpec#19.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000182 28169.605ms [MainThread]           -> FullAttentionSpec#19(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000183 28169.629ms [MainThread]           <- FullAttentionSpec#19(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000184 28169.636ms [MainThread]         <- FullAttentionSpec#19.max_memory_usage_bytes => 65536  [0.051ms]
+000185 28169.706ms [MainThread]         -> FullAttentionSpec#20.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000186 28169.726ms [MainThread]           -> FullAttentionSpec#20(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000187 28169.749ms [MainThread]           <- FullAttentionSpec#20(AttentionSpec).page_size_bytes => 4096  [0.023ms]
+000188 28169.756ms [MainThread]         <- FullAttentionSpec#20.max_memory_usage_bytes => 65536  [0.050ms]
+000189 28169.827ms [MainThread]         -> FullAttentionSpec#21.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000190 28169.848ms [MainThread]           -> FullAttentionSpec#21(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000191 28169.870ms [MainThread]           <- FullAttentionSpec#21(AttentionSpec).page_size_bytes => 4096  [0.023ms]
+000192 28169.878ms [MainThread]         <- FullAttentionSpec#21.max_memory_usage_bytes => 65536  [0.051ms]
+000193 28169.948ms [MainThread]         -> FullAttentionSpec#22.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000194 28169.981ms [MainThread]           -> FullAttentionSpec#22(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000195 28170.009ms [MainThread]           <- FullAttentionSpec#22(AttentionSpec).page_size_bytes => 4096  [0.028ms]
+000196 28170.024ms [MainThread]         <- FullAttentionSpec#22.max_memory_usage_bytes => 65536  [0.076ms]
+000197 28170.098ms [MainThread]         -> FullAttentionSpec#23.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000198 28170.118ms [MainThread]           -> FullAttentionSpec#23(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000199 28170.143ms [MainThread]           <- FullAttentionSpec#23(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000200 28170.151ms [MainThread]         <- FullAttentionSpec#23.max_memory_usage_bytes => 65536  [0.053ms]
+000201 28170.223ms [MainThread]         -> FullAttentionSpec#24.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000202 28170.256ms [MainThread]           -> FullAttentionSpec#24(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000203 28170.286ms [MainThread]           <- FullAttentionSpec#24(AttentionSpec).page_size_bytes => 4096  [0.030ms]
+000204 28170.294ms [MainThread]         <- FullAttentionSpec#24.max_memory_usage_bytes => 65536  [0.071ms]
+000205 28170.305ms [MainThread]       <- vllm.v1.core.kv_cache_utils::max_memory_usage_bytes => 1572864  [4.551ms]
+000206 28170.312ms [MainThread]     <- vllm.v1.core.kv_cache_utils::check_enough_kv_cache_memory => None  [4.946ms]
+000207 28170.688ms [MainThread]     -> vllm.v1.core.kv_cache_utils::is_kv_cache_type_attention_free(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...})  @ vllm/v1/core/kv_cache_utils.py:888
+000208 28170.704ms [MainThread]     <- vllm.v1.core.kv_cache_utils::is_kv_cache_type_attention_free => False  [0.016ms]
+000209 28171.051ms [MainThread]     -> vllm.v1.core.kv_cache_utils::is_kv_cache_type_uniform(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...})  @ vllm/v1/core/kv_cache_utils.py:747
+000210 28171.410ms [MainThread]       -> FullAttentionSpec.merge(specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...])  @ vllm/v1/kv_cache_interface.py:108
+000211 28171.789ms [MainThread]         -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000212 28171.807ms [MainThread]         <- FullAttentionSpec.merge_window_sizes => None  [0.018ms]
+000213 28171.829ms [MainThread]         -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000214 28171.839ms [MainThread]         <- FullAttentionSpec.merge_window_sizes => None  [0.009ms]
+000215 28172.725ms [MainThread]       <- FullAttentionSpec.merge => FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)  [1.315ms]
+000216 28172.761ms [MainThread]     <- vllm.v1.core.kv_cache_utils::is_kv_cache_type_uniform => True  [1.710ms]
+000217 28173.192ms [MainThread]     -> vllm.v1.core.kv_cache_utils::_get_kv_cache_config_uniform_type(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136)  @ vllm/v1/core/kv_cache_utils.py:818
+000218 28173.544ms [MainThread]       -> vllm.v1.core.kv_cache_utils::get_uniform_page_size(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...})  @ vllm/v1/core/kv_cache_utils.py:809
+000219 28173.582ms [MainThread]         -> FullAttentionSpec#1(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000220 28173.630ms [MainThread]         <- FullAttentionSpec#1(AttentionSpec).page_size_bytes => 4096  [0.048ms]
+000221 28173.661ms [MainThread]         -> FullAttentionSpec#2(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000222 28173.687ms [MainThread]         <- FullAttentionSpec#2(AttentionSpec).page_size_bytes => 4096  [0.026ms]
+000223 28173.709ms [MainThread]         -> FullAttentionSpec#3(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000224 28173.730ms [MainThread]         <- FullAttentionSpec#3(AttentionSpec).page_size_bytes => 4096  [0.022ms]
+000225 28173.750ms [MainThread]         -> FullAttentionSpec#4(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000226 28173.770ms [MainThread]         <- FullAttentionSpec#4(AttentionSpec).page_size_bytes => 4096  [0.020ms]
+000227 28173.790ms [MainThread]         -> FullAttentionSpec#5(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000228 28173.809ms [MainThread]         <- FullAttentionSpec#5(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000229 28173.827ms [MainThread]         -> FullAttentionSpec#6(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000230 28173.845ms [MainThread]         <- FullAttentionSpec#6(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000231 28173.861ms [MainThread]         -> FullAttentionSpec#7(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000232 28173.879ms [MainThread]         <- FullAttentionSpec#7(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000233 28173.896ms [MainThread]         -> FullAttentionSpec#8(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000234 28173.914ms [MainThread]         <- FullAttentionSpec#8(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000235 28173.930ms [MainThread]         -> FullAttentionSpec#9(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000236 28173.948ms [MainThread]         <- FullAttentionSpec#9(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000237 28173.985ms [MainThread]         -> FullAttentionSpec#10(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000238 28174.010ms [MainThread]         <- FullAttentionSpec#10(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000239 28174.029ms [MainThread]         -> FullAttentionSpec#11(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000240 28174.047ms [MainThread]         <- FullAttentionSpec#11(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000241 28174.064ms [MainThread]         -> FullAttentionSpec#12(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000242 28174.082ms [MainThread]         <- FullAttentionSpec#12(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000243 28174.099ms [MainThread]         -> FullAttentionSpec#13(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000244 28174.116ms [MainThread]         <- FullAttentionSpec#13(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000245 28174.132ms [MainThread]         -> FullAttentionSpec#14(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000246 28174.149ms [MainThread]         <- FullAttentionSpec#14(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000247 28174.166ms [MainThread]         -> FullAttentionSpec#15(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000248 28174.184ms [MainThread]         <- FullAttentionSpec#15(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000249 28174.203ms [MainThread]         -> FullAttentionSpec#16(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000250 28174.220ms [MainThread]         <- FullAttentionSpec#16(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000251 28174.249ms [MainThread]         -> FullAttentionSpec#17(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000252 28174.283ms [MainThread]         <- FullAttentionSpec#17(AttentionSpec).page_size_bytes => 4096  [0.034ms]
+000253 28174.302ms [MainThread]         -> FullAttentionSpec#18(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000254 28174.321ms [MainThread]         <- FullAttentionSpec#18(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000255 28174.338ms [MainThread]         -> FullAttentionSpec#19(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000256 28174.355ms [MainThread]         <- FullAttentionSpec#19(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000257 28174.372ms [MainThread]         -> FullAttentionSpec#20(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000258 28174.390ms [MainThread]         <- FullAttentionSpec#20(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000259 28174.407ms [MainThread]         -> FullAttentionSpec#21(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000260 28174.426ms [MainThread]         <- FullAttentionSpec#21(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000261 28174.444ms [MainThread]         -> FullAttentionSpec#22(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000262 28174.462ms [MainThread]         <- FullAttentionSpec#22(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000263 28174.479ms [MainThread]         -> FullAttentionSpec#23(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000264 28174.497ms [MainThread]         <- FullAttentionSpec#23(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000265 28174.514ms [MainThread]         -> FullAttentionSpec#24(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000266 28174.531ms [MainThread]         <- FullAttentionSpec#24(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000267 28174.546ms [MainThread]       <- vllm.v1.core.kv_cache_utils::get_uniform_page_size => 4096  [1.002ms]
+000268 28174.933ms [MainThread]       -> vllm.v1.core.kv_cache_utils::get_num_blocks(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), num_layers=24, available_memory=12175451136, page_size=4096)  @ vllm/v1/core/kv_cache_utils.py:786
+000269 28181.176ms [MainThread]       <- vllm.v1.core.kv_cache_utils::get_num_blocks => 32  [6.243ms]
+000270 28181.638ms [MainThread]       -> vllm.v1.core.kv_cache_utils::create_kv_cache_group_specs(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, grouped_layer_names=[['model.layers.0.self_attn.attn'...]])  @ vllm/v1/core/kv_cache_utils.py:718
+000271 28181.715ms [MainThread]         -> FullAttentionSpec.merge(specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...])  @ vllm/v1/kv_cache_interface.py:108
+000272 28181.834ms [MainThread]           -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000273 28181.844ms [MainThread]           <- FullAttentionSpec.merge_window_sizes => None  [0.010ms]
+000274 28181.862ms [MainThread]           -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000275 28181.869ms [MainThread]           <- FullAttentionSpec.merge_window_sizes => None  [0.007ms]
+000276 28182.568ms [MainThread]         <- FullAttentionSpec.merge => FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)  [0.853ms]
+000277 28182.606ms [MainThread]       <- vllm.v1.core.kv_cache_utils::create_kv_cache_group_specs => [KVCacheGroupSpec(layer_names=<list>, kv_cache_spec=<FullAttentionSpec>)]  [0.968ms]
+000278 28183.368ms [MainThread]       -> vllm.v1.core.kv_cache_utils::get_max_concurrency_for_kv_cache_config(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_config=KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>]))  @ vllm/v1/core/kv_cache_utils.py:768
+000279 28183.474ms [MainThread]         -> vllm.v1.core.kv_cache_utils::max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<generator>)  @ vllm/v1/core/kv_cache_utils.py:616
+000280 28183.562ms [MainThread]           -> FullAttentionSpec#25.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000281 28183.590ms [MainThread]             -> FullAttentionSpec#25(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000282 28183.639ms [MainThread]             <- FullAttentionSpec#25(AttentionSpec).page_size_bytes => 4096  [0.048ms]
+000283 28183.650ms [MainThread]           <- FullAttentionSpec#25.max_memory_usage_bytes => 65536  [0.088ms]
+000284 28183.667ms [MainThread]         <- vllm.v1.core.kv_cache_utils::max_memory_usage_bytes => 65536  [0.193ms]
+000285 28183.686ms [MainThread]         -> FullAttentionSpec#25(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000286 28183.712ms [MainThread]         <- FullAttentionSpec#25(AttentionSpec).page_size_bytes => 4096  [0.026ms]
+000287 28183.725ms [MainThread]       <- vllm.v1.core.kv_cache_utils::get_max_concurrency_for_kv_cache_config => 2  [0.357ms]
+000288 28184.010ms [MainThread]     <- vllm.v1.core.kv_cache_utils::_get_kv_cache_config_uniform_type => KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])  [10.818ms]
+000289 28184.064ms [MainThread]   <- vllm.v1.core.kv_cache_utils::get_kv_cache_config => KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])  [19.147ms]
+000290 28184.218ms [MainThread]   -> vllm.v1.core.kv_cache_utils::get_kv_cache_config(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136)  @ vllm/v1/core/kv_cache_utils.py:1094
+000291 28184.337ms [MainThread]     -> vllm.v1.core.kv_cache_utils::check_enough_kv_cache_memory(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136)  @ vllm/v1/core/kv_cache_utils.py:670
+000292 28184.413ms [MainThread]       -> vllm.v1.core.kv_cache_utils::max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<dict_values>)  @ vllm/v1/core/kv_cache_utils.py:616
+000293 28184.498ms [MainThread]         -> FullAttentionSpec#26.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000294 28184.524ms [MainThread]           -> FullAttentionSpec#26(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000295 28184.568ms [MainThread]           <- FullAttentionSpec#26(AttentionSpec).page_size_bytes => 4096  [0.044ms]
+000296 28184.579ms [MainThread]         <- FullAttentionSpec#26.max_memory_usage_bytes => 65536  [0.081ms]
+000297 28184.655ms [MainThread]         -> FullAttentionSpec#27.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000298 28184.678ms [MainThread]           -> FullAttentionSpec#27(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000299 28184.706ms [MainThread]           <- FullAttentionSpec#27(AttentionSpec).page_size_bytes => 4096  [0.028ms]
+000300 28184.714ms [MainThread]         <- FullAttentionSpec#27.max_memory_usage_bytes => 65536  [0.060ms]
+000301 28184.788ms [MainThread]         -> FullAttentionSpec#28.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000302 28184.809ms [MainThread]           -> FullAttentionSpec#28(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000303 28184.835ms [MainThread]           <- FullAttentionSpec#28(AttentionSpec).page_size_bytes => 4096  [0.026ms]
+000304 28184.843ms [MainThread]         <- FullAttentionSpec#28.max_memory_usage_bytes => 65536  [0.055ms]
+000305 28184.915ms [MainThread]         -> FullAttentionSpec#29.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000306 28184.936ms [MainThread]           -> FullAttentionSpec#29(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000307 28184.978ms [MainThread]           <- FullAttentionSpec#29(AttentionSpec).page_size_bytes => 4096  [0.042ms]
+000308 28184.987ms [MainThread]         <- FullAttentionSpec#29.max_memory_usage_bytes => 65536  [0.072ms]
+000309 28185.062ms [MainThread]         -> FullAttentionSpec#30.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000310 28185.084ms [MainThread]           -> FullAttentionSpec#30(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000311 28185.112ms [MainThread]           <- FullAttentionSpec#30(AttentionSpec).page_size_bytes => 4096  [0.028ms]
+000312 28185.119ms [MainThread]         <- FullAttentionSpec#30.max_memory_usage_bytes => 65536  [0.057ms]
+000313 28185.199ms [MainThread]         -> FullAttentionSpec#31.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000314 28185.222ms [MainThread]           -> FullAttentionSpec#31(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000315 28185.261ms [MainThread]           <- FullAttentionSpec#31(AttentionSpec).page_size_bytes => 4096  [0.039ms]
+000316 28185.270ms [MainThread]         <- FullAttentionSpec#31.max_memory_usage_bytes => 65536  [0.071ms]
+000317 28185.350ms [MainThread]         -> FullAttentionSpec#32.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000318 28185.373ms [MainThread]           -> FullAttentionSpec#32(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000319 28185.400ms [MainThread]           <- FullAttentionSpec#32(AttentionSpec).page_size_bytes => 4096  [0.027ms]
+000320 28185.408ms [MainThread]         <- FullAttentionSpec#32.max_memory_usage_bytes => 65536  [0.057ms]
+000321 28185.483ms [MainThread]         -> FullAttentionSpec#33.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000322 28185.504ms [MainThread]           -> FullAttentionSpec#33(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000323 28185.529ms [MainThread]           <- FullAttentionSpec#33(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000324 28185.542ms [MainThread]         <- FullAttentionSpec#33.max_memory_usage_bytes => 65536  [0.059ms]
+000325 28185.614ms [MainThread]         -> FullAttentionSpec#34.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000326 28185.635ms [MainThread]           -> FullAttentionSpec#34(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000327 28185.661ms [MainThread]           <- FullAttentionSpec#34(AttentionSpec).page_size_bytes => 4096  [0.026ms]
+000328 28185.668ms [MainThread]         <- FullAttentionSpec#34.max_memory_usage_bytes => 65536  [0.054ms]
+000329 28185.740ms [MainThread]         -> FullAttentionSpec#35.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000330 28185.761ms [MainThread]           -> FullAttentionSpec#35(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000331 28185.785ms [MainThread]           <- FullAttentionSpec#35(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000332 28185.792ms [MainThread]         <- FullAttentionSpec#35.max_memory_usage_bytes => 65536  [0.052ms]
+000333 28185.862ms [MainThread]         -> FullAttentionSpec#36.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000334 28185.891ms [MainThread]           -> FullAttentionSpec#36(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000335 28185.916ms [MainThread]           <- FullAttentionSpec#36(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000336 28185.924ms [MainThread]         <- FullAttentionSpec#36.max_memory_usage_bytes => 65536  [0.062ms]
+000337 28186.013ms [MainThread]         -> FullAttentionSpec#37.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000338 28186.037ms [MainThread]           -> FullAttentionSpec#37(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000339 28186.064ms [MainThread]           <- FullAttentionSpec#37(AttentionSpec).page_size_bytes => 4096  [0.027ms]
+000340 28186.072ms [MainThread]         <- FullAttentionSpec#37.max_memory_usage_bytes => 65536  [0.059ms]
+000341 28186.143ms [MainThread]         -> FullAttentionSpec#38.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000342 28186.163ms [MainThread]           -> FullAttentionSpec#38(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000343 28186.187ms [MainThread]           <- FullAttentionSpec#38(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000344 28186.195ms [MainThread]         <- FullAttentionSpec#38.max_memory_usage_bytes => 65536  [0.051ms]
+000345 28186.276ms [MainThread]         -> FullAttentionSpec#39.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000346 28186.299ms [MainThread]           -> FullAttentionSpec#39(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000347 28186.326ms [MainThread]           <- FullAttentionSpec#39(AttentionSpec).page_size_bytes => 4096  [0.027ms]
+000348 28186.334ms [MainThread]         <- FullAttentionSpec#39.max_memory_usage_bytes => 65536  [0.057ms]
+000349 28186.406ms [MainThread]         -> FullAttentionSpec#40.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000350 28186.426ms [MainThread]           -> FullAttentionSpec#40(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000351 28186.450ms [MainThread]           <- FullAttentionSpec#40(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000352 28186.458ms [MainThread]         <- FullAttentionSpec#40.max_memory_usage_bytes => 65536  [0.052ms]
+000353 28186.536ms [MainThread]         -> FullAttentionSpec#41.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000354 28186.558ms [MainThread]           -> FullAttentionSpec#41(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000355 28186.583ms [MainThread]           <- FullAttentionSpec#41(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000356 28186.590ms [MainThread]         <- FullAttentionSpec#41.max_memory_usage_bytes => 65536  [0.054ms]
+000357 28186.660ms [MainThread]         -> FullAttentionSpec#42.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000358 28186.687ms [MainThread]           -> FullAttentionSpec#42(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000359 28186.717ms [MainThread]           <- FullAttentionSpec#42(AttentionSpec).page_size_bytes => 4096  [0.031ms]
+000360 28186.725ms [MainThread]         <- FullAttentionSpec#42.max_memory_usage_bytes => 65536  [0.065ms]
+000361 28186.797ms [MainThread]         -> FullAttentionSpec#43.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000362 28186.818ms [MainThread]           -> FullAttentionSpec#43(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000363 28186.843ms [MainThread]           <- FullAttentionSpec#43(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000364 28186.850ms [MainThread]         <- FullAttentionSpec#43.max_memory_usage_bytes => 65536  [0.053ms]
+000365 28186.921ms [MainThread]         -> FullAttentionSpec#44.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000366 28186.941ms [MainThread]           -> FullAttentionSpec#44(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000367 28186.980ms [MainThread]           <- FullAttentionSpec#44(AttentionSpec).page_size_bytes => 4096  [0.039ms]
+000368 28186.988ms [MainThread]         <- FullAttentionSpec#44.max_memory_usage_bytes => 65536  [0.067ms]
+000369 28187.061ms [MainThread]         -> FullAttentionSpec#45.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000370 28187.082ms [MainThread]           -> FullAttentionSpec#45(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000371 28187.107ms [MainThread]           <- FullAttentionSpec#45(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000372 28187.114ms [MainThread]         <- FullAttentionSpec#45.max_memory_usage_bytes => 65536  [0.053ms]
+000373 28187.185ms [MainThread]         -> FullAttentionSpec#46.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000374 28187.205ms [MainThread]           -> FullAttentionSpec#46(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000375 28187.326ms [MainThread]           <- FullAttentionSpec#46(AttentionSpec).page_size_bytes => 4096  [0.121ms]
+000376 28187.335ms [MainThread]         <- FullAttentionSpec#46.max_memory_usage_bytes => 65536  [0.151ms]
+000377 28187.414ms [MainThread]         -> FullAttentionSpec#47.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000378 28187.436ms [MainThread]           -> FullAttentionSpec#47(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000379 28187.463ms [MainThread]           <- FullAttentionSpec#47(AttentionSpec).page_size_bytes => 4096  [0.027ms]
+000380 28187.470ms [MainThread]         <- FullAttentionSpec#47.max_memory_usage_bytes => 65536  [0.056ms]
+000381 28187.543ms [MainThread]         -> FullAttentionSpec#48.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000382 28187.563ms [MainThread]           -> FullAttentionSpec#48(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000383 28187.587ms [MainThread]           <- FullAttentionSpec#48(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000384 28187.594ms [MainThread]         <- FullAttentionSpec#48.max_memory_usage_bytes => 65536  [0.052ms]
+000385 28187.667ms [MainThread]         -> FullAttentionSpec#49.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000386 28187.687ms [MainThread]           -> FullAttentionSpec#49(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000387 28187.712ms [MainThread]           <- FullAttentionSpec#49(AttentionSpec).page_size_bytes => 4096  [0.025ms]
+000388 28187.719ms [MainThread]         <- FullAttentionSpec#49.max_memory_usage_bytes => 65536  [0.052ms]
+000389 28187.731ms [MainThread]       <- vllm.v1.core.kv_cache_utils::max_memory_usage_bytes => 1572864  [3.318ms]
+000390 28187.737ms [MainThread]     <- vllm.v1.core.kv_cache_utils::check_enough_kv_cache_memory => None  [3.400ms]
+000391 28187.791ms [MainThread]     -> vllm.v1.core.kv_cache_utils::is_kv_cache_type_attention_free(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...})  @ vllm/v1/core/kv_cache_utils.py:888
+000392 28187.800ms [MainThread]     <- vllm.v1.core.kv_cache_utils::is_kv_cache_type_attention_free => False  [0.009ms]
+000393 28187.846ms [MainThread]     -> vllm.v1.core.kv_cache_utils::is_kv_cache_type_uniform(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...})  @ vllm/v1/core/kv_cache_utils.py:747
+000394 28187.908ms [MainThread]       -> FullAttentionSpec.merge(specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...])  @ vllm/v1/kv_cache_interface.py:108
+000395 28188.038ms [MainThread]         -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000396 28188.049ms [MainThread]         <- FullAttentionSpec.merge_window_sizes => None  [0.011ms]
+000397 28188.065ms [MainThread]         -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000398 28188.072ms [MainThread]         <- FullAttentionSpec.merge_window_sizes => None  [0.006ms]
+000399 28188.745ms [MainThread]       <- FullAttentionSpec.merge => FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)  [0.837ms]
+000400 28188.767ms [MainThread]     <- vllm.v1.core.kv_cache_utils::is_kv_cache_type_uniform => True  [0.921ms]
+000401 28188.888ms [MainThread]     -> vllm.v1.core.kv_cache_utils::_get_kv_cache_config_uniform_type(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136)  @ vllm/v1/core/kv_cache_utils.py:818
+000402 28188.941ms [MainThread]       -> vllm.v1.core.kv_cache_utils::get_uniform_page_size(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...})  @ vllm/v1/core/kv_cache_utils.py:809
+000403 28188.977ms [MainThread]         -> FullAttentionSpec#26(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000404 28189.017ms [MainThread]         <- FullAttentionSpec#26(AttentionSpec).page_size_bytes => 4096  [0.040ms]
+000405 28189.042ms [MainThread]         -> FullAttentionSpec#27(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000406 28189.066ms [MainThread]         <- FullAttentionSpec#27(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000407 28189.087ms [MainThread]         -> FullAttentionSpec#28(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000408 28189.108ms [MainThread]         <- FullAttentionSpec#28(AttentionSpec).page_size_bytes => 4096  [0.021ms]
+000409 28189.127ms [MainThread]         -> FullAttentionSpec#29(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000410 28189.145ms [MainThread]         <- FullAttentionSpec#29(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000411 28189.163ms [MainThread]         -> FullAttentionSpec#30(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000412 28189.182ms [MainThread]         <- FullAttentionSpec#30(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000413 28189.199ms [MainThread]         -> FullAttentionSpec#31(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000414 28189.228ms [MainThread]         <- FullAttentionSpec#31(AttentionSpec).page_size_bytes => 4096  [0.029ms]
+000415 28189.259ms [MainThread]         -> FullAttentionSpec#32(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000416 28189.282ms [MainThread]         <- FullAttentionSpec#32(AttentionSpec).page_size_bytes => 4096  [0.023ms]
+000417 28189.300ms [MainThread]         -> FullAttentionSpec#33(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000418 28189.319ms [MainThread]         <- FullAttentionSpec#33(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000419 28189.337ms [MainThread]         -> FullAttentionSpec#34(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000420 28189.356ms [MainThread]         <- FullAttentionSpec#34(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000421 28189.374ms [MainThread]         -> FullAttentionSpec#35(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000422 28189.392ms [MainThread]         <- FullAttentionSpec#35(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000423 28189.410ms [MainThread]         -> FullAttentionSpec#36(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000424 28189.427ms [MainThread]         <- FullAttentionSpec#36(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000425 28189.445ms [MainThread]         -> FullAttentionSpec#37(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000426 28189.462ms [MainThread]         <- FullAttentionSpec#37(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000427 28189.480ms [MainThread]         -> FullAttentionSpec#38(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000428 28189.507ms [MainThread]         <- FullAttentionSpec#38(AttentionSpec).page_size_bytes => 4096  [0.028ms]
+000429 28189.527ms [MainThread]         -> FullAttentionSpec#39(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000430 28189.546ms [MainThread]         <- FullAttentionSpec#39(AttentionSpec).page_size_bytes => 4096  [0.019ms]
+000431 28189.564ms [MainThread]         -> FullAttentionSpec#40(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000432 28189.582ms [MainThread]         <- FullAttentionSpec#40(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000433 28189.599ms [MainThread]         -> FullAttentionSpec#41(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000434 28189.617ms [MainThread]         <- FullAttentionSpec#41(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000435 28189.634ms [MainThread]         -> FullAttentionSpec#42(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000436 28189.652ms [MainThread]         <- FullAttentionSpec#42(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000437 28189.669ms [MainThread]         -> FullAttentionSpec#43(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000438 28189.687ms [MainThread]         <- FullAttentionSpec#43(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000439 28189.704ms [MainThread]         -> FullAttentionSpec#44(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000440 28189.722ms [MainThread]         <- FullAttentionSpec#44(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000441 28189.739ms [MainThread]         -> FullAttentionSpec#45(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000442 28189.756ms [MainThread]         <- FullAttentionSpec#45(AttentionSpec).page_size_bytes => 4096  [0.017ms]
+000443 28189.774ms [MainThread]         -> FullAttentionSpec#46(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000444 28189.792ms [MainThread]         <- FullAttentionSpec#46(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000445 28189.810ms [MainThread]         -> FullAttentionSpec#47(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000446 28189.829ms [MainThread]         <- FullAttentionSpec#47(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000447 28189.846ms [MainThread]         -> FullAttentionSpec#48(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000448 28189.864ms [MainThread]         <- FullAttentionSpec#48(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000449 28189.882ms [MainThread]         -> FullAttentionSpec#49(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000450 28189.900ms [MainThread]         <- FullAttentionSpec#49(AttentionSpec).page_size_bytes => 4096  [0.018ms]
+000451 28189.914ms [MainThread]       <- vllm.v1.core.kv_cache_utils::get_uniform_page_size => 4096  [0.974ms]
+000452 28190.015ms [MainThread]       -> vllm.v1.core.kv_cache_utils::get_num_blocks(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), num_layers=24, available_memory=12175451136, page_size=4096)  @ vllm/v1/core/kv_cache_utils.py:786
+000453 28190.315ms [MainThread]       <- vllm.v1.core.kv_cache_utils::get_num_blocks => 32  [0.300ms]
+000454 28190.494ms [MainThread]       -> vllm.v1.core.kv_cache_utils::create_kv_cache_group_specs(kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, grouped_layer_names=[['model.layers.0.self_attn.attn'...]])  @ vllm/v1/core/kv_cache_utils.py:718
+000455 28190.561ms [MainThread]         -> FullAttentionSpec.merge(specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...])  @ vllm/v1/kv_cache_interface.py:108
+000456 28190.672ms [MainThread]           -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000457 28190.682ms [MainThread]           <- FullAttentionSpec.merge_window_sizes => None  [0.010ms]
+000458 28190.700ms [MainThread]           -> FullAttentionSpec.merge_window_sizes(window_sizes={})  @ vllm/v1/kv_cache_interface.py:97
+000459 28190.706ms [MainThread]           <- FullAttentionSpec.merge_window_sizes => None  [0.007ms]
+000460 28191.439ms [MainThread]         <- FullAttentionSpec.merge => FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)  [0.878ms]
+000461 28191.469ms [MainThread]       <- vllm.v1.core.kv_cache_utils::create_kv_cache_group_specs => [KVCacheGroupSpec(layer_names=<list>, kv_cache_spec=<FullAttentionSpec>)]  [0.975ms]
+000462 28191.880ms [MainThread]       -> vllm.v1.core.kv_cache_utils::get_max_concurrency_for_kv_cache_config(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_config=KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>]))  @ vllm/v1/core/kv_cache_utils.py:768
+000463 28191.990ms [MainThread]         -> vllm.v1.core.kv_cache_utils::max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<generator>)  @ vllm/v1/core/kv_cache_utils.py:616
+000464 28192.076ms [MainThread]           -> FullAttentionSpec#50.max_memory_usage_bytes(vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...))  @ vllm/v1/kv_cache_interface.py:87
+000465 28192.102ms [MainThread]             -> FullAttentionSpec#50(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000466 28192.147ms [MainThread]             <- FullAttentionSpec#50(AttentionSpec).page_size_bytes => 4096  [0.044ms]
+000467 28192.157ms [MainThread]           <- FullAttentionSpec#50.max_memory_usage_bytes => 65536  [0.081ms]
+000468 28192.173ms [MainThread]         <- vllm.v1.core.kv_cache_utils::max_memory_usage_bytes => 65536  [0.183ms]
+000469 28192.191ms [MainThread]         -> FullAttentionSpec#50(AttentionSpec).page_size_bytes()  @ vllm/v1/kv_cache_interface.py:65
+000470 28192.216ms [MainThread]         <- FullAttentionSpec#50(AttentionSpec).page_size_bytes => 4096  [0.024ms]
+000471 28192.228ms [MainThread]       <- vllm.v1.core.kv_cache_utils::get_max_concurrency_for_kv_cache_config => 2  [0.348ms]
+000472 28192.504ms [MainThread]     <- vllm.v1.core.kv_cache_utils::_get_kv_cache_config_uniform_type => KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])  [3.616ms]
+000473 28192.553ms [MainThread]   <- vllm.v1.core.kv_cache_utils::get_kv_cache_config => KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])  [8.335ms]
+000474 28192.978ms [MainThread]   -> vllm.v1.core.kv_cache_utils::unify_kv_cache_configs(kv_cache_configs=[KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_ca...])  @ vllm/v1/core/kv_cache_utils.py:1136
+000475 28193.935ms [MainThread]   <- vllm.v1.core.kv_cache_utils::unify_kv_cache_configs => [KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_cache_groups=<list>), ...]  [0.957ms]
+000476 28194.357ms [MainThread]   -> MultiprocExecutor#1(Executor).initialize_from_config(kv_cache_configs=[KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_ca...])  @ vllm/v1/executor/abstract.py:66
+000477 28194.425ms [MainThread]     -> MultiprocExecutor#1.collective_rpc(method='initialize_from_config', timeout=None, args=([<KVCacheConfig>, <KVCacheConfig>]), kwargs=None, non_block=False, ...)  @ vllm/v1/executor/multiproc_executor.py:207
+000478 28194.472ms [MainThread]       -> MessageQueue#1.enqueue(obj=('initialize_from_config', (<list>), {}, None), timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:486
+000479 28194.880ms [MainThread]         -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:372
+000482 28195.003ms [MainThread]           -> ShmRingBuffer#1.get_data(current_idx=2)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+000483 28195.018ms [MainThread]           <- ShmRingBuffer#1.get_data => <memoryview>  [0.015ms]
+000484 28195.030ms [MainThread]         <- MessageQueue#1.acquire_write => <memoryview>  [0.150ms]
+000485 28195.083ms [MainThread]         -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:414
+000486 28195.107ms [MainThread]           -> ShmRingBuffer#1.get_data(current_idx=2)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+000487 28195.115ms [MainThread]           <- ShmRingBuffer#1.get_data => None  [0.007ms]
+000490 28195.154ms [MainThread]         <- MessageQueue#1.acquire_write => None  [0.071ms]
+000491 28195.162ms [MainThread]       <- MessageQueue#1.enqueue => None  [0.689ms]
+000492 28195.228ms [MainThread]       -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+000493 28195.270ms [MainThread]         -> MessageQueue#2.dequeue(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+000494 28195.309ms [MainThread]           -> MessageQueue#2.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+002697 28224.297ms [MainThread]             -> ShmRingBuffer#2.get_data(current_idx=2)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+002698 28224.307ms [MainThread]             <- ShmRingBuffer#2.get_data => <memoryview>  [0.010ms]
+002699 28224.316ms [MainThread]           <- MessageQueue#2.acquire_read => <memoryview>  [29.007ms]
+002700 28224.387ms [MainThread]           -> MessageQueue#2.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:475
+002701 28224.410ms [MainThread]             -> ShmRingBuffer#2.get_data(current_idx=2)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+002702 28224.416ms [MainThread]             <- ShmRingBuffer#2.get_data => None  [0.006ms]
+002703 28224.433ms [MainThread]             -> SpinTimer#1.record_activity()  @ vllm/distributed/device_communicators/shm_broadcast.py:33
+002704 28224.439ms [MainThread]             <- SpinTimer#1.record_activity => None  [0.005ms]
+002707 28224.467ms [MainThread]           <- MessageQueue#2.acquire_read => None  [0.080ms]
+002708 28224.475ms [MainThread]         <- MessageQueue#2.dequeue => (ResponseStatus.SUCCESS, None)  [29.205ms]
+002709 28224.499ms [MainThread]       <- vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response => None  [29.271ms]
+002710 28224.542ms [MainThread]       -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=1, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+002711 28224.566ms [MainThread]         -> MessageQueue#3.dequeue(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+002712 28224.602ms [MainThread]           -> MessageQueue#3.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+002715 28224.672ms [MainThread]             -> ShmRingBuffer#3.get_data(current_idx=2)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+002716 28224.683ms [MainThread]             <- ShmRingBuffer#3.get_data => <memoryview>  [0.010ms]
+002717 28224.692ms [MainThread]           <- MessageQueue#3.acquire_read => <memoryview>  [0.090ms]
+002718 28224.749ms [MainThread]           -> MessageQueue#3.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:475
+002719 28224.770ms [MainThread]             -> ShmRingBuffer#3.get_data(current_idx=2)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+002720 28224.777ms [MainThread]             <- ShmRingBuffer#3.get_data => None  [0.007ms]
+002721 28224.794ms [MainThread]             -> SpinTimer#2.record_activity()  @ vllm/distributed/device_communicators/shm_broadcast.py:33
+002722 28224.805ms [MainThread]             <- SpinTimer#2.record_activity => None  [0.011ms]
+002725 28224.836ms [MainThread]           <- MessageQueue#3.acquire_read => None  [0.087ms]
+002726 28224.843ms [MainThread]         <- MessageQueue#3.dequeue => (ResponseStatus.SUCCESS, None)  [0.277ms]
+002727 28224.862ms [MainThread]       <- vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response => None  [0.320ms]
+002728 28224.868ms [MainThread]     <- MultiprocExecutor#1.collective_rpc => [None, None]  [30.443ms]
+002729 28224.911ms [MainThread]     -> MultiprocExecutor#1.collective_rpc(method='compile_or_warm_up_model', timeout=None, args=(), kwargs=None, non_block=False, ...)  @ vllm/v1/executor/multiproc_executor.py:207
+002730 28224.945ms [MainThread]       -> MessageQueue#1.enqueue(obj=('compile_or_warm_up_model', (), {}, None), timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:486
+002731 28225.000ms [MainThread]         -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:372
+002734 28225.076ms [MainThread]           -> ShmRingBuffer#1.get_data(current_idx=3)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+002735 28225.094ms [MainThread]           <- ShmRingBuffer#1.get_data => <memoryview>  [0.018ms]
+002736 28225.104ms [MainThread]         <- MessageQueue#1.acquire_write => <memoryview>  [0.104ms]
+002737 28225.144ms [MainThread]         -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:414
+002738 28225.165ms [MainThread]           -> ShmRingBuffer#1.get_data(current_idx=3)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+002739 28225.172ms [MainThread]           <- ShmRingBuffer#1.get_data => None  [0.007ms]
+002742 28225.207ms [MainThread]         <- MessageQueue#1.acquire_write => None  [0.063ms]
+002743 28225.215ms [MainThread]       <- MessageQueue#1.enqueue => None  [0.270ms]
+002744 28225.278ms [MainThread]       -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+002745 28225.303ms [MainThread]         -> MessageQueue#2.dequeue(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+002746 28225.338ms [MainThread]           -> MessageQueue#2.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+038885 28698.918ms [MainThread]             -> ShmRingBuffer#2.get_data(current_idx=3)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+038886 28698.928ms [MainThread]             <- ShmRingBuffer#2.get_data => <memoryview>  [0.010ms]
+038887 28698.937ms [MainThread]           <- MessageQueue#2.acquire_read => <memoryview>  [473.599ms]
+038888 28699.033ms [MainThread]           -> MessageQueue#2.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:475
+038889 28699.056ms [MainThread]             -> ShmRingBuffer#2.get_data(current_idx=3)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+038890 28699.062ms [MainThread]             <- ShmRingBuffer#2.get_data => None  [0.007ms]
+038891 28699.081ms [MainThread]             -> SpinTimer#1.record_activity()  @ vllm/distributed/device_communicators/shm_broadcast.py:33
+038892 28699.087ms [MainThread]             <- SpinTimer#1.record_activity => None  [0.005ms]
+038895 28699.116ms [MainThread]           <- MessageQueue#2.acquire_read => None  [0.083ms]
+038896 28699.123ms [MainThread]         <- MessageQueue#2.dequeue => (ResponseStatus.SUCCESS, None)  [473.821ms]
+038897 28699.149ms [MainThread]       <- vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response => None  [473.872ms]
+038898 28699.198ms [MainThread]       -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=1, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+038899 28699.224ms [MainThread]         -> MessageQueue#3.dequeue(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+038900 28699.273ms [MainThread]           -> MessageQueue#3.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+038903 28699.354ms [MainThread]             -> ShmRingBuffer#3.get_data(current_idx=3)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+038904 28699.364ms [MainThread]             <- ShmRingBuffer#3.get_data => <memoryview>  [0.010ms]
+038905 28699.374ms [MainThread]           <- MessageQueue#3.acquire_read => <memoryview>  [0.101ms]
+038906 28699.434ms [MainThread]           -> MessageQueue#3.acquire_read(timeout=None, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:475
+038907 28699.455ms [MainThread]             -> ShmRingBuffer#3.get_data(current_idx=3)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+038908 28699.461ms [MainThread]             <- ShmRingBuffer#3.get_data => None  [0.007ms]
+038909 28699.478ms [MainThread]             -> SpinTimer#2.record_activity()  @ vllm/distributed/device_communicators/shm_broadcast.py:33
+038910 28699.483ms [MainThread]             <- SpinTimer#2.record_activity => None  [0.005ms]
+038913 28699.512ms [MainThread]           <- MessageQueue#3.acquire_read => None  [0.078ms]
+038914 28699.520ms [MainThread]         <- MessageQueue#3.dequeue => (ResponseStatus.SUCCESS, None)  [0.296ms]
+038915 28699.538ms [MainThread]       <- vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response => None  [0.340ms]
+038916 28699.545ms [MainThread]     <- MultiprocExecutor#1.collective_rpc => [None, None]  [474.634ms]
+038917 28699.559ms [MainThread]   <- MultiprocExecutor#1(Executor).initialize_from_config => None  [505.201ms]
+038918 28700.721ms [MainThread] <- EngineCore#1._initialize_kv_caches => (32, 0, KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_cache_groups=<l...)  [5554.400ms]
+
+==================== [+29354.88ms] CASE [tp2]: 20-token Prefill + 16-token Decode (cross block boundary) ====================
+038919 29355.834ms [MainThread] -> LLM#1.generate(prompts=[{'prompt_token_ids': <list>}], sampling_params=SamplingParams(max_toks=16, temp=0.0), use_tqdm=False, lora_request=None, priority=None)  @ vllm/entrypoints/llm.py:330
+038920 29356.161ms [MainThread]   -> LLM#1._get_modality_specific_lora_reqs(prompts=[{'prompt_token_ids': <list>}], lora_request=None)  @ vllm/entrypoints/llm.py:399
+038921 29356.181ms [MainThread]   <- LLM#1._get_modality_specific_lora_reqs => None  [0.020ms]
+038922 29356.509ms [MainThread]   -> LLM#1._validate_and_add_requests(prompts=[{'prompt_token_ids': <list>}], params=SamplingParams(max_toks=16, temp=0.0), use_tqdm=False, lora_request=None, priority=None)  @ vllm/entrypoints/llm.py:1456
+038923 29357.159ms [MainThread]     -> vllm.entrypoints.utils::_validate_truncation_size(max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={})  @ vllm/entrypoints/utils.py:172
+038924 29357.177ms [MainThread]     <- vllm.entrypoints.utils::_validate_truncation_size => None  [0.018ms]
+038925 29357.503ms [MainThread]     -> LLM#1._add_request(prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}, params=SamplingParams(max_toks=16, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0)  @ vllm/entrypoints/llm.py:1510
+038926 29357.848ms [MainThread]       -> LLMEngine#1.add_request(request_id='0', prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}, params=SamplingParams(max_toks=16, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/llm_engine.py:196
+038927 29358.208ms [MainThread]         -> Processor#1.process_inputs(request_id='0', prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}, params=SamplingParams(max_toks=16, temp=0.0), arrival_time=None, lora_request=None, ...)  @ vllm/v1/engine/processor.py:314
+038928 29358.505ms [MainThread]           -> Processor#1._validate_lora(lora_request=None)  @ vllm/v1/engine/processor.py:204
+038929 29358.520ms [MainThread]           <- Processor#1._validate_lora => None  [0.016ms]
+038930 29358.803ms [MainThread]           -> Processor#1._validate_params(params=SamplingParams(max_toks=16, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:144
+038931 29359.103ms [MainThread]             -> Processor#1._validate_logprobs(params=SamplingParams(max_toks=16, temp=0.0))  @ vllm/v1/engine/processor.py:62
+038932 29359.121ms [MainThread]             <- Processor#1._validate_logprobs => None  [0.018ms]
+038933 29359.411ms [MainThread]             -> Processor#1._validate_sampling_params(params=SamplingParams(max_toks=16, temp=0.0), lora_request=None)  @ vllm/v1/engine/processor.py:90
+038934 29359.690ms [MainThread]               -> Processor#1._validate_structured_output(params=SamplingParams(max_toks=16, temp=0.0))  @ vllm/v1/engine/processor.py:209
+038935 29359.705ms [MainThread]               <- Processor#1._validate_structured_output => None  [0.015ms]
+038936 29359.990ms [MainThread]               -> Processor#1._validate_logit_bias(params=SamplingParams(max_toks=16, temp=0.0))  @ vllm/v1/engine/processor.py:112
+038937 29360.010ms [MainThread]               <- Processor#1._validate_logit_bias => None  [0.020ms]
+038938 29360.019ms [MainThread]             <- Processor#1._validate_sampling_params => None  [0.608ms]
+038939 29360.304ms [MainThread]             -> Processor#1._validate_supported_sampling_params(params=SamplingParams(max_toks=16, temp=0.0))  @ vllm/v1/engine/processor.py:132
+038940 29360.318ms [MainThread]             <- Processor#1._validate_supported_sampling_params => None  [0.014ms]
+038941 29360.327ms [MainThread]           <- Processor#1._validate_params => None  [1.524ms]
+038942 29360.622ms [MainThread]           -> Processor#1._validate_multi_modal_uuids(prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]})  @ vllm/v1/engine/processor.py:161
+038943 29362.667ms [MainThread]             -> vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt(single_prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]})  @ vllm/v1/engine/processor.py:169
+038944 29362.690ms [MainThread]             <- vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt => None  [0.023ms]
+038945 29362.700ms [MainThread]           <- Processor#1._validate_multi_modal_uuids => None  [2.078ms]
+038946 29367.524ms [MainThread]           -> Processor#1._validate_model_inputs(inputs={'type': 'token', 'prompt_token_ids': [100, 101, 102, 103, .....}, lora_request=None)  @ vllm/v1/engine/processor.py:439
+038947 29368.085ms [MainThread]             -> Processor#1._validate_model_input(prompt_inputs={'type': 'token', 'prompt_token_ids': [100, 101, 102, 103, .....}, lora_request=None, prompt_type='decoder')  @ vllm/v1/engine/processor.py:453
+038948 29368.622ms [MainThread]             <- Processor#1._validate_model_input => None  [0.538ms]
+038949 29368.638ms [MainThread]           <- Processor#1._validate_model_inputs => None  [1.115ms]
+038950 29370.583ms [MainThread]         <- Processor#1.process_inputs => (None, <EngineCoreRequest>)  [12.374ms]
+038951 29370.911ms [MainThread]         -> OutputProcessor#1.add_request(request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None)  @ vllm/v1/engine/output_processor.py:338
+038952 29371.263ms [MainThread]           -> RequestState.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...)  @ vllm/v1/engine/output_processor.py:122
+038953 29371.571ms [MainThread]             -> LogprobsProcessor.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/logprobs.py:35
+038954 29371.603ms [MainThread]             <- LogprobsProcessor.from_new_request => LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)  [0.032ms]
+038955 29371.918ms [MainThread]             -> IncrementalDetokenizer.from_new_request(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:46
+038956 29372.254ms [MainThread]               -> FastIncrementalDetokenizer#1.__init__(tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:167
+038957 29372.539ms [MainThread]                 -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).__init__(request=<EngineCoreRequest>)  @ vllm/v1/engine/detokenizer.py:70
+038958 29372.804ms [MainThread]                   -> FastIncrementalDetokenizer#1(IncrementalDetokenizer).__init__()  @ vllm/v1/engine/detokenizer.py:31
+038959 29372.818ms [MainThread]                   <- FastIncrementalDetokenizer#1(IncrementalDetokenizer).__init__ => None  [0.014ms]
+038960 29372.832ms [MainThread]                 <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).__init__ => None  [0.292ms]
+038961 29373.341ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=100)  @ vllm/v1/engine/detokenizer.py:230
+038962 29373.368ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.027ms]
+038963 29373.394ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=101)  @ vllm/v1/engine/detokenizer.py:230
+038964 29373.408ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+038965 29373.427ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=102)  @ vllm/v1/engine/detokenizer.py:230
+038966 29373.439ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.012ms]
+038967 29373.455ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=103)  @ vllm/v1/engine/detokenizer.py:230
+038968 29373.466ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.011ms]
+038969 29373.481ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=104)  @ vllm/v1/engine/detokenizer.py:230
+038970 29373.493ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.012ms]
+038971 29373.522ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=105)  @ vllm/v1/engine/detokenizer.py:230
+038972 29373.534ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.012ms]
+038973 29373.549ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=106)  @ vllm/v1/engine/detokenizer.py:230
+038974 29373.561ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.012ms]
+038975 29373.576ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=107)  @ vllm/v1/engine/detokenizer.py:230
+038976 29373.588ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.012ms]
+038977 29373.602ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=108)  @ vllm/v1/engine/detokenizer.py:230
+038978 29373.616ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.013ms]
+038979 29373.630ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=109)  @ vllm/v1/engine/detokenizer.py:230
+038980 29373.643ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.013ms]
+038981 29373.657ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=110)  @ vllm/v1/engine/detokenizer.py:230
+038982 29373.670ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.013ms]
+038983 29373.685ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=111)  @ vllm/v1/engine/detokenizer.py:230
+038984 29373.699ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.014ms]
+038985 29373.713ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=112)  @ vllm/v1/engine/detokenizer.py:230
+038986 29373.726ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.013ms]
+038987 29373.741ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=113)  @ vllm/v1/engine/detokenizer.py:230
+038988 29373.756ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.015ms]
+038989 29373.770ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=114)  @ vllm/v1/engine/detokenizer.py:230
+038990 29373.785ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.015ms]
+038991 29373.799ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=115)  @ vllm/v1/engine/detokenizer.py:230
+038992 29373.816ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.017ms]
+038993 29373.831ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=116)  @ vllm/v1/engine/detokenizer.py:230
+038994 29373.848ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.017ms]
+038995 29373.863ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=117)  @ vllm/v1/engine/detokenizer.py:230
+038996 29373.879ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.017ms]
+038997 29373.894ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=118)  @ vllm/v1/engine/detokenizer.py:230
+038998 29373.911ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.017ms]
+038999 29373.936ms [MainThread]                 -> FastIncrementalDetokenizer#1._protected_step(next_token_id=119)  @ vllm/v1/engine/detokenizer.py:230
+039000 29373.956ms [MainThread]                 <- FastIncrementalDetokenizer#1._protected_step => None  [0.020ms]
+039001 29373.978ms [MainThread]               <- FastIncrementalDetokenizer#1.__init__ => None  [1.724ms]
+039002 29373.985ms [MainThread]             <- IncrementalDetokenizer.from_new_request => <FastIncrementalDetokenizer>  [2.067ms]
+039003 29374.344ms [MainThread]             -> RequestState#1.__init__(request_id='0', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...)  @ vllm/v1/engine/output_processor.py:82
+039004 29374.368ms [MainThread]             <- RequestState#1.__init__ => None  [0.024ms]
+039005 29374.379ms [MainThread]           <- RequestState.from_new_request => <RequestState>  [3.116ms]
+039006 29374.899ms [MainThread]         <- OutputProcessor#1.add_request => None  [3.988ms]
+039007 29375.193ms [MainThread]         -> InprocClient#1.add_request(request=<EngineCoreRequest>)  @ vllm/v1/engine/core_client.py:254
+039008 29375.499ms [MainThread]           -> EngineCore#1.preprocess_add_request(request=<EngineCoreRequest>)  @ vllm/v1/engine/core.py:433
+039009 29375.765ms [MainThread]             -> Request.from_engine_core_request(request=<EngineCoreRequest>, block_hasher=<function>)  @ vllm/v1/request.py:122
+039010 29376.093ms [MainThread]               -> Request#1.__init__(request_id='0', prompt_token_ids=[100, 101, 102, 103, ...+16], sampling_params=SamplingParams(max_toks=16, temp=0.0), pooling_params=None, eos_token_id=151645, ...)  @ vllm/v1/request.py:25
+039011 29376.682ms [MainThread]                 -> vllm.v1.core.kv_cache_utils::get_request_block_hasher.<locals>.request_block_hasher(request=Request(id='0', st=WAITING, comp=0/20))  @ vllm/v1/core/kv_cache_utils.py:576
+039012 29376.946ms [MainThread]                   -> Request#1.num_tokens()  @ vllm/v1/request.py:164
+039013 29376.979ms [MainThread]                   <- Request#1.num_tokens => 20  [0.033ms]
+039014 29377.274ms [MainThread]                   -> vllm.v1.core.kv_cache_utils::generate_block_hash_extra_keys(request=Request(id='0', st=WAITING, comp=0/20), start_token_idx=0, end_token_idx=16, start_mm_idx=0)  @ vllm/v1/core/kv_cache_utils.py:509
+039015 29377.559ms [MainThread]                     -> vllm.v1.core.kv_cache_utils::_gen_mm_extra_hash_keys(request=Request(id='0', st=WAITING, comp=0/20), start_token_idx=0, end_token_idx=16, start_mm_idx=0)  @ vllm/v1/core/kv_cache_utils.py:426
+039016 29377.574ms [MainThread]                     <- vllm.v1.core.kv_cache_utils::_gen_mm_extra_hash_keys => ([], 0)  [0.016ms]
+039017 29377.853ms [MainThread]                     -> vllm.v1.core.kv_cache_utils::_gen_lora_extra_hash_keys(request=Request(id='0', st=WAITING, comp=0/20))  @ vllm/v1/core/kv_cache_utils.py:494
+039018 29377.866ms [MainThread]                     <- vllm.v1.core.kv_cache_utils::_gen_lora_extra_hash_keys => []  [0.013ms]
+039019 29377.878ms [MainThread]                   <- vllm.v1.core.kv_cache_utils::generate_block_hash_extra_keys => (None, 0)  [0.604ms]
+039020 29378.195ms [MainThread]                   -> vllm.v1.core.kv_cache_utils::hash_block_tokens(hash_function=<function>, parent_block_hash=None, curr_block_token_ids=[100, 101, 102, 103, ...+12], extra_keys=None)  @ vllm/v1/core/kv_cache_utils.py:539
+039021 29378.507ms [MainThread]                   <- vllm.v1.core.kv_cache_utils::hash_block_tokens => b'8e99c287..'(32B)  [0.312ms]
+039022 29378.528ms [MainThread]                 <- vllm.v1.core.kv_cache_utils::get_request_block_hasher.<locals>.request_block_hasher => [b'8e99c287..'(32B)]  [1.846ms]
+039023 29378.550ms [MainThread]               <- Request#1.__init__ => None  [2.457ms]
+039024 29378.560ms [MainThread]             <- Request.from_engine_core_request => Request(id='0', st=WAITING, comp=0/20)  [2.795ms]
+039025 29378.575ms [MainThread]           <- EngineCore#1.preprocess_add_request => (Request(id='0', st=WAITING, comp=0/20), 0)  [3.076ms]
+039026 29378.884ms [MainThread]           -> EngineCore#1.add_request(request=Request(id='0', st=WAITING, comp=0/20), request_wave=0)  @ vllm/v1/engine/core.py:225
+039027 29379.208ms [MainThread]             -> Scheduler#1.add_request(request=Request(id='0', st=WAITING, comp=0/20))  @ vllm/v1/core/sched/scheduler.py:1094
+039028 29379.520ms [MainThread]               -> FCFSRequestQueue#1.add_request(request=Request(id='0', st=WAITING, comp=0/20))  @ vllm/v1/core/sched/request_queue.py:84
+039029 29379.545ms [MainThread]               <- FCFSRequestQueue#1.add_request => None  [0.025ms]
+039030 29379.556ms [MainThread]             <- Scheduler#1.add_request => None  [0.347ms]
+039031 29379.562ms [MainThread]           <- EngineCore#1.add_request => None  [0.679ms]
+039032 29379.569ms [MainThread]         <- InprocClient#1.add_request => None  [4.376ms]
+039033 29379.574ms [MainThread]       <- LLMEngine#1.add_request => None  [21.726ms]
+039034 29379.582ms [MainThread]     <- LLM#1._add_request => None  [22.079ms]
+039035 29379.588ms [MainThread]   <- LLM#1._validate_and_add_requests => None  [23.079ms]
+039036 29379.873ms [MainThread]   -> LLM#1._run_engine(use_tqdm=False)  @ vllm/entrypoints/llm.py:1528
+039037 29380.170ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+039038 29380.455ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+039039 29380.472ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.017ms]
+039040 29380.483ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.312ms]
+039041 29380.750ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+039042 29381.036ms [MainThread]       -> InprocClient#1.get_output()  @ vllm/v1/engine/core_client.py:247
+039043 29381.320ms [MainThread]         -> EngineCore#1.step()  @ vllm/v1/engine/core.py:280
+039044 29381.618ms [MainThread]           -> Scheduler#1(SchedulerInterface).has_requests()  @ vllm/v1/core/sched/interface.py:126
+039045 29381.900ms [MainThread]             -> Scheduler#1(SchedulerInterface).has_unfinished_requests()  @ vllm/v1/core/sched/interface.py:106
+039046 29382.208ms [MainThread]               -> Scheduler#1.get_num_unfinished_requests()  @ vllm/v1/core/sched/scheduler.py:1164
+039047 29382.249ms [MainThread]               <- Scheduler#1.get_num_unfinished_requests => 1  [0.041ms]
+039048 29382.261ms [MainThread]             <- Scheduler#1(SchedulerInterface).has_unfinished_requests => True  [0.361ms]
+039049 29382.268ms [MainThread]           <- Scheduler#1(SchedulerInterface).has_requests => True  [0.651ms]
+039050 29382.756ms [MainThread]           -> Scheduler#1.schedule()  @ vllm/v1/core/sched/scheduler.py:177
+039051 29383.079ms [MainThread]             -> vllm.v1.core.sched.request_queue::create_request_queue(policy=SchedulingPolicy.FCFS)  @ vllm/v1/core/sched/request_queue.py:217
+039052 29383.096ms [MainThread]             <- vllm.v1.core.sched.request_queue::create_request_queue => <FCFSRequestQueue>  [0.017ms]
+039053 29383.436ms [MainThread]             -> FCFSRequestQueue#1.peek_request()  @ vllm/v1/core/sched/request_queue.py:92
+039054 29383.465ms [MainThread]             <- FCFSRequestQueue#1.peek_request => Request(id='0', st=WAITING, comp=0/20)  [0.029ms]
+039055 29383.909ms [MainThread]             -> KVCacheManager#1.get_computed_blocks(request=Request(id='0', st=WAITING, comp=0/20))  @ vllm/v1/core/kv_cache_manager.py:153
+039056 29383.938ms [MainThread]               -> Request#1.num_tokens()  @ vllm/v1/request.py:164
+039057 29383.949ms [MainThread]               <- Request#1.num_tokens => 20  [0.011ms]
+039058 29384.281ms [MainThread]               -> UnitaryKVCacheCoordinator#1.find_longest_cache_hit(block_hashes=[b'8e99c287..'(32B)], max_cache_hit_length=19)  @ vllm/v1/core/kv_cache_coordinator.py:251
+039059 29384.614ms [MainThread]                 -> FullAttentionManager.find_longest_cache_hit(block_hashes=[b'8e99c287..'(32B)], max_length=19, kv_cache_group_ids=[0], block_pool=<BlockPool>, kv_cache_spec=FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...), ...)  @ vllm/v1/core/single_type_kv_cache_manager.py:251
+039060 29384.936ms [MainThread]                   -> BlockPool#1.get_cached_block(block_hash=b'8e99c287..'(32B), kv_cache_group_ids=[0])  @ vllm/v1/core/block_pool.py:75
+039061 29385.236ms [MainThread]                     -> vllm.v1.core.kv_cache_utils::make_block_hash_with_group_id(block_hash=b'8e99c287..'(32B), group_id=0)  @ vllm/v1/core/kv_cache_utils.py:38
+039062 29385.257ms [MainThread]                     <- vllm.v1.core.kv_cache_utils::make_block_hash_with_group_id => b'8e99c287..'(36B)  [0.021ms]
+039063 29385.271ms [MainThread]                   <- BlockPool#1.get_cached_block => None  [0.335ms]
+039064 29385.279ms [MainThread]                 <- FullAttentionManager.find_longest_cache_hit => ([])  [0.665ms]
+039065 29385.300ms [MainThread]               <- UnitaryKVCacheCoordinator#1.find_longest_cache_hit => ((<list>), 0)  [1.020ms]
+039066 29385.331ms [MainThread]             <- KVCacheManager#1.get_computed_blocks => (KVCacheBlocks(ids=([],)), 0)  [1.422ms]
+039067 29385.409ms [MainThread]             -> Request#1.num_tokens()  @ vllm/v1/request.py:164
+039068 29385.419ms [MainThread]             <- Request#1.num_tokens => 20  [0.010ms]
+039069 29385.891ms [MainThread]             -> KVCacheManager#1.allocate_slots(request=Request(id='0', st=WAITING, comp=0/20), num_new_tokens=20, num_new_computed_tokens=0, new_computed_blocks=KVCacheBlocks(ids=([],)), num_lookahead_tokens=0, ...)  @ vllm/v1/core/kv_cache_manager.py:192
+039070 29386.204ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).remove_skipped_blocks(request_id='0', num_computed_tokens=0)  @ vllm/v1/core/kv_cache_coordinator.py:163
+039071 29386.492ms [MainThread]                 -> FullAttentionManager#1.remove_skipped_blocks(request_id='0', num_computed_tokens=0)  @ vllm/v1/core/single_type_kv_cache_manager.py:287
+039072 29386.506ms [MainThread]                 <- FullAttentionManager#1.remove_skipped_blocks => None  [0.014ms]
+039073 29386.515ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).remove_skipped_blocks => None  [0.311ms]
+039074 29386.807ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_blocks_to_allocate(request_id='0', num_tokens=20, new_computed_blocks=([]), num_encoder_tokens=0)  @ vllm/v1/core/kv_cache_coordinator.py:47
+039075 29387.294ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).get_num_blocks_to_allocate(request_id='0', num_tokens=20, new_computed_blocks=[])  @ vllm/v1/core/single_type_kv_cache_manager.py:59
+039076 29387.335ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).get_num_blocks_to_allocate => 2  [0.041ms]
+039077 29387.347ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_blocks_to_allocate => 2  [0.540ms]
+039078 29387.624ms [MainThread]               -> BlockPool#1.get_num_free_blocks()  @ vllm/v1/core/block_pool.py:299
+039079 29387.638ms [MainThread]               <- BlockPool#1.get_num_free_blocks => 31  [0.014ms]
+039080 29387.915ms [MainThread]               -> BlockPool#1.touch(blocks=([]))  @ vllm/v1/core/block_pool.py:236
+039081 29387.930ms [MainThread]               <- BlockPool#1.touch => None  [0.015ms]
+039082 29388.247ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).save_new_computed_blocks(request_id='0', new_computed_blocks=([]))  @ vllm/v1/core/kv_cache_coordinator.py:78
+039083 29388.531ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).save_new_computed_blocks(request_id='0', new_computed_blocks=[])  @ vllm/v1/core/single_type_kv_cache_manager.py:88
+039084 29388.550ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).save_new_computed_blocks => None  [0.019ms]
+039085 29388.564ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).save_new_computed_blocks => None  [0.317ms]
+039086 29388.836ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).allocate_new_blocks(request_id='0', num_tokens=20, num_encoder_tokens=0)  @ vllm/v1/core/kv_cache_coordinator.py:93
+039087 29389.146ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).allocate_new_blocks(request_id='0', num_tokens=20)  @ vllm/v1/core/single_type_kv_cache_manager.py:109
+039088 29389.447ms [MainThread]                   -> BlockPool#1.get_new_blocks(num_blocks=2)  @ vllm/v1/core/block_pool.py:170
+039089 29389.484ms [MainThread]                     -> BlockPool#1.get_num_free_blocks()  @ vllm/v1/core/block_pool.py:299
+039090 29389.503ms [MainThread]                     <- BlockPool#1.get_num_free_blocks => 31  [0.020ms]
+039091 29389.782ms [MainThread]                     -> FreeKVCacheBlockQueue#1.popleft_n(n=2)  @ vllm/v1/core/kv_cache_utils.py:290
+039092 29389.804ms [MainThread]                     <- FreeKVCacheBlockQueue#1.popleft_n => [Block(id=1, ref=0, hashed=False), Block(id=2, ref=0, hashed=False)]  [0.021ms]
+039093 29390.124ms [MainThread]                     -> BlockPool#1._maybe_evict_cached_block(block=Block(id=1, ref=0, hashed=False))  @ vllm/v1/core/block_pool.py:199
+039094 29390.405ms [MainThread]                       -> KVCacheBlock#1.block_hash()  @ vllm/v1/core/kv_cache_utils.py:177
+039095 29390.419ms [MainThread]                       <- KVCacheBlock#1.block_hash => None  [0.014ms]
+039096 29390.429ms [MainThread]                     <- BlockPool#1._maybe_evict_cached_block => False  [0.304ms]
+039097 29390.458ms [MainThread]                     -> BlockPool#1._maybe_evict_cached_block(block=Block(id=2, ref=0, hashed=False))  @ vllm/v1/core/block_pool.py:199
+039098 29390.477ms [MainThread]                       -> KVCacheBlock#2.block_hash()  @ vllm/v1/core/kv_cache_utils.py:177
+039099 29390.484ms [MainThread]                       <- KVCacheBlock#2.block_hash => None  [0.007ms]
+039100 29390.490ms [MainThread]                     <- BlockPool#1._maybe_evict_cached_block => False  [0.032ms]
+039101 29390.498ms [MainThread]                   <- BlockPool#1.get_new_blocks => [Block(id=1, ref=1, hashed=False), Block(id=2, ref=1, hashed=False)]  [1.051ms]
+039102 29390.521ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).allocate_new_blocks => [Block(id=1, ref=1, hashed=False), Block(id=2, ref=1, hashed=False)]  [1.374ms]
+039103 29390.544ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).allocate_new_blocks => ([Block(id=1, ref=1, hashed=False...])  [1.708ms]
+039104 29390.577ms [MainThread]               -> Request#1.num_tokens()  @ vllm/v1/request.py:164
+039105 29390.584ms [MainThread]               <- Request#1.num_tokens => 20  [0.008ms]
+039106 29390.884ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).cache_blocks(request=Request(id='0', st=WAITING, comp=0/20), num_computed_tokens=20)  @ vllm/v1/core/kv_cache_coordinator.py:118
+039107 29391.184ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).cache_blocks(request=Request(id='0', st=WAITING, comp=0/20), num_tokens=20)  @ vllm/v1/core/single_type_kv_cache_manager.py:133
+039108 29391.511ms [MainThread]                   -> BlockPool#1.cache_full_blocks(request=Request(id='0', st=WAITING, comp=0/20), blocks=[Block(id=1, ref=1, hashed=False), Block(id=2, ref=1, hashed...], num_cached_blocks=0, num_full_blocks=1, block_size=16, ...)  @ vllm/v1/core/block_pool.py:101
+039109 29391.543ms [MainThread]                     -> KVCacheBlock#1.block_hash()  @ vllm/v1/core/kv_cache_utils.py:177
+039110 29391.553ms [MainThread]                     <- KVCacheBlock#1.block_hash => None  [0.010ms]
+039111 29391.575ms [MainThread]                     -> vllm.v1.core.kv_cache_utils::make_block_hash_with_group_id(block_hash=b'8e99c287..'(32B), group_id=0)  @ vllm/v1/core/kv_cache_utils.py:38
+039112 29391.587ms [MainThread]                     <- vllm.v1.core.kv_cache_utils::make_block_hash_with_group_id => b'8e99c287..'(36B)  [0.011ms]
+039113 29391.860ms [MainThread]                     -> KVCacheBlock#1.block_hash(block_hash=b'8e99c287..'(36B))  @ vllm/v1/core/kv_cache_utils.py:181
+039114 29391.883ms [MainThread]                       -> KVCacheBlock#1.block_hash()  @ vllm/v1/core/kv_cache_utils.py:177
+039115 29391.891ms [MainThread]                       <- KVCacheBlock#1.block_hash => None  [0.008ms]
+039116 29391.899ms [MainThread]                     <- KVCacheBlock#1.block_hash => None  [0.039ms]
+039117 29391.907ms [MainThread]                   <- BlockPool#1.cache_full_blocks => None  [0.397ms]
+039118 29391.914ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).cache_blocks => None  [0.730ms]
+039119 29391.919ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).cache_blocks => None  [1.036ms]
+039120 29391.931ms [MainThread]             <- KVCacheManager#1.allocate_slots => KVCacheBlocks(ids=([1, 2],))  [6.040ms]
+039121 29392.351ms [MainThread]             -> FCFSRequestQueue#1.pop_request()  @ vllm/v1/core/sched/request_queue.py:88
+039122 29392.370ms [MainThread]             <- FCFSRequestQueue#1.pop_request => Request(id='0', st=WAITING, comp=0/20)  [0.019ms]
+039123 29392.660ms [MainThread]             -> KVCacheManager#1.get_blocks(request_id='0')  @ vllm/v1/core/kv_cache_manager.py:382
+039124 29392.931ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_blocks(request_id='0')  @ vllm/v1/core/kv_cache_coordinator.py:176
+039125 29392.973ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_blocks => ([Block(id=1, ref=1, hashed=True)...])  [0.043ms]
+039126 29393.014ms [MainThread]             <- KVCacheManager#1.get_blocks => KVCacheBlocks(ids=([1, 2],))  [0.353ms]
+039127 29393.356ms [MainThread]             -> KVCacheManager#1.get_num_common_prefix_blocks(request=Request(id='0', st=RUNNING, comp=0/20), num_running_requests=1)  @ vllm/v1/core/kv_cache_manager.py:331
+039128 29393.631ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_common_prefix_blocks(request_id='0', num_running_requests=1)  @ vllm/v1/core/kv_cache_coordinator.py:141
+039129 29393.897ms [MainThread]                 -> FullAttentionManager#1.get_num_common_prefix_blocks(request_id='0', num_running_requests=1)  @ vllm/v1/core/single_type_kv_cache_manager.py:292
+039130 29393.915ms [MainThread]                 <- FullAttentionManager#1.get_num_common_prefix_blocks => 2  [0.017ms]
+039131 29393.925ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_common_prefix_blocks => [2]  [0.294ms]
+039132 29393.939ms [MainThread]             <- KVCacheManager#1.get_num_common_prefix_blocks => [2]  [0.583ms]
+039133 29394.246ms [MainThread]             -> KVCacheBlocks#1.get_block_ids(allow_none=False)  @ vllm/v1/core/kv_cache_manager.py:54
+039134 29394.276ms [MainThread]             <- KVCacheBlocks#1.get_block_ids => ([1, 2])  [0.029ms]
+039135 29394.598ms [MainThread]             -> NewRequestData.from_request(request=Request(id='0', st=RUNNING, comp=0/20), block_ids=([1, 2]))  @ vllm/v1/core/sched/output.py:39
+039136 29394.632ms [MainThread]             <- NewRequestData.from_request => NewRequestData(req_id='0', prompt_token_ids=[100, 101, 102, 103, ...+16], mm_kwargs=[]...)  [0.034ms]
+039137 29395.010ms [MainThread]             -> Scheduler#1._make_cached_request_data(running_reqs=[], resumed_reqs=[], num_scheduled_tokens={'0': 20}, spec_decode_tokens={}, req_to_new_blocks={'0': KVCacheBlocks(ids=([1, 2],))})  @ vllm/v1/core/sched/scheduler.py:661
+039138 29395.052ms [MainThread]             <- Scheduler#1._make_cached_request_data => CachedRequestData(req_ids=[], resumed_from_preemption=[], new_token_ids=[]...)  [0.042ms]
+039139 29395.405ms [MainThread]             -> Scheduler#1.get_grammar_bitmask(requests=[Request(id='0', st=RUNNING, comp=0/20)], scheduled_spec_decode_tokens={})  @ vllm/v1/core/sched/scheduler.py:832
+039140 29395.424ms [MainThread]             <- Scheduler#1.get_grammar_bitmask => ({}, None)  [0.018ms]
+039141 29395.729ms [MainThread]             -> EncoderCacheManager#1.get_freed_mm_hashes()  @ vllm/v1/core/encoder_cache_manager.py:234
+039142 29395.745ms [MainThread]             <- EncoderCacheManager#1.get_freed_mm_hashes => []  [0.016ms]
+039143 29396.067ms [MainThread]             -> KVCacheManager#1.take_events()  @ vllm/v1/core/kv_cache_manager.py:374
+039144 29396.347ms [MainThread]               -> BlockPool#1.take_events()  @ vllm/v1/core/block_pool.py:320
+039145 29396.362ms [MainThread]               <- BlockPool#1.take_events => []  [0.015ms]
+039146 29396.383ms [MainThread]             <- KVCacheManager#1.take_events => []  [0.316ms]
+039147 29396.682ms [MainThread]             -> Scheduler#1._update_after_schedule(scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20))  @ vllm/v1/core/sched/scheduler.py:630
+039148 29396.701ms [MainThread]             <- Scheduler#1._update_after_schedule => None  [0.019ms]
+039149 29396.711ms [MainThread]           <- Scheduler#1.schedule => SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20)  [13.955ms]
+039150 29397.115ms [MainThread]           -> EngineCore#1.execute_model_with_error_logging(model_fn=<method>, scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20))  @ vllm/v1/engine/core.py:262
+039151 29397.425ms [MainThread]             -> MultiprocExecutor#1.execute_model(scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20))  @ vllm/v1/executor/multiproc_executor.py:168
+039152 29397.695ms [MainThread]               -> MultiprocExecutor#1.max_concurrent_batches()  @ vllm/v1/executor/multiproc_executor.py:324
+039153 29397.710ms [MainThread]               <- MultiprocExecutor#1.max_concurrent_batches => 1  [0.015ms]
+039154 29397.818ms [MainThread]               -> MultiprocExecutor#1.collective_rpc(method='execute_model', timeout=300, args=(SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20)), kwargs=None, non_block=False, ...)  @ vllm/v1/executor/multiproc_executor.py:207
+039155 29397.877ms [MainThread]                 -> MessageQueue#1.enqueue(obj=('execute_model', (SchedulerOutput(new=1, running=...), {}, 0), timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:486
+039156 29398.038ms [MainThread]                   -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:372
+039159 29398.139ms [MainThread]                     -> ShmRingBuffer#1.get_data(current_idx=6)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+039160 29398.152ms [MainThread]                     <- ShmRingBuffer#1.get_data => <memoryview>  [0.013ms]
+039161 29398.164ms [MainThread]                   <- MessageQueue#1.acquire_write => <memoryview>  [0.126ms]
+039162 29398.214ms [MainThread]                   -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:414
+039163 29398.249ms [MainThread]                     -> ShmRingBuffer#1.get_data(current_idx=6)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+039164 29398.258ms [MainThread]                     <- ShmRingBuffer#1.get_data => None  [0.008ms]
+039167 29398.301ms [MainThread]                   <- MessageQueue#1.acquire_write => None  [0.087ms]
+039168 29398.309ms [MainThread]                 <- MessageQueue#1.enqueue => None  [0.433ms]
+039169 29398.377ms [MainThread]                 -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=300, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+039170 29398.407ms [MainThread]                   -> MessageQueue#2.dequeue(timeout=300, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+039171 29398.450ms [MainThread]                     -> MessageQueue#2.acquire_read(timeout=300, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+075854 29903.946ms [MainThread]                       -> ShmRingBuffer#2.get_data(current_idx=6)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+075855 29903.956ms [MainThread]                       <- ShmRingBuffer#2.get_data => <memoryview>  [0.011ms]
+075856 29903.979ms [MainThread]                     <- MessageQueue#2.acquire_read => <memoryview>  [505.528ms]
+075857 29904.107ms [MainThread]                     -> MessageQueue#2.acquire_read(timeout=300, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:475
+075858 29904.132ms [MainThread]                       -> ShmRingBuffer#2.get_data(current_idx=6)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+075859 29904.139ms [MainThread]                       <- ShmRingBuffer#2.get_data => None  [0.007ms]
+075860 29904.160ms [MainThread]                       -> SpinTimer#1.record_activity()  @ vllm/distributed/device_communicators/shm_broadcast.py:33
+075861 29904.166ms [MainThread]                       <- SpinTimer#1.record_activity => None  [0.006ms]
+075864 29904.197ms [MainThread]                     <- MessageQueue#2.acquire_read => None  [0.090ms]
+075865 29904.212ms [MainThread]                   <- MessageQueue#2.dequeue => (ResponseStatus.SUCCESS, ModelRunnerOutput(req_ids=<list>, req_id_to_index=<dict...)  [505.805ms]
+075866 29904.273ms [MainThread]                 <- vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response => ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...)  [505.895ms]
+075867 29904.313ms [MainThread]               <- MultiprocExecutor#1.collective_rpc => [ModelRunnerOutput(req_ids=<list>, req_id_to_index=<dict>, sampled_token_ids=<li...]  [506.495ms]
+075868 29904.338ms [MainThread]             <- MultiprocExecutor#1.execute_model => ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...)  [506.912ms]
+075869 29904.368ms [MainThread]           <- EngineCore#1.execute_model_with_error_logging => ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...)  [507.252ms]
+075870 29904.859ms [MainThread]           -> Scheduler#1.update_from_output(scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20), model_runner_output=ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...))  @ vllm/v1/core/sched/scheduler.py:862
+075871 29905.247ms [MainThread]             -> Scheduler#1._update_request_with_output(request=Request(id='0', st=RUNNING, comp=20/20), new_token_ids=[198])  @ vllm/v1/core/sched/scheduler.py:1021
+075872 29905.526ms [MainThread]               -> Request#1.append_output_token_ids(token_ids=198)  @ vllm/v1/request.py:146
+075873 29905.572ms [MainThread]                 -> vllm.v1.core.kv_cache_utils::get_request_block_hasher.<locals>.request_block_hasher(request=Request(id='0', st=RUNNING, comp=20/21))  @ vllm/v1/core/kv_cache_utils.py:576
+075874 29905.598ms [MainThread]                   -> Request#1.num_tokens()  @ vllm/v1/request.py:164
+075875 29905.608ms [MainThread]                   <- Request#1.num_tokens => 21  [0.010ms]
+075876 29905.617ms [MainThread]                 <- vllm.v1.core.kv_cache_utils::get_request_block_hasher.<locals>.request_block_hasher => []  [0.045ms]
+075877 29905.629ms [MainThread]               <- Request#1.append_output_token_ids => None  [0.103ms]
+075878 29905.940ms [MainThread]               -> vllm.v1.core.sched.utils::check_stop(request=Request(id='0', st=RUNNING, comp=20/21), max_model_len=256, pooler_output=None)  @ vllm/v1/core/sched/utils.py:43
+075879 29905.980ms [MainThread]                 -> Request#1.num_tokens()  @ vllm/v1/request.py:164
+075880 29905.992ms [MainThread]                 <- Request#1.num_tokens => 21  [0.012ms]
+075881 29906.261ms [MainThread]                 -> Request#1.num_output_tokens()  @ vllm/v1/request.py:172
+075882 29906.277ms [MainThread]                 <- Request#1.num_output_tokens => 1  [0.016ms]
+075883 29906.301ms [MainThread]               <- vllm.v1.core.sched.utils::check_stop => False  [0.361ms]
+075884 29906.309ms [MainThread]             <- Scheduler#1._update_request_with_output => ([198], False)  [1.062ms]
+075885 29906.848ms [MainThread]             -> Request#1.get_finished_reason()  @ vllm/v1/request.py:179
+075886 29907.126ms [MainThread]               -> vllm.v1.request::RequestStatus.get_finished_reason(status=<RequestStatus.RUNNING: 4>)  @ vllm/v1/request.py:222
+075887 29907.144ms [MainThread]               <- vllm.v1.request::RequestStatus.get_finished_reason => None  [0.018ms]
+075888 29907.153ms [MainThread]             <- Request#1.get_finished_reason => None  [0.305ms]
+075889 29907.416ms [MainThread]             -> Request#1.take_events()  @ vllm/v1/request.py:194
+075890 29907.431ms [MainThread]             <- Request#1.take_events => None  [0.015ms]
+075891 29907.749ms [MainThread]             -> Scheduler#1.make_stats(spec_decoding_stats=None)  @ vllm/v1/core/sched/scheduler.py:1173
+075892 29907.764ms [MainThread]             <- Scheduler#1.make_stats => None  [0.015ms]
+075893 29907.773ms [MainThread]           <- Scheduler#1.update_from_output => {0: <EngineCoreOutputs>}  [2.914ms]
+075894 29907.798ms [MainThread]         <- EngineCore#1.step => ({0: <EngineCoreOutputs>}, True)  [526.478ms]
+075895 29907.829ms [MainThread]       <- InprocClient#1.get_output => <EngineCoreOutputs>  [526.793ms]
+075896 29908.207ms [MainThread]       -> OutputProcessor#1.process_outputs(engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:365
+075897 29908.556ms [MainThread]         -> OutputProcessor#1._update_stats_from_output(req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None)  @ vllm/v1/engine/output_processor.py:524
+075898 29908.573ms [MainThread]         <- OutputProcessor#1._update_stats_from_output => None  [0.017ms]
+075899 29908.908ms [MainThread]         -> FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update(new_token_ids=[198], stop_terminated=False)  @ vllm/v1/engine/detokenizer.py:91
+075900 29909.251ms [MainThread]           -> FastIncrementalDetokenizer#1.decode_next(next_token_id=198)  @ vllm/v1/engine/detokenizer.py:217
+075901 29909.286ms [MainThread]             -> FastIncrementalDetokenizer#1._protected_step(next_token_id=198)  @ vllm/v1/engine/detokenizer.py:230
+075902 29909.366ms [MainThread]             <- FastIncrementalDetokenizer#1._protected_step => '��������������������\n'  [0.081ms]
+075903 29909.384ms [MainThread]           <- FastIncrementalDetokenizer#1.decode_next => '��������������������\n'  [0.133ms]
+075904 29909.396ms [MainThread]         <- FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update => None  [0.488ms]
+075905 29909.726ms [MainThread]         -> LogprobsProcessor#1.update_from_output(output=<EngineCoreOutput>)  @ vllm/v1/engine/logprobs.py:197
+075906 29909.742ms [MainThread]         <- LogprobsProcessor#1.update_from_output => None  [0.016ms]
+075907 29910.081ms [MainThread]         -> RequestState#1.make_request_output(new_token_ids=[198], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None)  @ vllm/v1/engine/output_processor.py:180
+075908 29910.100ms [MainThread]         <- RequestState#1.make_request_output => None  [0.019ms]
+075909 29910.431ms [MainThread]       <- OutputProcessor#1.process_outputs => OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])  [2.223ms]
+075910 29910.756ms [MainThread]       -> InprocClient#1.abort_requests(request_ids=[])  @ vllm/v1/engine/core_client.py:258
+075911 29910.774ms [MainThread]       <- InprocClient#1.abort_requests => None  [0.017ms]
+075912 29910.784ms [MainThread]     <- LLMEngine#1.step => []  [530.034ms]
+075913 29910.817ms [MainThread]     -> LLMEngine#1.has_unfinished_requests()  @ vllm/v1/engine/llm_engine.py:170
+075914 29910.839ms [MainThread]       -> OutputProcessor#1.has_unfinished_requests()  @ vllm/v1/engine/output_processor.py:304
+075915 29910.848ms [MainThread]       <- OutputProcessor#1.has_unfinished_requests => True  [0.010ms]
+075916 29910.857ms [MainThread]     <- LLMEngine#1.has_unfinished_requests => True  [0.040ms]
+075917 29910.878ms [MainThread]     -> LLMEngine#1.step()  @ vllm/v1/engine/llm_engine.py:240
+075918 29910.897ms [MainThread]       -> InprocClient#1.get_output()  @ vllm/v1/engine/core_client.py:247
+075919 29910.917ms [MainThread]         -> EngineCore#1.step()  @ vllm/v1/engine/core.py:280
+075920 29910.934ms [MainThread]           -> Scheduler#1(SchedulerInterface).has_requests()  @ vllm/v1/core/sched/interface.py:126
+075921 29910.950ms [MainThread]             -> Scheduler#1(SchedulerInterface).has_unfinished_requests()  @ vllm/v1/core/sched/interface.py:106
+075922 29910.985ms [MainThread]               -> Scheduler#1.get_num_unfinished_requests()  @ vllm/v1/core/sched/scheduler.py:1164
+075923 29911.006ms [MainThread]               <- Scheduler#1.get_num_unfinished_requests => 1  [0.021ms]
+075924 29911.015ms [MainThread]             <- Scheduler#1(SchedulerInterface).has_unfinished_requests => True  [0.065ms]
+075925 29911.030ms [MainThread]           <- Scheduler#1(SchedulerInterface).has_requests => True  [0.096ms]
+075926 29911.083ms [MainThread]           -> Scheduler#1.schedule()  @ vllm/v1/core/sched/scheduler.py:177
+075927 29911.413ms [MainThread]             -> Request#1.num_tokens_with_spec()  @ vllm/v1/request.py:168
+075928 29911.432ms [MainThread]             <- Request#1.num_tokens_with_spec => 21  [0.019ms]
+075929 29911.493ms [MainThread]             -> KVCacheManager#1.allocate_slots(request=Request(id='0', st=RUNNING, comp=20/21), num_new_tokens=1, num_new_computed_tokens=0, new_computed_blocks=None, num_lookahead_tokens=0, ...)  @ vllm/v1/core/kv_cache_manager.py:192
+075930 29911.536ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).remove_skipped_blocks(request_id='0', num_computed_tokens=20)  @ vllm/v1/core/kv_cache_coordinator.py:163
+075931 29911.557ms [MainThread]                 -> FullAttentionManager#1.remove_skipped_blocks(request_id='0', num_computed_tokens=20)  @ vllm/v1/core/single_type_kv_cache_manager.py:287
+075932 29911.564ms [MainThread]                 <- FullAttentionManager#1.remove_skipped_blocks => None  [0.007ms]
+075933 29911.571ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).remove_skipped_blocks => None  [0.035ms]
+075934 29911.610ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_blocks_to_allocate(request_id='0', num_tokens=21, new_computed_blocks=([]), num_encoder_tokens=0)  @ vllm/v1/core/kv_cache_coordinator.py:47
+075935 29911.647ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).get_num_blocks_to_allocate(request_id='0', num_tokens=21, new_computed_blocks=[])  @ vllm/v1/core/single_type_kv_cache_manager.py:59
+075936 29911.669ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).get_num_blocks_to_allocate => 0  [0.022ms]
+075937 29911.676ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_blocks_to_allocate => 0  [0.067ms]
+075938 29911.692ms [MainThread]               -> BlockPool#1.get_num_free_blocks()  @ vllm/v1/core/block_pool.py:299
+075939 29911.698ms [MainThread]               <- BlockPool#1.get_num_free_blocks => 29  [0.006ms]
+075940 29911.724ms [MainThread]               -> BlockPool#1.touch(blocks=([]))  @ vllm/v1/core/block_pool.py:236
+075941 29911.731ms [MainThread]               <- BlockPool#1.touch => None  [0.007ms]
+075942 29911.756ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).save_new_computed_blocks(request_id='0', new_computed_blocks=([]))  @ vllm/v1/core/kv_cache_coordinator.py:78
+075943 29911.775ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).save_new_computed_blocks(request_id='0', new_computed_blocks=[])  @ vllm/v1/core/single_type_kv_cache_manager.py:88
+075944 29911.783ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).save_new_computed_blocks => None  [0.007ms]
+075945 29911.788ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).save_new_computed_blocks => None  [0.032ms]
+075946 29911.808ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).allocate_new_blocks(request_id='0', num_tokens=21, num_encoder_tokens=0)  @ vllm/v1/core/kv_cache_coordinator.py:93
+075947 29911.836ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).allocate_new_blocks(request_id='0', num_tokens=21)  @ vllm/v1/core/single_type_kv_cache_manager.py:109
+075948 29911.848ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).allocate_new_blocks => []  [0.012ms]
+075949 29911.862ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).allocate_new_blocks => ([])  [0.054ms]
+075950 29911.884ms [MainThread]               -> Request#1.num_tokens()  @ vllm/v1/request.py:164
+075951 29911.891ms [MainThread]               <- Request#1.num_tokens => 21  [0.007ms]
+075952 29911.915ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).cache_blocks(request=Request(id='0', st=RUNNING, comp=20/21), num_computed_tokens=21)  @ vllm/v1/core/kv_cache_coordinator.py:118
+075953 29911.937ms [MainThread]                 -> FullAttentionManager#1(SingleTypeKVCacheManager).cache_blocks(request=Request(id='0', st=RUNNING, comp=20/21), num_tokens=21)  @ vllm/v1/core/single_type_kv_cache_manager.py:133
+075954 29911.999ms [MainThread]                   -> BlockPool#1.cache_full_blocks(request=Request(id='0', st=RUNNING, comp=20/21), blocks=[Block(id=1, ref=1, hashed=True), Block(id=2, ref=1, hashed=...], num_cached_blocks=1, num_full_blocks=1, block_size=16, ...)  @ vllm/v1/core/block_pool.py:101
+075955 29912.009ms [MainThread]                   <- BlockPool#1.cache_full_blocks => None  [0.011ms]
+075956 29912.017ms [MainThread]                 <- FullAttentionManager#1(SingleTypeKVCacheManager).cache_blocks => None  [0.080ms]
+075957 29912.022ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).cache_blocks => None  [0.108ms]
+075958 29912.034ms [MainThread]             <- KVCacheManager#1.allocate_slots => KVCacheBlocks(ids=([],))  [0.541ms]
+075959 29912.144ms [MainThread]             -> vllm.v1.core.sched.request_queue::create_request_queue(policy=SchedulingPolicy.FCFS)  @ vllm/v1/core/sched/request_queue.py:217
+075960 29912.157ms [MainThread]             <- vllm.v1.core.sched.request_queue::create_request_queue => <FCFSRequestQueue>  [0.013ms]
+075961 29912.218ms [MainThread]             -> KVCacheManager#1.get_num_common_prefix_blocks(request=Request(id='0', st=RUNNING, comp=20/21), num_running_requests=1)  @ vllm/v1/core/kv_cache_manager.py:331
+075962 29912.252ms [MainThread]               -> UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_common_prefix_blocks(request_id='0', num_running_requests=1)  @ vllm/v1/core/kv_cache_coordinator.py:141
+075963 29912.272ms [MainThread]                 -> FullAttentionManager#1.get_num_common_prefix_blocks(request_id='0', num_running_requests=1)  @ vllm/v1/core/single_type_kv_cache_manager.py:292
+075964 29912.280ms [MainThread]                 <- FullAttentionManager#1.get_num_common_prefix_blocks => 2  [0.008ms]
+075965 29912.287ms [MainThread]               <- UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_common_prefix_blocks => [2]  [0.035ms]
+075966 29912.299ms [MainThread]             <- KVCacheManager#1.get_num_common_prefix_blocks => [2]  [0.080ms]
+075967 29912.359ms [MainThread]             -> Scheduler#1._make_cached_request_data(running_reqs=[Request(id='0', st=RUNNING, comp=20/21)], resumed_reqs=[], num_scheduled_tokens={'0': 1}, spec_decode_tokens={}, req_to_new_blocks={'0': KVCacheBlocks(ids=([],))})  @ vllm/v1/core/sched/scheduler.py:661
+075968 29912.392ms [MainThread]               -> KVCacheBlocks#2.get_block_ids(allow_none=True)  @ vllm/v1/core/kv_cache_manager.py:54
+075969 29912.412ms [MainThread]               <- KVCacheBlocks#2.get_block_ids => None  [0.020ms]
+075970 29912.435ms [MainThread]             <- Scheduler#1._make_cached_request_data => CachedRequestData(req_ids=['0'], resumed_from_preemption=[False], new_token_ids=[]...)  [0.076ms]
+075971 29912.495ms [MainThread]             -> Scheduler#1.get_grammar_bitmask(requests=[Request(id='0', st=RUNNING, comp=20/21)], scheduled_spec_decode_tokens={})  @ vllm/v1/core/sched/scheduler.py:832
+075972 29912.505ms [MainThread]             <- Scheduler#1.get_grammar_bitmask => ({}, None)  [0.010ms]
+075973 29912.531ms [MainThread]             -> EncoderCacheManager#1.get_freed_mm_hashes()  @ vllm/v1/core/encoder_cache_manager.py:234
+075974 29912.538ms [MainThread]             <- EncoderCacheManager#1.get_freed_mm_hashes => []  [0.007ms]
+075975 29912.576ms [MainThread]             -> KVCacheManager#1.take_events()  @ vllm/v1/core/kv_cache_manager.py:374
+075976 29912.591ms [MainThread]               -> BlockPool#1.take_events()  @ vllm/v1/core/block_pool.py:320
+075977 29912.597ms [MainThread]               <- BlockPool#1.take_events => []  [0.006ms]
+075978 29912.611ms [MainThread]             <- KVCacheManager#1.take_events => []  [0.035ms]
+075979 29912.636ms [MainThread]             -> Scheduler#1._update_after_schedule(scheduler_output=SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1))  @ vllm/v1/core/sched/scheduler.py:630
+075980 29912.648ms [MainThread]             <- Scheduler#1._update_after_schedule => None  [0.012ms]
+075981 29912.654ms [MainThread]           <- Scheduler#1.schedule => SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1)  [1.571ms]
+075982 29912.747ms [MainThread]           -> EngineCore#1.execute_model_with_error_logging(model_fn=<method>, scheduler_output=SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1))  @ vllm/v1/engine/core.py:262
+075983 29912.773ms [MainThread]             -> MultiprocExecutor#1.execute_model(scheduler_output=SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1))  @ vllm/v1/executor/multiproc_executor.py:168
+075984 29912.790ms [MainThread]               -> MultiprocExecutor#1.max_concurrent_batches()  @ vllm/v1/executor/multiproc_executor.py:324
+075985 29912.797ms [MainThread]               <- MultiprocExecutor#1.max_concurrent_batches => 1  [0.008ms]
+075986 29912.884ms [MainThread]               -> MultiprocExecutor#1.collective_rpc(method='execute_model', timeout=300, args=(SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1)), kwargs=None, non_block=False, ...)  @ vllm/v1/executor/multiproc_executor.py:207
+075987 29912.932ms [MainThread]                 -> MessageQueue#1.enqueue(obj=('execute_model', (SchedulerOutput(new=0, running=...), {}, 0), timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:486
+075988 29913.024ms [MainThread]                   -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:372
+075991 29913.112ms [MainThread]                     -> ShmRingBuffer#1.get_data(current_idx=7)  @ vllm/distributed/device_communicators/shm_broadcast.py:181
+075992 29913.124ms [MainThread]                     <- ShmRingBuffer#1.get_data => <memoryview>  [0.012ms]
+075993 29913.135ms [MainThread]                   <- MessageQueue#1.acquire_write => <memoryview>  [0.111ms]
+075994 29913.185ms [MainThread]                   -> MessageQueue#1.acquire_write(timeout=None)  @ vllm/distributed/device_communicators/shm_broadcast.py:414
+075995 29913.208ms [MainThread]                     -> ShmRingBuffer#1.get_data(current_idx=7)  @ vllm/distributed/device_communicators/shm_broadcast.py:186
+075996 29913.216ms [MainThread]                     <- ShmRingBuffer#1.get_data => None  [0.008ms]
+075999 29913.270ms [MainThread]                   <- MessageQueue#1.acquire_write => None  [0.085ms]
+076000 29913.278ms [MainThread]                 <- MessageQueue#1.enqueue => None  [0.346ms]
+076001 29913.341ms [MainThread]                 -> vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response(w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=300, cancel_event=<Event>)  @ vllm/v1/executor/multiproc_executor.py:236
+076002 29913.367ms [MainThread]                   -> MessageQueue#2.dequeue(timeout=300, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:502
+076003 29913.405ms [MainThread]                     -> MessageQueue#2.acquire_read(timeout=300, cancel=<Event>)  @ vllm/distributed/device_communicators/shm_broadcast.py:430
+
+[WARN] Reached max_events=250000, trace truncated. Pass --max-events <N> or use --scope kv_focus.

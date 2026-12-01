@@ -4,11 +4,12 @@
 
 特性：
   1. 单文件零外部依赖（内联 CSS + 原生 JS + 紧凑树状 JSON 数据），任意浏览器或 Cursor Live Preview 即开；
-  2. 底部常驻横向滚动滑杆 + 右侧 Sticky 吸边源码定位胶囊：再长的参数行也能随时左右拖动，且文件名与复制按钮永远贴在视野右侧触手可及；
-  3. 专为 Remote-SSH 打造的双通道源码行号直跳：
-     - 通道 A（零配置，推荐）：运行本脚本加 `--serve`，点击行号直接通过远端 Cursor IPC Socket 调用 `remote-cli/cursor -r -g file:line` 在当前已打开的 Cursor 窗口秒开源码；
+  2. 底部常驻横向滚动滑杆 + 右侧 Sticky 吸边源码定位胶囊：再长的参数行也能随时左右拖动，且文件名、跳父函数、复制路径与复制单行调用栈按钮永远贴在视野右侧触手可及；
+  3. 专为 Remote-SSH 打造的双通道源码行号直跳（支持一键跳当前函数或直接跳父函数找兄弟调用）：
+     - 通道 A（零配置，推荐）：运行本脚本加 `--serve`，点击行号或「↑父函数」直接通过远端 Cursor IPC Socket 调用 `remote-cli/cursor -r -g file:line` 在当前已打开的 Cursor 窗口秒开源码；
      - 通道 B（纯静态 HTML）：使用 `cursor://vscode-remote/ssh-remote+<SSH_HOST>/...` 协议，在外部浏览器点击即可将已打开的 SSH 远程 Cursor 窗口切到前台并定位到对应行；
-  4. 按需懒加载 DOM 子树 + 叶子节点单行合并 + KV 语义事件与核心里程碑侧边栏导航。
+  4. 点击条目持久高亮（再次点击取消高亮），跳转看源码切回页面后一眼定位原位置；
+  5. 按需懒加载 DOM 子树 + 叶子节点单行合并 + KV 语义事件与核心里程碑侧边栏导航。
 
 用法示例：
   # 1) 转换目录或单个 trace.log 为静态 HTML
@@ -85,6 +86,7 @@ class CallNode:
     args: str = ""
     ret: str = ""
     loc: str = ""
+    parent_loc: str = ""
     skip_note: str = ""
     children: list[CallNode] = field(default_factory=list)
 
@@ -255,6 +257,7 @@ def parse_trace_log(
                 while stack and stack[-1].depth >= depth:
                     stack.pop()
 
+                parent_loc = stack[-1].loc if stack else ""
                 node = CallNode(
                     node_id=next_node_id,
                     kind="call",
@@ -267,6 +270,7 @@ def parse_trace_log(
                     label=label,
                     args=args,
                     loc=loc,
+                    parent_loc=parent_loc,
                 )
                 next_node_id += 1
                 total_calls += 1
@@ -459,6 +463,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --dur-mid: #38bdf8;
     --dur-slow: #f59e0b;
     --dur-hot: #f43f5e;
+    --hl-bg: #243656;
+    --hl-bg-hover: #2c4268;
+    --hl-border: #f59e0b;
     --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, monospace;
   }
   [data-theme="light"] {
@@ -486,6 +493,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --dur-mid: #0284c7;
     --dur-slow: #d97706;
     --dur-hot: #e11d48;
+    --hl-bg: #dbeafe;
+    --hl-bg-hover: #bfdbfe;
+    --hl-border: #d97706;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -629,10 +639,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .node-row {
     display: flex; align-items: baseline; gap: 5px;
     padding: 1.5px 6px; border-radius: 4px;
-    white-space: nowrap;
+    white-space: nowrap; cursor: pointer;
   }
   .wrap-mode .node-row { white-space: pre-wrap; word-break: break-all; }
   .node-row:hover { background: var(--bg-hover); }
+  .node-row.row-hl {
+    background: var(--hl-bg);
+    box-shadow: inset 3px 0 0 var(--hl-border);
+    outline: 1px solid rgba(245, 158, 11, 0.5);
+  }
+  .node-row.row-hl:hover { background: var(--hl-bg-hover); }
   .node-row.flash {
     background: var(--bg-active) !important;
     outline: 1px solid var(--accent);
@@ -685,6 +701,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .node-row:hover .loc-box {
     background: linear-gradient(90deg, transparent 0%, var(--bg-hover) 14px, var(--bg-hover) 100%);
   }
+  .node-row.row-hl .loc-box {
+    background: linear-gradient(90deg, transparent 0%, var(--hl-bg) 14px, var(--hl-bg) 100%);
+  }
+  .node-row.row-hl:hover .loc-box {
+    background: linear-gradient(90deg, transparent 0%, var(--hl-bg-hover) 14px, var(--hl-bg-hover) 100%);
+  }
   .n-loc {
     color: var(--loc-color); font-size: 11px; text-decoration: none;
     opacity: 0.92; user-select: text; cursor: pointer;
@@ -696,6 +718,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: var(--text-dim); border-radius: 3px; line-height: 1.4;
   }
   .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
+  .parent-btn {
+    color: var(--loc-color);
+    border-color: rgba(96, 165, 250, 0.36);
+  }
+  .parent-btn:hover { color: var(--accent); border-color: var(--accent); }
 
   .ipc-dot {
     display: inline-block; width: 7px; height: 7px; border-radius: 50%;
@@ -711,6 +738,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .special-warn { color: var(--dur-hot); font-weight: 700; padding: 4px 8px; }
   .toast {
     position: fixed; bottom: 22px; right: 24px; padding: 7px 14px;
+    max-width: min(780px, 92vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     background: var(--accent); color: #0f172a; font-weight: 600;
     border-radius: 6px; font-size: 12px; display: none; z-index: 99;
     box-shadow: 0 4px 14px rgba(0,0,0,0.35);
@@ -763,6 +791,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <label class="chk" title="长参数自动换行显示">
         <input type="checkbox" id="chkWrap"> 换行
       </label>
+      <button id="btnClearHl" style="display:none;" title="清除所有已高亮的条目">清除高亮</button>
       <span class="ipc-dot" id="ipcDot" title="Cursor 本地跳转服务状态"></span>
       <select id="selIdeScheme" title="点击 @ 文件:行号 时的跳转方式">
         <option value="auto">跳转: 自动 (优先IPC直跳 / SSH远程Cursor)</option>
@@ -837,6 +866,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   let searchCursor = -1;
   let searchQuery = "";
   let ipcOnline = false;
+  const highlightedIds = new Set();
+  let lastJumpId = 0;
 
   const statSummary = document.getElementById("statSummary");
   const phasesContainer = document.getElementById("phasesContainer");
@@ -848,6 +879,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   const sshHostInput = document.getElementById("sshHostInput");
   const ipcDot = document.getElementById("ipcDot");
   const toastEl = document.getElementById("toast");
+  const btnClearHl = document.getElementById("btnClearHl");
 
   // 恢复持久化的跳转设置
   try {
@@ -899,18 +931,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   checkIpcServer();
 
   // 兼容 HTTP / iframe / 非安全上下文的可靠剪贴板拷贝
-  function copyText(text) {
+  function copyText(text, toastMsg) {
+    const msg = toastMsg || `已复制: ${text}`;
     if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(text).then(
-        () => showToast(`已复制: ${text}`),
-        () => fallbackCopy(text)
+        () => showToast(msg),
+        () => fallbackCopy(text, msg)
       );
     } else {
-      fallbackCopy(text);
+      fallbackCopy(text, msg);
     }
   }
 
-  function fallbackCopy(text) {
+  function fallbackCopy(text, toastMsg) {
+    const msg = toastMsg || `已复制: ${text}`;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.style.position = "fixed";
@@ -920,7 +954,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     ta.select();
     try {
       document.execCommand("copy");
-      showToast(`已复制: ${text}`);
+      showToast(msg);
     } catch (_) {
       showToast(`复制受限，请直接选中文字 Ctrl+C: ${text}`);
     }
@@ -1000,6 +1034,108 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     return `<span class="n-cls">${ownerHtml}</span>.<span class="n-fn">${esc(fn)}</span>`;
   }
 
+  // 将单个节点的原始标签规整为简洁的 "类名.函数名" 或 "函数名"（剥离实例序号 #N 与模块路径 [xxx]）
+  function formatStackFrame(label) {
+    if (!label) return "";
+    if (label.includes("::")) {
+      const idx = label.indexOf("::");
+      const qual = label.slice(idx + 2).replace(/\.<locals>\./g, ".");
+      if (qual === "<module>") {
+        return `${label.slice(0, idx)}::<module>`;
+      }
+      return qual;
+    }
+    return label.replace(/#\d+/g, "").replace(/\[[^\]]*\]/g, "");
+  }
+
+  // 向上回溯调用链，生成单行调用栈: func1 -> func2 -> func3
+  function buildCallStackText(targetId) {
+    const frames = [];
+    let cur = targetId;
+    while (cur && cur !== 0) {
+      const node = nodeById.get(cur);
+      if (node) {
+        if (node[1] === 0) {
+          if (!(hideModule && cur !== targetId && node[7].endsWith("::<module>"))) {
+            frames.push(formatStackFrame(node[7]));
+          }
+        } else if (cur === targetId) {
+          frames.push(node[7].replace(/^\[C-CALL\]\s*/, ""));
+        }
+      }
+      cur = parentById.get(cur) || 0;
+    }
+    frames.reverse();
+    return frames.join(" -> ");
+  }
+
+  // 查找当前节点的父函数节点（自动跳过被隐藏的 ::<module> 节点）
+  function resolveParentCallNode(id) {
+    let pid = parentById.get(id) || 0;
+    while (pid && pid !== 0) {
+      const pn = nodeById.get(pid);
+      if (!pn) break;
+      if (pn[1] === 0 && !(hideModule && pn[7].endsWith("::<module>"))) {
+        if (pn[10]) return pn;
+      }
+      pid = parentById.get(pid) || 0;
+    }
+    return null;
+  }
+
+  function isRowHighlighted(id) {
+    return highlightedIds.has(id) || lastJumpId === id;
+  }
+
+  function syncClearHlBtn() {
+    const cnt = highlightedIds.size + (lastJumpId && !highlightedIds.has(lastJumpId) ? 1 : 0);
+    if (cnt > 0) {
+      btnClearHl.style.display = "";
+      btnClearHl.textContent = cnt > 1 ? `清除高亮 (${cnt})` : "清除高亮";
+    } else {
+      btnClearHl.style.display = "none";
+    }
+  }
+
+  function syncRowHighlightDom(id) {
+    if (!id) return;
+    const li = domLiById.get(id);
+    if (!li) return;
+    const row = li.querySelector(":scope > .node-row");
+    if (row) {
+      row.classList.toggle("row-hl", isRowHighlighted(id));
+    }
+  }
+
+  // 点击条目：高亮该条目；再次点击已高亮条目：取消高亮
+  function toggleRowHighlight(id) {
+    if (isRowHighlighted(id)) {
+      highlightedIds.delete(id);
+      if (lastJumpId === id) lastJumpId = 0;
+    } else {
+      highlightedIds.add(id);
+    }
+    syncRowHighlightDom(id);
+    syncClearHlBtn();
+  }
+
+  // 点击行号/父函数跳转代码时自动标记最近跳转行，切回页面可立即定位
+  function markJumpHighlight(id) {
+    if (!id) return;
+    const prev = lastJumpId;
+    lastJumpId = id;
+    if (prev && prev !== id) syncRowHighlightDom(prev);
+    syncRowHighlightDom(id);
+    syncClearHlBtn();
+  }
+
+  function clearAllHighlights() {
+    highlightedIds.clear();
+    lastJumpId = 0;
+    document.querySelectorAll(".node-row.row-hl").forEach(el => el.classList.remove("row-hl"));
+    syncClearHlBtn();
+  }
+
   function durBadgeHtml(dur) {
     if (dur < 0) return "";
     let cls = "dur-fast";
@@ -1022,12 +1158,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     return `${ide}://vscode-remote/ssh-remote+${encodeURIComponent(host)}${fullWithLine.startsWith("/") ? "" : "/"}${fullWithLine}`;
   }
 
-  async function handleOpenSource(e, loc) {
+  async function handleOpenSource(e, loc, sourceNodeId, targetDesc) {
     e.preventDefault();
     e.stopPropagation();
+    if (sourceNodeId) {
+      markJumpHighlight(sourceNodeId);
+    }
+    const desc = targetDesc ? `${targetDesc} (${loc})` : loc;
     const mode = selIdeScheme.value;
     if (mode === "copy") {
-      copyText(loc);
+      copyText(loc, `已复制: ${desc}`);
       return;
     }
 
@@ -1041,7 +1181,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (data.ok) {
             ipcOnline = true;
             ipcDot.classList.add("online");
-            showToast(`已在 Cursor 打开: ${loc}`);
+            showToast(`已在 Cursor 打开: ${desc}`);
             return;
           }
         }
@@ -1069,6 +1209,79 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   const domLiById = new Map();
 
+  function bindRowHighlightClick(rowEl, id) {
+    rowEl.onclick = () => {
+      const sel = window.getSelection ? window.getSelection().toString() : "";
+      if (sel && sel.length > 0) return;
+      toggleRowHighlight(id);
+    };
+  }
+
+  function appendLocBox(rowEl, id, loc, includeStackBtn) {
+    const parentNode = resolveParentCallNode(id);
+    if (!loc && !(parentNode && parentNode[10]) && !includeStackBtn) return;
+
+    const locBox = document.createElement("span");
+    locBox.className = "loc-box";
+
+    if (loc) {
+      const a = document.createElement("a");
+      a.className = "n-loc";
+      a.textContent = `@ ${loc}`;
+      a.href = `#${loc}`;
+      a.title = `点击在远程 Cursor 中打开 ${loc}`;
+      a.onclick = (e) => handleOpenSource(e, loc, id);
+      locBox.appendChild(a);
+    }
+
+    if (parentNode && parentNode[10]) {
+      const parentLoc = parentNode[10];
+      const parentShort = formatStackFrame(parentNode[7]);
+      const pBtn = document.createElement("button");
+      pBtn.className = "copy-btn parent-btn";
+      pBtn.textContent = "↑父函数";
+      pBtn.title = `点击跳转到父函数源码: ${parentShort} (@ ${parentLoc})\n按住 Alt 点击可在当前调用树中定位父节点`;
+      pBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.altKey) {
+          revealAndFocusNode(parentNode[0]);
+          return;
+        }
+        handleOpenSource(e, parentLoc, id, `父函数 ${parentShort}`);
+      };
+      locBox.appendChild(pBtn);
+    }
+
+    if (loc) {
+      const cpBtn = document.createElement("button");
+      cpBtn.className = "copy-btn";
+      cpBtn.textContent = "复制";
+      cpBtn.title = "复制 相对路径:行号 (可在 Cursor 按 Ctrl+P 粘贴回车直达)";
+      cpBtn.onclick = (e) => {
+        e.stopPropagation();
+        copyText(loc);
+      };
+      locBox.appendChild(cpBtn);
+    }
+
+    if (includeStackBtn) {
+      const stackBtn = document.createElement("button");
+      stackBtn.className = "copy-btn";
+      stackBtn.textContent = "调用栈";
+      stackBtn.title = "复制当前条目往上的单行调用栈 (func1 -> func2 -> func3)";
+      stackBtn.onclick = (e) => {
+        e.stopPropagation();
+        const stackText = buildCallStackText(id);
+        const depthCnt = stackText ? stackText.split(" -> ").length : 0;
+        copyText(stackText, `已复制调用栈 (${depthCnt} 层): ${stackText}`);
+      };
+      locBox.appendChild(stackBtn);
+    }
+
+    rowEl.appendChild(locBox);
+  }
+
   function createNodeLi(n, relDepth, expandLimit) {
     const id = n[0];
     const kind = n[1];
@@ -1088,7 +1301,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const div = document.createElement("div");
       const cls = kind === 1 ? "special-collapsed" : (kind === 2 ? "special-ccall" : "special-warn");
       div.className = `node-row ${cls}`;
+      if (isRowHighlighted(id)) {
+        div.classList.add("row-hl");
+      }
       div.innerHTML = `<span class="twisty leaf">·</span><span class="seq-tag">#${String(seq).padStart(6, "0")}</span><span>${esc(label)}</span>`;
+      if (kind === 2) {
+        appendLocBox(div, id, "", true);
+      }
+      bindRowHighlightClick(div, id);
       li.appendChild(div);
       domLiById.set(id, li);
       return li;
@@ -1100,6 +1320,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const row = document.createElement("div");
     row.className = "node-row";
+    if (isRowHighlighted(id)) {
+      row.classList.add("row-hl");
+    }
     if (searchQuery && matchesQuery(n, searchQuery)) {
       row.classList.add("search-hit");
     }
@@ -1138,36 +1361,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     sigSpan.innerHTML = sigHtml;
     row.appendChild(sigSpan);
 
-    if (loc) {
-      const locBox = document.createElement("span");
-      locBox.className = "loc-box";
-
-      const a = document.createElement("a");
-      a.className = "n-loc";
-      a.textContent = `@ ${loc}`;
-      a.href = `#${loc}`;
-      a.title = `点击在远程 Cursor 中打开 ${loc}`;
-      a.onclick = (e) => handleOpenSource(e, loc);
-      locBox.appendChild(a);
-
-      const cpBtn = document.createElement("button");
-      cpBtn.className = "copy-btn";
-      cpBtn.textContent = "复制";
-      cpBtn.title = "复制 相对路径:行号 (可在 Cursor 按 Ctrl+P 粘贴回车直达)";
-      cpBtn.onclick = (e) => {
-        e.stopPropagation();
-        copyText(loc);
-      };
-      locBox.appendChild(cpBtn);
-
-      row.appendChild(locBox);
-    }
+    appendLocBox(row, id, loc, true);
 
     if (hasKids) {
-      twisty.onclick = () => toggleNode(id, li, n, relDepth);
+      twisty.onclick = (e) => { e.stopPropagation(); toggleNode(id, li, n, relDepth); };
       sigSpan.style.cursor = "pointer";
       sigSpan.ondblclick = () => toggleNode(id, li, n, relDepth);
     }
+    bindRowHighlightClick(row, id);
 
     li.appendChild(row);
     domLiById.set(id, li);
@@ -1453,6 +1654,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.getElementById("chkWrap").onchange = (e) => {
     document.getElementById("contentArea").classList.toggle("wrap-mode", e.target.checked);
   };
+  btnClearHl.onclick = () => clearAllHighlights();
   document.getElementById("btnToggleSide").onclick = () => {
     document.getElementById("sidebar").classList.toggle("hidden");
   };

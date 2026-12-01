@@ -1,0 +1,1069 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>tp2 — trace.log | vLLM Call Tree</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-panel: #161922;
+    --bg-hover: #1e2330;
+    --bg-active: #28324a;
+    --bg-badge: #212634;
+    --border: #2a3040;
+    --scroll-track: #141821;
+    --scroll-thumb: #3b455e;
+    --scroll-thumb-hover: #56658a;
+    --text: #e2e8f0;
+    --text-dim: #8b95a8;
+    --text-muted: #5c667a;
+    --cls-color: #7dd3fc;
+    --fn-color: #fde047;
+    --mod-color: #c084fc;
+    --arg-name: #94a3b8;
+    --arg-val: #a7f3d0;
+    --ret-color: #fca5a5;
+    --loc-color: #60a5fa;
+    --accent: #38bdf8;
+    --dur-fast: #64748b;
+    --dur-mid: #38bdf8;
+    --dur-slow: #f59e0b;
+    --dur-hot: #f43f5e;
+    --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, monospace;
+  }
+  [data-theme="light"] {
+    --bg: #f8fafc;
+    --bg-panel: #ffffff;
+    --bg-hover: #f1f5f9;
+    --bg-active: #dbeafe;
+    --bg-badge: #e2e8f0;
+    --border: #cbd5e1;
+    --scroll-track: #e2e8f0;
+    --scroll-thumb: #94a3b8;
+    --scroll-thumb-hover: #64748b;
+    --text: #0f172a;
+    --text-dim: #475569;
+    --text-muted: #94a3b8;
+    --cls-color: #0369a1;
+    --fn-color: #b45309;
+    --mod-color: #7e22ce;
+    --arg-name: #64748b;
+    --arg-val: #047857;
+    --ret-color: #be123c;
+    --loc-color: #2563eb;
+    --accent: #0284c7;
+    --dur-fast: #64748b;
+    --dur-mid: #0284c7;
+    --dur-slow: #d97706;
+    --dur-hot: #e11d48;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-size: 13px; overflow: hidden;
+  }
+  /* 醒目易拖拽的横向/纵向滚动滑杆 */
+  ::-webkit-scrollbar { width: 12px; height: 12px; }
+  ::-webkit-scrollbar-track { background: var(--scroll-track); }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb); border-radius: 6px;
+    border: 2px solid var(--scroll-track);
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
+  ::-webkit-scrollbar-corner { background: var(--scroll-track); }
+
+  .app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* 顶部控制栏 */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    padding: 7px 12px; background: var(--bg-panel);
+    border-bottom: 1px solid var(--border); z-index: 30;
+  }
+  .brand {
+    font-weight: 700; font-size: 13.5px; color: var(--accent);
+    margin-right: 4px; display: flex; align-items: center; gap: 6px;
+  }
+  .stat-pill {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: var(--bg-badge); color: var(--text-dim); font-family: var(--font-mono);
+  }
+  .ctrl-group {
+    display: flex; align-items: center; gap: 4px;
+    padding-left: 7px; border-left: 1px solid var(--border);
+  }
+  button, select, input[type="text"] {
+    background: var(--bg-badge); color: var(--text);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 4px 7px; font-size: 12px; outline: none;
+  }
+  button { cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button:hover { background: var(--bg-hover); border-color: var(--accent); }
+  button.active { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+  input[type="text"] { width: 180px; font-family: var(--font-mono); }
+  input[type="text"]:focus { border-color: var(--accent); }
+  label.chk {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 12px; color: var(--text-dim); cursor: pointer; user-select: none;
+    padding: 2px 3px;
+  }
+  label.chk:hover { color: var(--text); }
+  .search-stat { font-size: 11px; color: var(--text-dim); min-width: 48px; text-align: center; font-family: var(--font-mono); }
+
+  /* 主体双栏：关键修复 min-width: 0 让右侧容器正常出现底部横向滑杆 */
+  .main { display: flex; flex: 1; min-height: 0; min-width: 0; }
+  .sidebar {
+    width: 300px; min-width: 210px; max-width: 440px; flex-shrink: 0;
+    background: var(--bg-panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sidebar.hidden { display: none; }
+  .side-tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .side-tab {
+    flex: 1; text-align: center; padding: 7px 6px; font-size: 12px; font-weight: 600;
+    cursor: pointer; color: var(--text-dim); border: none; border-radius: 0;
+    background: transparent; border-bottom: 2px solid transparent;
+  }
+  .side-tab.active { color: var(--accent); border-bottom-color: var(--accent); background: var(--bg-hover); }
+  .side-filter {
+    padding: 6px 8px; border-bottom: 1px solid var(--border);
+    display: flex; gap: 4px; flex-wrap: wrap;
+  }
+  .tag-btn { font-size: 10px; padding: 2px 6px; border-radius: 4px; }
+  .side-list { flex: 1; overflow-y: auto; padding: 6px; }
+  .bm-item {
+    padding: 6px 8px; margin-bottom: 4px; border-radius: 5px;
+    cursor: pointer; border: 1px solid transparent;
+    font-size: 12px; line-height: 1.4;
+  }
+  .bm-item:hover { background: var(--bg-hover); border-color: var(--border); }
+  .bm-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 2px; }
+  .bm-tag {
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 700;
+    padding: 1px 5px; border-radius: 3px; background: var(--bg-badge);
+  }
+  .bm-tag.step { color: #38bdf8; }
+  .bm-tag.alloc { color: #4ade80; }
+  .bm-tag.slot { color: #c084fc; }
+  .bm-tag.free { color: #fb923c; }
+  .bm-tag.hit { color: #facc15; }
+  .bm-tag.ms { color: #f472b6; }
+  .bm-seq { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+  .bm-msg { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); word-break: break-all; }
+
+  /* 右侧树视图区：同时承载纵向与横向滚动条（滑杆常驻窗口底边） */
+  .content {
+    flex: 1; min-width: 0; min-height: 0;
+    overflow-x: auto; overflow-y: auto;
+    padding: 10px 16px 40px 16px;
+  }
+  .meta-box {
+    margin-bottom: 12px; background: var(--bg-panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 12px; max-width: 100%;
+  }
+  .meta-box summary { cursor: pointer; font-weight: 600; color: var(--text-dim); font-size: 12px; }
+  .meta-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 4px 16px; margin-top: 8px; font-family: var(--font-mono); font-size: 11.5px;
+  }
+  .meta-k { color: var(--text-muted); }
+  .meta-v { color: var(--text); word-break: break-all; }
+
+  /* 重要：移除 overflow:hidden，使用 width:max-content 让长行完整撑开横向滑杆 */
+  .phase-card {
+    margin-bottom: 14px; border: 1px solid var(--border);
+    border-radius: 7px; background: var(--bg-panel);
+    min-width: 100%; width: max-content;
+  }
+  .wrap-mode .phase-card { width: 100%; }
+  .phase-header {
+    padding: 7px 12px; background: var(--bg-badge);
+    border-bottom: 1px solid var(--border); border-radius: 6px 6px 0 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 20px;
+    font-weight: 700; font-size: 12.5px; color: var(--accent);
+    cursor: pointer; user-select: none;
+    position: sticky; left: 0;
+  }
+  .phase-body { padding: 6px 10px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
+  .phase-card.collapsed .phase-body { display: none; }
+
+  /* 树节点 */
+  .tree-ul {
+    list-style: none; margin: 0; padding-left: 17px;
+    border-left: 1px dashed var(--border);
+  }
+  .tree-root { padding-left: 2px; border-left: none; }
+  .tree-li { margin: 1px 0; }
+  .node-row {
+    display: flex; align-items: baseline; gap: 5px;
+    padding: 1.5px 6px; border-radius: 4px;
+    white-space: nowrap;
+  }
+  .wrap-mode .node-row { white-space: pre-wrap; word-break: break-all; }
+  .node-row:hover { background: var(--bg-hover); }
+  .node-row.flash {
+    background: var(--bg-active) !important;
+    outline: 1px solid var(--accent);
+  }
+  .node-row.search-hit { background: rgba(250, 204, 21, 0.14); }
+  .node-row.search-current {
+    background: rgba(56, 189, 248, 0.26) !important;
+    outline: 1px solid var(--accent);
+  }
+
+  .twisty {
+    display: inline-block; width: 14px; text-align: center;
+    cursor: pointer; user-select: none; color: var(--text-dim);
+    font-size: 11px; flex-shrink: 0;
+  }
+  .twisty:hover { color: var(--accent); transform: scale(1.15); }
+  .twisty.leaf { color: var(--text-muted); cursor: default; transform: none; }
+
+  .seq-tag { color: var(--text-muted); font-size: 10.5px; flex-shrink: 0; user-select: none; }
+  .dur-badge {
+    font-size: 10.5px; padding: 0 5px; border-radius: 3px;
+    background: var(--bg-badge); flex-shrink: 0;
+  }
+  .dur-fast { color: var(--dur-fast); }
+  .dur-mid { color: var(--dur-mid); font-weight: 600; }
+  .dur-slow { color: var(--dur-slow); font-weight: 700; background: rgba(245, 158, 11, 0.14); }
+  .dur-hot { color: var(--dur-hot); font-weight: 700; background: rgba(244, 63, 94, 0.16); }
+
+  .n-cls { color: var(--cls-color); font-weight: 600; }
+  .n-mod { color: var(--mod-color); }
+  .n-fn { color: var(--fn-color); font-weight: 600; }
+  .n-args { color: var(--arg-val); }
+  .n-arrow { color: var(--text-muted); margin: 0 2px; }
+  .n-ret { color: var(--ret-color); }
+  .n-cnt {
+    font-size: 10px; color: var(--text-muted);
+    background: var(--bg-badge); padding: 0 5px; border-radius: 999px;
+    cursor: pointer; flex-shrink: 0;
+  }
+
+  /* 右侧常驻吸边源码位置胶囊：无论行多长，不用拉滑杆也能直接点击跳转或拷贝！ */
+  .loc-box {
+    margin-left: auto;
+    position: sticky; right: 0;
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 0 6px 0 18px;
+    background: linear-gradient(90deg, transparent 0%, var(--bg-panel) 14px, var(--bg-panel) 100%);
+    flex-shrink: 0;
+  }
+  .node-row:hover .loc-box {
+    background: linear-gradient(90deg, transparent 0%, var(--bg-hover) 14px, var(--bg-hover) 100%);
+  }
+  .n-loc {
+    color: var(--loc-color); font-size: 11px; text-decoration: none;
+    opacity: 0.92; user-select: text; cursor: pointer;
+  }
+  .n-loc:hover { opacity: 1; text-decoration: underline; }
+  .copy-btn {
+    font-size: 10px; padding: 0px 5px;
+    background: var(--bg-badge); border: 1px solid var(--border);
+    color: var(--text-dim); border-radius: 3px; line-height: 1.4;
+  }
+  .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
+
+  .ipc-dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: #64748b; margin-right: 2px;
+  }
+  .ipc-dot.online { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+
+  .special-collapsed {
+    color: var(--mod-color); font-style: italic; font-size: 11.5px;
+    padding: 2px 8px; opacity: 0.9;
+  }
+  .special-ccall { color: var(--text-dim); font-size: 11px; }
+  .special-warn { color: var(--dur-hot); font-weight: 700; padding: 4px 8px; }
+  .toast {
+    position: fixed; bottom: 22px; right: 24px; padding: 7px 14px;
+    background: var(--accent); color: #0f172a; font-weight: 600;
+    border-radius: 6px; font-size: 12px; display: none; z-index: 99;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <button id="btnToggleSide" title="切换左侧书签导航栏">☰</button>
+      <span>vLLM Trace · tp2 (trace.log)</span>
+      <span class="stat-pill" id="statSummary"></span>
+    </div>
+
+    <div class="ctrl-group" title="按调用栈深度一键折叠或展开">
+      <span style="color:var(--text-dim);font-size:11.5px;">层级:</span>
+      <button data-depth="0">折叠</button>
+      <button data-depth="1">L1</button>
+      <button data-depth="2" class="active">L2</button>
+      <button data-depth="3">L3</button>
+      <button data-depth="4">L4</button>
+      <button data-depth="99">全部</button>
+    </div>
+
+    <div class="ctrl-group">
+      <input type="text" id="searchInput" placeholder="搜索类名/函数/参数 (Enter)...">
+      <button id="btnPrev" title="上一个匹配">↑</button>
+      <button id="btnNext" title="下一个匹配">↓</button>
+      <span class="search-stat" id="searchStat">0/0</span>
+    </div>
+
+    <div class="ctrl-group">
+      <label class="chk" title="隐藏 Python 首次 import 模块产生的 ::<module>() 节点">
+        <input type="checkbox" id="chkHideModule" checked> 隐藏 &lt;module&gt;
+      </label>
+      <label class="chk" title="隐藏 vllm.utils / logger / plugins 等辅助工具函数">
+        <input type="checkbox" id="chkHideUtils" checked> 隐藏 utils/plugins
+      </label>
+      <select id="selMinDur" title="只显示耗时达到阈值的调用分支">
+        <option value="0">耗时: 全部</option>
+        <option value="0.1">≥ 0.1 ms</option>
+        <option value="1">≥ 1 ms</option>
+        <option value="10">≥ 10 ms</option>
+        <option value="100">≥ 100 ms</option>
+      </select>
+    </div>
+
+    <div class="ctrl-group">
+      <label class="chk" title="长参数自动换行显示">
+        <input type="checkbox" id="chkWrap"> 换行
+      </label>
+      <span class="ipc-dot" id="ipcDot" title="Cursor 本地跳转服务状态"></span>
+      <select id="selIdeScheme" title="点击 @ 文件:行号 时的跳转方式">
+        <option value="auto">跳转: 自动 (优先IPC直跳 / SSH远程Cursor)</option>
+        <option value="cursor-ssh">跳转: Cursor (SSH 远程窗口)</option>
+        <option value="vscode-ssh">跳转: VS Code (SSH 远程窗口)</option>
+        <option value="cursor-local">跳转: Cursor (纯本地文件)</option>
+        <option value="copy">点击仅复制 路径:行号</option>
+      </select>
+      <input type="text" id="sshHostInput" style="width:128px;" placeholder="SSH主机名(如p40)" title="填写 Cursor 左下角绿色状态栏 'SSH: xxx' 中的主机名，外部浏览器点击即可唤醒该远程窗口">
+      <button id="btnTheme" title="切换深色/浅色主题">☀/☾</button>
+    </div>
+  </div>
+
+  <div class="main">
+    <aside class="sidebar" id="sidebar">
+      <div class="side-tabs">
+        <button class="side-tab active" data-tab="kv">KV 语义事件 (<span id="kvCount">0</span>)</button>
+        <button class="side-tab" data-tab="ms">核心里程碑 (<span id="msCount">0</span>)</button>
+      </div>
+      <div class="side-filter" id="kvFilterBar"></div>
+      <div class="side-list" id="sideList"></div>
+    </aside>
+
+    <main class="content" id="contentArea">
+      <details class="meta-box">
+        <summary>运行环境、源码根路径设置与使用提示 (点击展开)</summary>
+        <div style="margin-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12px;">
+          <span style="color:var(--text-dim);">远端仓库绝对路径:</span>
+          <input type="text" id="repoRootInput" style="width:360px;" value="/data/home/paulning/study/vllm">
+          <span style="color:var(--text-dim);">IPC 服务地址:</span>
+          <input type="text" id="ipcUrlInput" style="width:200px;" value="http://127.0.0.1:18765">
+        </div>
+        <div class="meta-grid" id="metaGrid"></div>
+      </details>
+      <div id="phasesContainer"></div>
+    </main>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script id="trace-payload" type="application/json">{"meta":{"Installed Package":"/data/paul/work/p40-ai/envs/vllm-0102/lib/python3.12/site-packages/vllm","PyTorch":"2.8.0+cu126 (CUDA=12.6)","GPU":"Tesla P40 (CUDA_VISIBLE_DEVICES=0,1)","Attention Backend":"TRITON_ATTN_VLLM_V1","Case":"tp2 | EngineMP=0","Scope":"kv_focus | Phase: kv_init+generate | CollapseLayers: True","LLM Kwargs":"{'model': '/data/paul/work/p40-ai/models/Qwen2.5-0.5B-Instruct', 'dtype': 'half', 'enforce_eager': True, 'block_size': 16, 'max_model_len': 256, 'max_num_seqs': 4, 'max_num_batched_tokens': 256, 'gpu_memory_utilization': 0.5, 'num_gpu_blocks_override': 32, 'enable_prefix_caching': True, 'tensor_parallel_size': 2, 'distributed_executor_backend': 'mp', 'disable_custom_all_reduce': True}"},"phases":[{"index":0,"ts_ms":23145.43,"title":"PHASE 1: EngineCore._initialize_kv_caches","roots":[[1,0,1,38918,23146.322,5554.4,"MainThread","EngineCore#1._initialize_kv_caches","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","(32, 0, KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_cache_groups=<l...)","vllm/v1/engine/core.py:162","",[[2,0,2,103,23146.701,7.067,"MainThread","MultiprocExecutor#1(Executor).get_kv_cache_specs","","[{'model.layers.0.self_attn.attn':...}, {'model.layers.0.self_attn.attn':...}]","vllm/v1/executor/abstract.py:86","",[[3,0,3,102,23147.054,6.679,"MainThread","MultiprocExecutor#1.collective_rpc","method='get_kv_cache_spec', timeout=None, args=(), kwargs=None, non_block=False, ...","[{'model.layers.0.self_attn.attn':...}, {'model.layers.0.self_attn.attn':...}]","vllm/v1/executor/multiproc_executor.py:207","",[[4,0,4,17,23147.427,1.754,"MainThread","MessageQueue#1.enqueue","obj=('get_kv_cache_spec', (), {}, None), timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:486","",[[5,0,5,10,23148.105,0.915,"MainThread","MessageQueue#1.acquire_write","timeout=None","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:372","",[[6,0,8,9,23148.973,0.027,"MainThread","ShmRingBuffer#1.get_data","current_idx=0","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[7,0,11,16,23149.086,0.085,"MainThread","MessageQueue#1.acquire_write","timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:414","",[[8,0,12,13,23149.114,0.009,"MainThread","ShmRingBuffer#1.get_data","current_idx=0","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]]]]]],[9,0,18,83,23149.722,3.407,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>","{'model.layers.0.self_attn.attn': FullAttentionSpec(block_size=16, num_kv_heads=1...}","vllm/v1/executor/multiproc_executor.py:236","",[[10,0,19,82,23150.041,3.037,"MainThread","MessageQueue#2.dequeue","timeout=None, cancel=<Event>","(ResponseStatus.SUCCESS, {'model.layers.0.self_attn.attn':...})","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[11,0,20,73,23150.4,1.668,"MainThread","MessageQueue#2.acquire_read","timeout=None, cancel=<Event>","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:430","",[[12,0,71,72,23152.047,0.012,"MainThread","ShmRingBuffer#2.get_data","current_idx=0","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[13,0,74,81,23152.436,0.632,"MainThread","MessageQueue#2.acquire_read","timeout=None, cancel=<Event>","None","vllm/distributed/device_communicators/shm_broadcast.py:475","",[[14,0,75,76,23152.467,0.01,"MainThread","ShmRingBuffer#2.get_data","current_idx=0","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]],[15,0,77,78,23152.997,0.018,"MainThread","SpinTimer#1.record_activity","","None","vllm/distributed/device_communicators/shm_broadcast.py:33","",[]]]]]]]],[16,0,84,101,23153.217,0.469,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=1, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>","{'model.layers.0.self_attn.attn': FullAttentionSpec(block_size=16, num_kv_heads=1...}","vllm/v1/executor/multiproc_executor.py:236","",[[17,0,85,100,23153.257,0.393,"MainThread","MessageQueue#3.dequeue","timeout=None, cancel=<Event>","(ResponseStatus.SUCCESS, {'model.layers.0.self_attn.attn':...})","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[18,0,86,91,23153.304,0.131,"MainThread","MessageQueue#3.acquire_read","timeout=None, cancel=<Event>","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:430","",[[19,0,89,90,23153.41,0.014,"MainThread","ShmRingBuffer#3.get_data","current_idx=0","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[20,0,92,99,23153.545,0.096,"MainThread","MessageQueue#3.acquire_read","timeout=None, cancel=<Event>","None","vllm/distributed/device_communicators/shm_broadcast.py:475","",[[21,0,93,94,23153.57,0.008,"MainThread","ShmRingBuffer#3.get_data","current_idx=0","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]],[22,0,95,96,23153.601,0.006,"MainThread","SpinTimer#2.record_activity","","None","vllm/distributed/device_communicators/shm_broadcast.py:33","",[]]]]]]]]]]]],[23,0,104,105,23154.165,5010.09,"MainThread","MultiprocExecutor#1(Executor).determine_available_memory","","[12175451136, 12175451136]","vllm/v1/executor/abstract.py:83","skipped 2491624 internal warmup sub-calls",[]],[24,0,106,289,28164.917,19.147,"MainThread","vllm.v1.core.kv_cache_utils::get_kv_cache_config","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136","KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])","vllm/v1/core/kv_cache_utils.py:1094","",[[25,0,107,206,28165.366,4.946,"MainThread","vllm.v1.core.kv_cache_utils::check_enough_kv_cache_memory","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136","None","vllm/v1/core/kv_cache_utils.py:670","",[[26,0,108,205,28165.754,4.551,"MainThread","vllm.v1.core.kv_cache_utils::max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<dict_values>","1572864","vllm/v1/core/kv_cache_utils.py:616","",[[27,0,109,112,28166.136,0.961,"MainThread","FullAttentionSpec#1.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[28,0,110,111,28166.657,0.423,"MainThread","FullAttentionSpec#1(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[29,0,113,116,28167.199,0.122,"MainThread","FullAttentionSpec#2.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[30,0,114,115,28167.269,0.041,"MainThread","FullAttentionSpec#2(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[31,0,117,120,28167.404,0.062,"MainThread","FullAttentionSpec#3.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[32,0,118,119,28167.429,0.029,"MainThread","FullAttentionSpec#3(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[33,0,121,124,28167.544,0.057,"MainThread","FullAttentionSpec#4.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[34,0,122,123,28167.567,0.026,"MainThread","FullAttentionSpec#4(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[35,0,125,128,28167.677,0.064,"MainThread","FullAttentionSpec#5.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[36,0,126,127,28167.698,0.035,"MainThread","FullAttentionSpec#5(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[37,0,129,132,28167.823,0.056,"MainThread","FullAttentionSpec#6.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[38,0,130,131,28167.845,0.027,"MainThread","FullAttentionSpec#6(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[39,0,133,136,28167.953,0.072,"MainThread","FullAttentionSpec#7.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[40,0,134,135,28167.989,0.029,"MainThread","FullAttentionSpec#7(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[41,0,137,140,28168.099,0.054,"MainThread","FullAttentionSpec#8.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[42,0,138,139,28168.12,0.026,"MainThread","FullAttentionSpec#8(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[43,0,141,144,28168.228,0.069,"MainThread","FullAttentionSpec#9.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[44,0,142,143,28168.262,0.028,"MainThread","FullAttentionSpec#9(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[45,0,145,148,28168.374,0.055,"MainThread","FullAttentionSpec#10.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[46,0,146,147,28168.396,0.025,"MainThread","FullAttentionSpec#10(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[47,0,149,152,28168.502,0.052,"MainThread","FullAttentionSpec#11.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[48,0,150,151,28168.523,0.024,"MainThread","FullAttentionSpec#11(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[49,0,153,156,28168.631,0.072,"MainThread","FullAttentionSpec#12.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[50,0,154,155,28168.659,0.035,"MainThread","FullAttentionSpec#12(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[51,0,157,160,28168.777,0.053,"MainThread","FullAttentionSpec#13.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[52,0,158,159,28168.798,0.025,"MainThread","FullAttentionSpec#13(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[53,0,161,164,28168.902,0.052,"MainThread","FullAttentionSpec#14.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[54,0,162,163,28168.923,0.024,"MainThread","FullAttentionSpec#14(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[55,0,165,168,28169.053,0.059,"MainThread","FullAttentionSpec#15.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[56,0,166,167,28169.076,0.028,"MainThread","FullAttentionSpec#15(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[57,0,169,172,28169.185,0.063,"MainThread","FullAttentionSpec#16.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[58,0,170,171,28169.206,0.033,"MainThread","FullAttentionSpec#16(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[59,0,173,176,28169.329,0.057,"MainThread","FullAttentionSpec#17.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[60,0,174,175,28169.352,0.027,"MainThread","FullAttentionSpec#17(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[61,0,177,180,28169.46,0.053,"MainThread","FullAttentionSpec#18.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[62,0,178,179,28169.481,0.024,"MainThread","FullAttentionSpec#18(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[63,0,181,184,28169.585,0.051,"MainThread","FullAttentionSpec#19.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[64,0,182,183,28169.605,0.024,"MainThread","FullAttentionSpec#19(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[65,0,185,188,28169.706,0.05,"MainThread","FullAttentionSpec#20.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[66,0,186,187,28169.726,0.023,"MainThread","FullAttentionSpec#20(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[67,0,189,192,28169.827,0.051,"MainThread","FullAttentionSpec#21.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[68,0,190,191,28169.848,0.023,"MainThread","FullAttentionSpec#21(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[69,0,193,196,28169.948,0.076,"MainThread","FullAttentionSpec#22.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[70,0,194,195,28169.981,0.028,"MainThread","FullAttentionSpec#22(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[71,0,197,200,28170.098,0.053,"MainThread","FullAttentionSpec#23.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[72,0,198,199,28170.118,0.025,"MainThread","FullAttentionSpec#23(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[73,0,201,204,28170.223,0.071,"MainThread","FullAttentionSpec#24.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[74,0,202,203,28170.256,0.03,"MainThread","FullAttentionSpec#24(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]]]]]],[75,0,207,208,28170.688,0.016,"MainThread","vllm.v1.core.kv_cache_utils::is_kv_cache_type_attention_free","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}","False","vllm/v1/core/kv_cache_utils.py:888","",[]],[76,0,209,216,28171.051,1.71,"MainThread","vllm.v1.core.kv_cache_utils::is_kv_cache_type_uniform","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}","True","vllm/v1/core/kv_cache_utils.py:747","",[[77,0,210,215,28171.41,1.315,"MainThread","FullAttentionSpec.merge","specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...]","FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)","vllm/v1/kv_cache_interface.py:108","",[[78,0,211,212,28171.789,0.018,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]],[79,0,213,214,28171.829,0.009,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]]]]]],[80,0,217,288,28173.192,10.818,"MainThread","vllm.v1.core.kv_cache_utils::_get_kv_cache_config_uniform_type","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136","KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])","vllm/v1/core/kv_cache_utils.py:818","",[[81,0,218,267,28173.544,1.002,"MainThread","vllm.v1.core.kv_cache_utils::get_uniform_page_size","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}","4096","vllm/v1/core/kv_cache_utils.py:809","",[[82,0,219,220,28173.582,0.048,"MainThread","FullAttentionSpec#1(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[83,0,221,222,28173.661,0.026,"MainThread","FullAttentionSpec#2(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[84,0,223,224,28173.709,0.022,"MainThread","FullAttentionSpec#3(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[85,0,225,226,28173.75,0.02,"MainThread","FullAttentionSpec#4(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[86,0,227,228,28173.79,0.019,"MainThread","FullAttentionSpec#5(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[87,0,229,230,28173.827,0.018,"MainThread","FullAttentionSpec#6(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[88,0,231,232,28173.861,0.018,"MainThread","FullAttentionSpec#7(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[89,0,233,234,28173.896,0.017,"MainThread","FullAttentionSpec#8(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[90,0,235,236,28173.93,0.018,"MainThread","FullAttentionSpec#9(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[91,0,237,238,28173.985,0.025,"MainThread","FullAttentionSpec#10(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[92,0,239,240,28174.029,0.018,"MainThread","FullAttentionSpec#11(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[93,0,241,242,28174.064,0.018,"MainThread","FullAttentionSpec#12(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[94,0,243,244,28174.099,0.017,"MainThread","FullAttentionSpec#13(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[95,0,245,246,28174.132,0.017,"MainThread","FullAttentionSpec#14(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[96,0,247,248,28174.166,0.018,"MainThread","FullAttentionSpec#15(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[97,0,249,250,28174.203,0.018,"MainThread","FullAttentionSpec#16(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[98,0,251,252,28174.249,0.034,"MainThread","FullAttentionSpec#17(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[99,0,253,254,28174.302,0.019,"MainThread","FullAttentionSpec#18(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[100,0,255,256,28174.338,0.017,"MainThread","FullAttentionSpec#19(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[101,0,257,258,28174.372,0.018,"MainThread","FullAttentionSpec#20(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[102,0,259,260,28174.407,0.019,"MainThread","FullAttentionSpec#21(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[103,0,261,262,28174.444,0.018,"MainThread","FullAttentionSpec#22(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[104,0,263,264,28174.479,0.017,"MainThread","FullAttentionSpec#23(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[105,0,265,266,28174.514,0.017,"MainThread","FullAttentionSpec#24(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[106,0,268,269,28174.933,6.243,"MainThread","vllm.v1.core.kv_cache_utils::get_num_blocks","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), num_layers=24, available_memory=12175451136, page_size=4096","32","vllm/v1/core/kv_cache_utils.py:786","",[]],[107,0,270,277,28181.638,0.968,"MainThread","vllm.v1.core.kv_cache_utils::create_kv_cache_group_specs","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, grouped_layer_names=[['model.layers.0.self_attn.attn'...]]","[KVCacheGroupSpec(layer_names=<list>, kv_cache_spec=<FullAttentionSpec>)]","vllm/v1/core/kv_cache_utils.py:718","",[[108,0,271,276,28181.715,0.853,"MainThread","FullAttentionSpec.merge","specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...]","FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)","vllm/v1/kv_cache_interface.py:108","",[[109,0,272,273,28181.834,0.01,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]],[110,0,274,275,28181.862,0.007,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]]]]]],[111,0,278,287,28183.368,0.357,"MainThread","vllm.v1.core.kv_cache_utils::get_max_concurrency_for_kv_cache_config","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_config=KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])","2","vllm/v1/core/kv_cache_utils.py:768","",[[112,0,279,284,28183.474,0.193,"MainThread","vllm.v1.core.kv_cache_utils::max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<generator>","65536","vllm/v1/core/kv_cache_utils.py:616","",[[113,0,280,283,28183.562,0.088,"MainThread","FullAttentionSpec#25.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[114,0,281,282,28183.59,0.048,"MainThread","FullAttentionSpec#25(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]]]],[115,0,285,286,28183.686,0.026,"MainThread","FullAttentionSpec#25(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]]]]]],[116,0,290,473,28184.218,8.335,"MainThread","vllm.v1.core.kv_cache_utils::get_kv_cache_config","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136","KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])","vllm/v1/core/kv_cache_utils.py:1094","",[[117,0,291,390,28184.337,3.4,"MainThread","vllm.v1.core.kv_cache_utils::check_enough_kv_cache_memory","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136","None","vllm/v1/core/kv_cache_utils.py:670","",[[118,0,292,389,28184.413,3.318,"MainThread","vllm.v1.core.kv_cache_utils::max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<dict_values>","1572864","vllm/v1/core/kv_cache_utils.py:616","",[[119,0,293,296,28184.498,0.081,"MainThread","FullAttentionSpec#26.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[120,0,294,295,28184.524,0.044,"MainThread","FullAttentionSpec#26(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[121,0,297,300,28184.655,0.06,"MainThread","FullAttentionSpec#27.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[122,0,298,299,28184.678,0.028,"MainThread","FullAttentionSpec#27(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[123,0,301,304,28184.788,0.055,"MainThread","FullAttentionSpec#28.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[124,0,302,303,28184.809,0.026,"MainThread","FullAttentionSpec#28(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[125,0,305,308,28184.915,0.072,"MainThread","FullAttentionSpec#29.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[126,0,306,307,28184.936,0.042,"MainThread","FullAttentionSpec#29(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[127,0,309,312,28185.062,0.057,"MainThread","FullAttentionSpec#30.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[128,0,310,311,28185.084,0.028,"MainThread","FullAttentionSpec#30(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[129,0,313,316,28185.199,0.071,"MainThread","FullAttentionSpec#31.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[130,0,314,315,28185.222,0.039,"MainThread","FullAttentionSpec#31(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[131,0,317,320,28185.35,0.057,"MainThread","FullAttentionSpec#32.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[132,0,318,319,28185.373,0.027,"MainThread","FullAttentionSpec#32(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[133,0,321,324,28185.483,0.059,"MainThread","FullAttentionSpec#33.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[134,0,322,323,28185.504,0.025,"MainThread","FullAttentionSpec#33(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[135,0,325,328,28185.614,0.054,"MainThread","FullAttentionSpec#34.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[136,0,326,327,28185.635,0.026,"MainThread","FullAttentionSpec#34(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[137,0,329,332,28185.74,0.052,"MainThread","FullAttentionSpec#35.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[138,0,330,331,28185.761,0.024,"MainThread","FullAttentionSpec#35(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[139,0,333,336,28185.862,0.062,"MainThread","FullAttentionSpec#36.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[140,0,334,335,28185.891,0.025,"MainThread","FullAttentionSpec#36(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[141,0,337,340,28186.013,0.059,"MainThread","FullAttentionSpec#37.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[142,0,338,339,28186.037,0.027,"MainThread","FullAttentionSpec#37(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[143,0,341,344,28186.143,0.051,"MainThread","FullAttentionSpec#38.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[144,0,342,343,28186.163,0.024,"MainThread","FullAttentionSpec#38(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[145,0,345,348,28186.276,0.057,"MainThread","FullAttentionSpec#39.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[146,0,346,347,28186.299,0.027,"MainThread","FullAttentionSpec#39(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[147,0,349,352,28186.406,0.052,"MainThread","FullAttentionSpec#40.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[148,0,350,351,28186.426,0.024,"MainThread","FullAttentionSpec#40(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[149,0,353,356,28186.536,0.054,"MainThread","FullAttentionSpec#41.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[150,0,354,355,28186.558,0.025,"MainThread","FullAttentionSpec#41(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[151,0,357,360,28186.66,0.065,"MainThread","FullAttentionSpec#42.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[152,0,358,359,28186.687,0.031,"MainThread","FullAttentionSpec#42(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[153,0,361,364,28186.797,0.053,"MainThread","FullAttentionSpec#43.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[154,0,362,363,28186.818,0.025,"MainThread","FullAttentionSpec#43(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[155,0,365,368,28186.921,0.067,"MainThread","FullAttentionSpec#44.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[156,0,366,367,28186.941,0.039,"MainThread","FullAttentionSpec#44(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[157,0,369,372,28187.061,0.053,"MainThread","FullAttentionSpec#45.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[158,0,370,371,28187.082,0.025,"MainThread","FullAttentionSpec#45(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[159,0,373,376,28187.185,0.151,"MainThread","FullAttentionSpec#46.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[160,0,374,375,28187.205,0.121,"MainThread","FullAttentionSpec#46(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[161,0,377,380,28187.414,0.056,"MainThread","FullAttentionSpec#47.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[162,0,378,379,28187.436,0.027,"MainThread","FullAttentionSpec#47(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[163,0,381,384,28187.543,0.052,"MainThread","FullAttentionSpec#48.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[164,0,382,383,28187.563,0.024,"MainThread","FullAttentionSpec#48(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[165,0,385,388,28187.667,0.052,"MainThread","FullAttentionSpec#49.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[166,0,386,387,28187.687,0.025,"MainThread","FullAttentionSpec#49(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]]]]]],[167,0,391,392,28187.791,0.009,"MainThread","vllm.v1.core.kv_cache_utils::is_kv_cache_type_attention_free","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}","False","vllm/v1/core/kv_cache_utils.py:888","",[]],[168,0,393,400,28187.846,0.921,"MainThread","vllm.v1.core.kv_cache_utils::is_kv_cache_type_uniform","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}","True","vllm/v1/core/kv_cache_utils.py:747","",[[169,0,394,399,28187.908,0.837,"MainThread","FullAttentionSpec.merge","specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...]","FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)","vllm/v1/kv_cache_interface.py:108","",[[170,0,395,396,28188.038,0.011,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]],[171,0,397,398,28188.065,0.006,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]]]]]],[172,0,401,472,28188.888,3.616,"MainThread","vllm.v1.core.kv_cache_utils::_get_kv_cache_config_uniform_type","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, available_memory=12175451136","KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])","vllm/v1/core/kv_cache_utils.py:818","",[[173,0,402,451,28188.941,0.974,"MainThread","vllm.v1.core.kv_cache_utils::get_uniform_page_size","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}","4096","vllm/v1/core/kv_cache_utils.py:809","",[[174,0,403,404,28188.977,0.04,"MainThread","FullAttentionSpec#26(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[175,0,405,406,28189.042,0.024,"MainThread","FullAttentionSpec#27(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[176,0,407,408,28189.087,0.021,"MainThread","FullAttentionSpec#28(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[177,0,409,410,28189.127,0.019,"MainThread","FullAttentionSpec#29(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[178,0,411,412,28189.163,0.019,"MainThread","FullAttentionSpec#30(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[179,0,413,414,28189.199,0.029,"MainThread","FullAttentionSpec#31(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[180,0,415,416,28189.259,0.023,"MainThread","FullAttentionSpec#32(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[181,0,417,418,28189.3,0.019,"MainThread","FullAttentionSpec#33(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[182,0,419,420,28189.337,0.019,"MainThread","FullAttentionSpec#34(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[183,0,421,422,28189.374,0.018,"MainThread","FullAttentionSpec#35(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[184,0,423,424,28189.41,0.018,"MainThread","FullAttentionSpec#36(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[185,0,425,426,28189.445,0.017,"MainThread","FullAttentionSpec#37(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[186,0,427,428,28189.48,0.028,"MainThread","FullAttentionSpec#38(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[187,0,429,430,28189.527,0.019,"MainThread","FullAttentionSpec#39(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[188,0,431,432,28189.564,0.018,"MainThread","FullAttentionSpec#40(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[189,0,433,434,28189.599,0.018,"MainThread","FullAttentionSpec#41(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[190,0,435,436,28189.634,0.018,"MainThread","FullAttentionSpec#42(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[191,0,437,438,28189.669,0.018,"MainThread","FullAttentionSpec#43(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[192,0,439,440,28189.704,0.018,"MainThread","FullAttentionSpec#44(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[193,0,441,442,28189.739,0.017,"MainThread","FullAttentionSpec#45(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[194,0,443,444,28189.774,0.018,"MainThread","FullAttentionSpec#46(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[195,0,445,446,28189.81,0.018,"MainThread","FullAttentionSpec#47(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[196,0,447,448,28189.846,0.018,"MainThread","FullAttentionSpec#48(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]],[197,0,449,450,28189.882,0.018,"MainThread","FullAttentionSpec#49(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]],[198,0,452,453,28190.015,0.3,"MainThread","vllm.v1.core.kv_cache_utils::get_num_blocks","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), num_layers=24, available_memory=12175451136, page_size=4096","32","vllm/v1/core/kv_cache_utils.py:786","",[]],[199,0,454,461,28190.494,0.975,"MainThread","vllm.v1.core.kv_cache_utils::create_kv_cache_group_specs","kv_cache_spec={'model.layers.0.self_attn.attn': FullAttentionSpec(block_siz...}, grouped_layer_names=[['model.layers.0.self_attn.attn'...]]","[KVCacheGroupSpec(layer_names=<list>, kv_cache_spec=<FullAttentionSpec>)]","vllm/v1/core/kv_cache_utils.py:718","",[[200,0,455,460,28190.561,0.878,"MainThread","FullAttentionSpec.merge","specs=[FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=...]","FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...)","vllm/v1/kv_cache_interface.py:108","",[[201,0,456,457,28190.672,0.01,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]],[202,0,458,459,28190.7,0.007,"MainThread","FullAttentionSpec.merge_window_sizes","window_sizes={}","None","vllm/v1/kv_cache_interface.py:97","",[]]]]]],[203,0,462,471,28191.88,0.348,"MainThread","vllm.v1.core.kv_cache_utils::get_max_concurrency_for_kv_cache_config","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_config=KVCacheConfig(num_blocks=32, kv_cache_tensors=[<KVCacheTensor>, <KVCac...], kv_cache_groups=[<KVCacheGroupSpec>])","2","vllm/v1/core/kv_cache_utils.py:768","",[[204,0,463,468,28191.99,0.183,"MainThread","vllm.v1.core.kv_cache_utils::max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...), kv_cache_specs=<generator>","65536","vllm/v1/core/kv_cache_utils.py:616","",[[205,0,464,467,28192.076,0.081,"MainThread","FullAttentionSpec#50.max_memory_usage_bytes","vllm_config=VllmConfig(model_config=ModelConfig(model='/data/paul/work/p40-ai/models/Qwen2.5...', runner='auto', convert='auto'...), cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.5, swap_space=4...), parallel_config=ParallelConfig(pipeline_parallel_size=1, tensor_parallel_size=2, data_parallel_size=1...)...)","65536","vllm/v1/kv_cache_interface.py:87","",[[206,0,465,466,28192.102,0.044,"MainThread","FullAttentionSpec#50(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]]]],[207,0,469,470,28192.191,0.024,"MainThread","FullAttentionSpec#50(AttentionSpec).page_size_bytes","","4096","vllm/v1/kv_cache_interface.py:65","",[]]]]]]]],[208,0,474,475,28192.978,0.957,"MainThread","vllm.v1.core.kv_cache_utils::unify_kv_cache_configs","kv_cache_configs=[KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_ca...]","[KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_cache_groups=<list>), ...]","vllm/v1/core/kv_cache_utils.py:1136","",[]],[209,0,476,38917,28194.357,505.201,"MainThread","MultiprocExecutor#1(Executor).initialize_from_config","kv_cache_configs=[KVCacheConfig(num_blocks=32, kv_cache_tensors=<list>, kv_ca...]","None","vllm/v1/executor/abstract.py:66","",[[210,0,477,2728,28194.425,30.443,"MainThread","MultiprocExecutor#1.collective_rpc","method='initialize_from_config', timeout=None, args=([<KVCacheConfig>, <KVCacheConfig>]), kwargs=None, non_block=False, ...","[None, None]","vllm/v1/executor/multiproc_executor.py:207","",[[211,0,478,491,28194.472,0.689,"MainThread","MessageQueue#1.enqueue","obj=('initialize_from_config', (<list>), {}, None), timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:486","",[[212,0,479,484,28194.88,0.15,"MainThread","MessageQueue#1.acquire_write","timeout=None","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:372","",[[213,0,482,483,28195.003,0.015,"MainThread","ShmRingBuffer#1.get_data","current_idx=2","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[214,0,485,490,28195.083,0.071,"MainThread","MessageQueue#1.acquire_write","timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:414","",[[215,0,486,487,28195.107,0.007,"MainThread","ShmRingBuffer#1.get_data","current_idx=2","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]]]]]],[216,0,492,2709,28195.228,29.271,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>","None","vllm/v1/executor/multiproc_executor.py:236","",[[217,0,493,2708,28195.27,29.205,"MainThread","MessageQueue#2.dequeue","timeout=None, cancel=<Event>","(ResponseStatus.SUCCESS, None)","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[218,0,494,2699,28195.309,29.007,"MainThread","MessageQueue#2.acquire_read","timeout=None, cancel=<Event>","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:430","",[[219,0,2697,2698,28224.297,0.01,"MainThread","ShmRingBuffer#2.get_data","current_idx=2","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[220,0,2700,2707,28224.387,0.08,"MainThread","MessageQueue#2.acquire_read","timeout=None, cancel=<Event>","None","vllm/distributed/device_communicators/shm_broadcast.py:475","",[[221,0,2701,2702,28224.41,0.006,"MainThread","ShmRingBuffer#2.get_data","current_idx=2","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]],[222,0,2703,2704,28224.433,0.005,"MainThread","SpinTimer#1.record_activity","","None","vllm/distributed/device_communicators/shm_broadcast.py:33","",[]]]]]]]],[223,0,2710,2727,28224.542,0.32,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=1, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>","None","vllm/v1/executor/multiproc_executor.py:236","",[[224,0,2711,2726,28224.566,0.277,"MainThread","MessageQueue#3.dequeue","timeout=None, cancel=<Event>","(ResponseStatus.SUCCESS, None)","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[225,0,2712,2717,28224.602,0.09,"MainThread","MessageQueue#3.acquire_read","timeout=None, cancel=<Event>","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:430","",[[226,0,2715,2716,28224.672,0.01,"MainThread","ShmRingBuffer#3.get_data","current_idx=2","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[227,0,2718,2725,28224.749,0.087,"MainThread","MessageQueue#3.acquire_read","timeout=None, cancel=<Event>","None","vllm/distributed/device_communicators/shm_broadcast.py:475","",[[228,0,2719,2720,28224.77,0.007,"MainThread","ShmRingBuffer#3.get_data","current_idx=2","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]],[229,0,2721,2722,28224.794,0.011,"MainThread","SpinTimer#2.record_activity","","None","vllm/distributed/device_communicators/shm_broadcast.py:33","",[]]]]]]]]]],[230,0,2729,38916,28224.911,474.634,"MainThread","MultiprocExecutor#1.collective_rpc","method='compile_or_warm_up_model', timeout=None, args=(), kwargs=None, non_block=False, ...","[None, None]","vllm/v1/executor/multiproc_executor.py:207","",[[231,0,2730,2743,28224.945,0.27,"MainThread","MessageQueue#1.enqueue","obj=('compile_or_warm_up_model', (), {}, None), timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:486","",[[232,0,2731,2736,28225.0,0.104,"MainThread","MessageQueue#1.acquire_write","timeout=None","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:372","",[[233,0,2734,2735,28225.076,0.018,"MainThread","ShmRingBuffer#1.get_data","current_idx=3","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[234,0,2737,2742,28225.144,0.063,"MainThread","MessageQueue#1.acquire_write","timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:414","",[[235,0,2738,2739,28225.165,0.007,"MainThread","ShmRingBuffer#1.get_data","current_idx=3","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]]]]]],[236,0,2744,38897,28225.278,473.872,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>","None","vllm/v1/executor/multiproc_executor.py:236","",[[237,0,2745,38896,28225.303,473.821,"MainThread","MessageQueue#2.dequeue","timeout=None, cancel=<Event>","(ResponseStatus.SUCCESS, None)","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[238,0,2746,38887,28225.338,473.599,"MainThread","MessageQueue#2.acquire_read","timeout=None, cancel=<Event>","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:430","",[[239,0,38885,38886,28698.918,0.01,"MainThread","ShmRingBuffer#2.get_data","current_idx=3","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[240,0,38888,38895,28699.033,0.083,"MainThread","MessageQueue#2.acquire_read","timeout=None, cancel=<Event>","None","vllm/distributed/device_communicators/shm_broadcast.py:475","",[[241,0,38889,38890,28699.056,0.007,"MainThread","ShmRingBuffer#2.get_data","current_idx=3","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]],[242,0,38891,38892,28699.081,0.005,"MainThread","SpinTimer#1.record_activity","","None","vllm/distributed/device_communicators/shm_broadcast.py:33","",[]]]]]]]],[243,0,38898,38915,28699.198,0.34,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=1, worker_response_mq=<MessageQueue>...), dequeue_timeout=None, cancel_event=<Event>","None","vllm/v1/executor/multiproc_executor.py:236","",[[244,0,38899,38914,28699.224,0.296,"MainThread","MessageQueue#3.dequeue","timeout=None, cancel=<Event>","(ResponseStatus.SUCCESS, None)","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[245,0,38900,38905,28699.273,0.101,"MainThread","MessageQueue#3.acquire_read","timeout=None, cancel=<Event>","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:430","",[[246,0,38903,38904,28699.354,0.01,"MainThread","ShmRingBuffer#3.get_data","current_idx=3","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[247,0,38906,38913,28699.434,0.078,"MainThread","MessageQueue#3.acquire_read","timeout=None, cancel=<Event>","None","vllm/distributed/device_communicators/shm_broadcast.py:475","",[[248,0,38907,38908,28699.455,0.007,"MainThread","ShmRingBuffer#3.get_data","current_idx=3","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]],[249,0,38909,38910,28699.478,0.005,"MainThread","SpinTimer#2.record_activity","","None","vllm/distributed/device_communicators/shm_broadcast.py:33","",[]]]]]]]]]]]]]]]},{"index":1,"ts_ms":29354.88,"title":"CASE [tp2]: 20-token Prefill + 16-token Decode (cross block boundary)","roots":[[250,0,38919,38919,29355.834,-1,"MainThread","LLM#1.generate","prompts=[{'prompt_token_ids': <list>}], sampling_params=SamplingParams(max_toks=16, temp=0.0), use_tqdm=False, lora_request=None, priority=None","","vllm/entrypoints/llm.py:330","",[[251,0,38920,38921,29356.161,0.02,"MainThread","LLM#1._get_modality_specific_lora_reqs","prompts=[{'prompt_token_ids': <list>}], lora_request=None","None","vllm/entrypoints/llm.py:399","",[]],[252,0,38922,39035,29356.509,23.079,"MainThread","LLM#1._validate_and_add_requests","prompts=[{'prompt_token_ids': <list>}], params=SamplingParams(max_toks=16, temp=0.0), use_tqdm=False, lora_request=None, priority=None","None","vllm/entrypoints/llm.py:1456","",[[253,0,38923,38924,29357.159,0.018,"MainThread","vllm.entrypoints.utils::_validate_truncation_size","max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={}","None","vllm/entrypoints/utils.py:172","",[]],[254,0,38925,39034,29357.503,22.079,"MainThread","LLM#1._add_request","prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}, params=SamplingParams(max_toks=16, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0","None","vllm/entrypoints/llm.py:1510","",[[255,0,38926,39033,29357.848,21.726,"MainThread","LLMEngine#1.add_request","request_id='0', prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}, params=SamplingParams(max_toks=16, temp=0.0), arrival_time=None, lora_request=None, ...","None","vllm/v1/engine/llm_engine.py:196","",[[256,0,38927,38950,29358.208,12.374,"MainThread","Processor#1.process_inputs","request_id='0', prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}, params=SamplingParams(max_toks=16, temp=0.0), arrival_time=None, lora_request=None, ...","(None, <EngineCoreRequest>)","vllm/v1/engine/processor.py:314","",[[257,0,38928,38929,29358.505,0.016,"MainThread","Processor#1._validate_lora","lora_request=None","None","vllm/v1/engine/processor.py:204","",[]],[258,0,38930,38941,29358.803,1.524,"MainThread","Processor#1._validate_params","params=SamplingParams(max_toks=16, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:144","",[[259,0,38931,38932,29359.103,0.018,"MainThread","Processor#1._validate_logprobs","params=SamplingParams(max_toks=16, temp=0.0)","None","vllm/v1/engine/processor.py:62","",[]],[260,0,38933,38938,29359.411,0.608,"MainThread","Processor#1._validate_sampling_params","params=SamplingParams(max_toks=16, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:90","",[[261,0,38934,38935,29359.69,0.015,"MainThread","Processor#1._validate_structured_output","params=SamplingParams(max_toks=16, temp=0.0)","None","vllm/v1/engine/processor.py:209","",[]],[262,0,38936,38937,29359.99,0.02,"MainThread","Processor#1._validate_logit_bias","params=SamplingParams(max_toks=16, temp=0.0)","None","vllm/v1/engine/processor.py:112","",[]]]],[263,0,38939,38940,29360.304,0.014,"MainThread","Processor#1._validate_supported_sampling_params","params=SamplingParams(max_toks=16, temp=0.0)","None","vllm/v1/engine/processor.py:132","",[]]]],[264,0,38942,38945,29360.622,2.078,"MainThread","Processor#1._validate_multi_modal_uuids","prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}","None","vllm/v1/engine/processor.py:161","",[[265,0,38943,38944,29362.667,0.023,"MainThread","vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt","single_prompt={'prompt_token_ids': [100, 101, 102, 103, ...+16]}","None","vllm/v1/engine/processor.py:169","",[]]]],[266,0,38946,38949,29367.524,1.115,"MainThread","Processor#1._validate_model_inputs","inputs={'type': 'token', 'prompt_token_ids': [100, 101, 102, 103, .....}, lora_request=None","None","vllm/v1/engine/processor.py:439","",[[267,0,38947,38948,29368.085,0.538,"MainThread","Processor#1._validate_model_input","prompt_inputs={'type': 'token', 'prompt_token_ids': [100, 101, 102, 103, .....}, lora_request=None, prompt_type='decoder'","None","vllm/v1/engine/processor.py:453","",[]]]]]],[268,0,38951,39006,29370.911,3.988,"MainThread","OutputProcessor#1.add_request","request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None","None","vllm/v1/engine/output_processor.py:338","",[[269,0,38952,39005,29371.263,3.116,"MainThread","RequestState.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...","<RequestState>","vllm/v1/engine/output_processor.py:122","",[[270,0,38953,38954,29371.571,0.032,"MainThread","LogprobsProcessor.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)","vllm/v1/engine/logprobs.py:35","",[]],[271,0,38955,39002,29371.918,2.067,"MainThread","IncrementalDetokenizer.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","<FastIncrementalDetokenizer>","vllm/v1/engine/detokenizer.py:46","",[[272,0,38956,39001,29372.254,1.724,"MainThread","FastIncrementalDetokenizer#1.__init__","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:167","",[[273,0,38957,38960,29372.539,0.292,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).__init__","request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:70","",[[274,0,38958,38959,29372.804,0.014,"MainThread","FastIncrementalDetokenizer#1(IncrementalDetokenizer).__init__","","None","vllm/v1/engine/detokenizer.py:31","",[]]]],[275,0,38961,38962,29373.341,0.027,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=100","None","vllm/v1/engine/detokenizer.py:230","",[]],[276,0,38963,38964,29373.394,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=101","None","vllm/v1/engine/detokenizer.py:230","",[]],[277,0,38965,38966,29373.427,0.012,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=102","None","vllm/v1/engine/detokenizer.py:230","",[]],[278,0,38967,38968,29373.455,0.011,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=103","None","vllm/v1/engine/detokenizer.py:230","",[]],[279,0,38969,38970,29373.481,0.012,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=104","None","vllm/v1/engine/detokenizer.py:230","",[]],[280,0,38971,38972,29373.522,0.012,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=105","None","vllm/v1/engine/detokenizer.py:230","",[]],[281,0,38973,38974,29373.549,0.012,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=106","None","vllm/v1/engine/detokenizer.py:230","",[]],[282,0,38975,38976,29373.576,0.012,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=107","None","vllm/v1/engine/detokenizer.py:230","",[]],[283,0,38977,38978,29373.602,0.013,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=108","None","vllm/v1/engine/detokenizer.py:230","",[]],[284,0,38979,38980,29373.63,0.013,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=109","None","vllm/v1/engine/detokenizer.py:230","",[]],[285,0,38981,38982,29373.657,0.013,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=110","None","vllm/v1/engine/detokenizer.py:230","",[]],[286,0,38983,38984,29373.685,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=111","None","vllm/v1/engine/detokenizer.py:230","",[]],[287,0,38985,38986,29373.713,0.013,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=112","None","vllm/v1/engine/detokenizer.py:230","",[]],[288,0,38987,38988,29373.741,0.015,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=113","None","vllm/v1/engine/detokenizer.py:230","",[]],[289,0,38989,38990,29373.77,0.015,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=114","None","vllm/v1/engine/detokenizer.py:230","",[]],[290,0,38991,38992,29373.799,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=115","None","vllm/v1/engine/detokenizer.py:230","",[]],[291,0,38993,38994,29373.831,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=116","None","vllm/v1/engine/detokenizer.py:230","",[]],[292,0,38995,38996,29373.863,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=117","None","vllm/v1/engine/detokenizer.py:230","",[]],[293,0,38997,38998,29373.894,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=118","None","vllm/v1/engine/detokenizer.py:230","",[]],[294,0,38999,39000,29373.936,0.02,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=119","None","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[295,0,39003,39004,29374.344,0.024,"MainThread","RequestState#1.__init__","request_id='0', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...","None","vllm/v1/engine/output_processor.py:82","",[]]]]]],[296,0,39007,39032,29375.193,4.376,"MainThread","InprocClient#1.add_request","request=<EngineCoreRequest>","None","vllm/v1/engine/core_client.py:254","",[[297,0,39008,39025,29375.499,3.076,"MainThread","EngineCore#1.preprocess_add_request","request=<EngineCoreRequest>","(Request(id='0', st=WAITING, comp=0/20), 0)","vllm/v1/engine/core.py:433","",[[298,0,39009,39024,29375.765,2.795,"MainThread","Request.from_engine_core_request","request=<EngineCoreRequest>, block_hasher=<function>","Request(id='0', st=WAITING, comp=0/20)","vllm/v1/request.py:122","",[[299,0,39010,39023,29376.093,2.457,"MainThread","Request#1.__init__","request_id='0', prompt_token_ids=[100, 101, 102, 103, ...+16], sampling_params=SamplingParams(max_toks=16, temp=0.0), pooling_params=None, eos_token_id=151645, ...","None","vllm/v1/request.py:25","",[[300,0,39011,39022,29376.682,1.846,"MainThread","vllm.v1.core.kv_cache_utils::get_request_block_hasher.<locals>.request_block_hasher","request=Request(id='0', st=WAITING, comp=0/20)","[b'8e99c287..'(32B)]","vllm/v1/core/kv_cache_utils.py:576","",[[301,0,39012,39013,29376.946,0.033,"MainThread","Request#1.num_tokens","","20","vllm/v1/request.py:164","",[]],[302,0,39014,39019,29377.274,0.604,"MainThread","vllm.v1.core.kv_cache_utils::generate_block_hash_extra_keys","request=Request(id='0', st=WAITING, comp=0/20), start_token_idx=0, end_token_idx=16, start_mm_idx=0","(None, 0)","vllm/v1/core/kv_cache_utils.py:509","",[[303,0,39015,39016,29377.559,0.016,"MainThread","vllm.v1.core.kv_cache_utils::_gen_mm_extra_hash_keys","request=Request(id='0', st=WAITING, comp=0/20), start_token_idx=0, end_token_idx=16, start_mm_idx=0","([], 0)","vllm/v1/core/kv_cache_utils.py:426","",[]],[304,0,39017,39018,29377.853,0.013,"MainThread","vllm.v1.core.kv_cache_utils::_gen_lora_extra_hash_keys","request=Request(id='0', st=WAITING, comp=0/20)","[]","vllm/v1/core/kv_cache_utils.py:494","",[]]]],[305,0,39020,39021,29378.195,0.312,"MainThread","vllm.v1.core.kv_cache_utils::hash_block_tokens","hash_function=<function>, parent_block_hash=None, curr_block_token_ids=[100, 101, 102, 103, ...+12], extra_keys=None","b'8e99c287..'(32B)","vllm/v1/core/kv_cache_utils.py:539","",[]]]]]]]]]],[306,0,39026,39031,29378.884,0.679,"MainThread","EngineCore#1.add_request","request=Request(id='0', st=WAITING, comp=0/20), request_wave=0","None","vllm/v1/engine/core.py:225","",[[307,0,39027,39030,29379.208,0.347,"MainThread","Scheduler#1.add_request","request=Request(id='0', st=WAITING, comp=0/20)","None","vllm/v1/core/sched/scheduler.py:1094","",[[308,0,39028,39029,29379.52,0.025,"MainThread","FCFSRequestQueue#1.add_request","request=Request(id='0', st=WAITING, comp=0/20)","None","vllm/v1/core/sched/request_queue.py:84","",[]]]]]]]]]]]]]],[309,0,39036,39036,29379.873,-1,"MainThread","LLM#1._run_engine","use_tqdm=False","","vllm/entrypoints/llm.py:1528","",[[310,0,39037,39040,29380.17,0.312,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[311,0,39038,39039,29380.455,0.017,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[312,0,39041,75912,29380.75,530.034,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[313,0,39042,75895,29381.036,526.793,"MainThread","InprocClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:247","",[[314,0,39043,75894,29381.32,526.478,"MainThread","EngineCore#1.step","","({0: <EngineCoreOutputs>}, True)","vllm/v1/engine/core.py:280","",[[315,0,39044,39049,29381.618,0.651,"MainThread","Scheduler#1(SchedulerInterface).has_requests","","True","vllm/v1/core/sched/interface.py:126","",[[316,0,39045,39048,29381.9,0.361,"MainThread","Scheduler#1(SchedulerInterface).has_unfinished_requests","","True","vllm/v1/core/sched/interface.py:106","",[[317,0,39046,39047,29382.208,0.041,"MainThread","Scheduler#1.get_num_unfinished_requests","","1","vllm/v1/core/sched/scheduler.py:1164","",[]]]]]],[318,0,39050,39149,29382.756,13.955,"MainThread","Scheduler#1.schedule","","SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20)","vllm/v1/core/sched/scheduler.py:177","",[[319,0,39051,39052,29383.079,0.017,"MainThread","vllm.v1.core.sched.request_queue::create_request_queue","policy=SchedulingPolicy.FCFS","<FCFSRequestQueue>","vllm/v1/core/sched/request_queue.py:217","",[]],[320,0,39053,39054,29383.436,0.029,"MainThread","FCFSRequestQueue#1.peek_request","","Request(id='0', st=WAITING, comp=0/20)","vllm/v1/core/sched/request_queue.py:92","",[]],[321,0,39055,39066,29383.909,1.422,"MainThread","KVCacheManager#1.get_computed_blocks","request=Request(id='0', st=WAITING, comp=0/20)","(KVCacheBlocks(ids=([],)), 0)","vllm/v1/core/kv_cache_manager.py:153","",[[322,0,39056,39057,29383.938,0.011,"MainThread","Request#1.num_tokens","","20","vllm/v1/request.py:164","",[]],[323,0,39058,39065,29384.281,1.02,"MainThread","UnitaryKVCacheCoordinator#1.find_longest_cache_hit","block_hashes=[b'8e99c287..'(32B)], max_cache_hit_length=19","((<list>), 0)","vllm/v1/core/kv_cache_coordinator.py:251","",[[324,0,39059,39064,29384.614,0.665,"MainThread","FullAttentionManager.find_longest_cache_hit","block_hashes=[b'8e99c287..'(32B)], max_length=19, kv_cache_group_ids=[0], block_pool=<BlockPool>, kv_cache_spec=FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64...), ...","([])","vllm/v1/core/single_type_kv_cache_manager.py:251","",[[325,0,39060,39063,29384.936,0.335,"MainThread","BlockPool#1.get_cached_block","block_hash=b'8e99c287..'(32B), kv_cache_group_ids=[0]","None","vllm/v1/core/block_pool.py:75","",[[326,0,39061,39062,29385.236,0.021,"MainThread","vllm.v1.core.kv_cache_utils::make_block_hash_with_group_id","block_hash=b'8e99c287..'(32B), group_id=0","b'8e99c287..'(36B)","vllm/v1/core/kv_cache_utils.py:38","",[]]]]]]]]]],[327,0,39067,39068,29385.409,0.01,"MainThread","Request#1.num_tokens","","20","vllm/v1/request.py:164","",[]],[328,0,39069,39120,29385.891,6.04,"MainThread","KVCacheManager#1.allocate_slots","request=Request(id='0', st=WAITING, comp=0/20), num_new_tokens=20, num_new_computed_tokens=0, new_computed_blocks=KVCacheBlocks(ids=([],)), num_lookahead_tokens=0, ...","KVCacheBlocks(ids=([1, 2],))","vllm/v1/core/kv_cache_manager.py:192","",[[329,0,39070,39073,29386.204,0.311,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).remove_skipped_blocks","request_id='0', num_computed_tokens=0","None","vllm/v1/core/kv_cache_coordinator.py:163","",[[330,0,39071,39072,29386.492,0.014,"MainThread","FullAttentionManager#1.remove_skipped_blocks","request_id='0', num_computed_tokens=0","None","vllm/v1/core/single_type_kv_cache_manager.py:287","",[]]]],[331,0,39074,39077,29386.807,0.54,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_blocks_to_allocate","request_id='0', num_tokens=20, new_computed_blocks=([]), num_encoder_tokens=0","2","vllm/v1/core/kv_cache_coordinator.py:47","",[[332,0,39075,39076,29387.294,0.041,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).get_num_blocks_to_allocate","request_id='0', num_tokens=20, new_computed_blocks=[]","2","vllm/v1/core/single_type_kv_cache_manager.py:59","",[]]]],[333,0,39078,39079,29387.624,0.014,"MainThread","BlockPool#1.get_num_free_blocks","","31","vllm/v1/core/block_pool.py:299","",[]],[334,0,39080,39081,29387.915,0.015,"MainThread","BlockPool#1.touch","blocks=([])","None","vllm/v1/core/block_pool.py:236","",[]],[335,0,39082,39085,29388.247,0.317,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).save_new_computed_blocks","request_id='0', new_computed_blocks=([])","None","vllm/v1/core/kv_cache_coordinator.py:78","",[[336,0,39083,39084,29388.531,0.019,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).save_new_computed_blocks","request_id='0', new_computed_blocks=[]","None","vllm/v1/core/single_type_kv_cache_manager.py:88","",[]]]],[337,0,39086,39103,29388.836,1.708,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).allocate_new_blocks","request_id='0', num_tokens=20, num_encoder_tokens=0","([Block(id=1, ref=1, hashed=False...])","vllm/v1/core/kv_cache_coordinator.py:93","",[[338,0,39087,39102,29389.146,1.374,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).allocate_new_blocks","request_id='0', num_tokens=20","[Block(id=1, ref=1, hashed=False), Block(id=2, ref=1, hashed=False)]","vllm/v1/core/single_type_kv_cache_manager.py:109","",[[339,0,39088,39101,29389.447,1.051,"MainThread","BlockPool#1.get_new_blocks","num_blocks=2","[Block(id=1, ref=1, hashed=False), Block(id=2, ref=1, hashed=False)]","vllm/v1/core/block_pool.py:170","",[[340,0,39089,39090,29389.484,0.02,"MainThread","BlockPool#1.get_num_free_blocks","","31","vllm/v1/core/block_pool.py:299","",[]],[341,0,39091,39092,29389.782,0.021,"MainThread","FreeKVCacheBlockQueue#1.popleft_n","n=2","[Block(id=1, ref=0, hashed=False), Block(id=2, ref=0, hashed=False)]","vllm/v1/core/kv_cache_utils.py:290","",[]],[342,0,39093,39096,29390.124,0.304,"MainThread","BlockPool#1._maybe_evict_cached_block","block=Block(id=1, ref=0, hashed=False)","False","vllm/v1/core/block_pool.py:199","",[[343,0,39094,39095,29390.405,0.014,"MainThread","KVCacheBlock#1.block_hash","","None","vllm/v1/core/kv_cache_utils.py:177","",[]]]],[344,0,39097,39100,29390.458,0.032,"MainThread","BlockPool#1._maybe_evict_cached_block","block=Block(id=2, ref=0, hashed=False)","False","vllm/v1/core/block_pool.py:199","",[[345,0,39098,39099,29390.477,0.007,"MainThread","KVCacheBlock#2.block_hash","","None","vllm/v1/core/kv_cache_utils.py:177","",[]]]]]]]]]],[346,0,39104,39105,29390.577,0.008,"MainThread","Request#1.num_tokens","","20","vllm/v1/request.py:164","",[]],[347,0,39106,39119,29390.884,1.036,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).cache_blocks","request=Request(id='0', st=WAITING, comp=0/20), num_computed_tokens=20","None","vllm/v1/core/kv_cache_coordinator.py:118","",[[348,0,39107,39118,29391.184,0.73,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).cache_blocks","request=Request(id='0', st=WAITING, comp=0/20), num_tokens=20","None","vllm/v1/core/single_type_kv_cache_manager.py:133","",[[349,0,39108,39117,29391.511,0.397,"MainThread","BlockPool#1.cache_full_blocks","request=Request(id='0', st=WAITING, comp=0/20), blocks=[Block(id=1, ref=1, hashed=False), Block(id=2, ref=1, hashed...], num_cached_blocks=0, num_full_blocks=1, block_size=16, ...","None","vllm/v1/core/block_pool.py:101","",[[350,0,39109,39110,29391.543,0.01,"MainThread","KVCacheBlock#1.block_hash","","None","vllm/v1/core/kv_cache_utils.py:177","",[]],[351,0,39111,39112,29391.575,0.011,"MainThread","vllm.v1.core.kv_cache_utils::make_block_hash_with_group_id","block_hash=b'8e99c287..'(32B), group_id=0","b'8e99c287..'(36B)","vllm/v1/core/kv_cache_utils.py:38","",[]],[352,0,39113,39116,29391.86,0.039,"MainThread","KVCacheBlock#1.block_hash","block_hash=b'8e99c287..'(36B)","None","vllm/v1/core/kv_cache_utils.py:181","",[[353,0,39114,39115,29391.883,0.008,"MainThread","KVCacheBlock#1.block_hash","","None","vllm/v1/core/kv_cache_utils.py:177","",[]]]]]]]]]]]],[354,0,39121,39122,29392.351,0.019,"MainThread","FCFSRequestQueue#1.pop_request","","Request(id='0', st=WAITING, comp=0/20)","vllm/v1/core/sched/request_queue.py:88","",[]],[355,0,39123,39126,29392.66,0.353,"MainThread","KVCacheManager#1.get_blocks","request_id='0'","KVCacheBlocks(ids=([1, 2],))","vllm/v1/core/kv_cache_manager.py:382","",[[356,0,39124,39125,29392.931,0.043,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_blocks","request_id='0'","([Block(id=1, ref=1, hashed=True)...])","vllm/v1/core/kv_cache_coordinator.py:176","",[]]]],[357,0,39127,39132,29393.356,0.583,"MainThread","KVCacheManager#1.get_num_common_prefix_blocks","request=Request(id='0', st=RUNNING, comp=0/20), num_running_requests=1","[2]","vllm/v1/core/kv_cache_manager.py:331","",[[358,0,39128,39131,29393.631,0.294,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_common_prefix_blocks","request_id='0', num_running_requests=1","[2]","vllm/v1/core/kv_cache_coordinator.py:141","",[[359,0,39129,39130,29393.897,0.017,"MainThread","FullAttentionManager#1.get_num_common_prefix_blocks","request_id='0', num_running_requests=1","2","vllm/v1/core/single_type_kv_cache_manager.py:292","",[]]]]]],[360,0,39133,39134,29394.246,0.029,"MainThread","KVCacheBlocks#1.get_block_ids","allow_none=False","([1, 2])","vllm/v1/core/kv_cache_manager.py:54","",[]],[361,0,39135,39136,29394.598,0.034,"MainThread","NewRequestData.from_request","request=Request(id='0', st=RUNNING, comp=0/20), block_ids=([1, 2])","NewRequestData(req_id='0', prompt_token_ids=[100, 101, 102, 103, ...+16], mm_kwargs=[]...)","vllm/v1/core/sched/output.py:39","",[]],[362,0,39137,39138,29395.01,0.042,"MainThread","Scheduler#1._make_cached_request_data","running_reqs=[], resumed_reqs=[], num_scheduled_tokens={'0': 20}, spec_decode_tokens={}, req_to_new_blocks={'0': KVCacheBlocks(ids=([1, 2],))}","CachedRequestData(req_ids=[], resumed_from_preemption=[], new_token_ids=[]...)","vllm/v1/core/sched/scheduler.py:661","",[]],[363,0,39139,39140,29395.405,0.018,"MainThread","Scheduler#1.get_grammar_bitmask","requests=[Request(id='0', st=RUNNING, comp=0/20)], scheduled_spec_decode_tokens={}","({}, None)","vllm/v1/core/sched/scheduler.py:832","",[]],[364,0,39141,39142,29395.729,0.016,"MainThread","EncoderCacheManager#1.get_freed_mm_hashes","","[]","vllm/v1/core/encoder_cache_manager.py:234","",[]],[365,0,39143,39146,29396.067,0.316,"MainThread","KVCacheManager#1.take_events","","[]","vllm/v1/core/kv_cache_manager.py:374","",[[366,0,39144,39145,29396.347,0.015,"MainThread","BlockPool#1.take_events","","[]","vllm/v1/core/block_pool.py:320","",[]]]],[367,0,39147,39148,29396.682,0.019,"MainThread","Scheduler#1._update_after_schedule","scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20)","None","vllm/v1/core/sched/scheduler.py:630","",[]]]],[368,0,39150,75869,29397.115,507.252,"MainThread","EngineCore#1.execute_model_with_error_logging","model_fn=<method>, scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20)","ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...)","vllm/v1/engine/core.py:262","",[[369,0,39151,75868,29397.425,506.912,"MainThread","MultiprocExecutor#1.execute_model","scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20)","ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...)","vllm/v1/executor/multiproc_executor.py:168","",[[370,0,39152,39153,29397.695,0.015,"MainThread","MultiprocExecutor#1.max_concurrent_batches","","1","vllm/v1/executor/multiproc_executor.py:324","",[]],[371,0,39154,75867,29397.818,506.495,"MainThread","MultiprocExecutor#1.collective_rpc","method='execute_model', timeout=300, args=(SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20)), kwargs=None, non_block=False, ...","[ModelRunnerOutput(req_ids=<list>, req_id_to_index=<dict>, sampled_token_ids=<li...]","vllm/v1/executor/multiproc_executor.py:207","",[[372,0,39155,39168,29397.877,0.433,"MainThread","MessageQueue#1.enqueue","obj=('execute_model', (SchedulerOutput(new=1, running=...), {}, 0), timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:486","",[[373,0,39156,39161,29398.038,0.126,"MainThread","MessageQueue#1.acquire_write","timeout=None","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:372","",[[374,0,39159,39160,29398.139,0.013,"MainThread","ShmRingBuffer#1.get_data","current_idx=6","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[375,0,39162,39167,29398.214,0.087,"MainThread","MessageQueue#1.acquire_write","timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:414","",[[376,0,39163,39164,29398.249,0.008,"MainThread","ShmRingBuffer#1.get_data","current_idx=6","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]]]]]],[377,0,39169,75866,29398.377,505.895,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=300, cancel_event=<Event>","ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...)","vllm/v1/executor/multiproc_executor.py:236","",[[378,0,39170,75865,29398.407,505.805,"MainThread","MessageQueue#2.dequeue","timeout=300, cancel=<Event>","(ResponseStatus.SUCCESS, ModelRunnerOutput(req_ids=<list>, req_id_to_index=<dict...)","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[379,0,39171,75856,29398.45,505.528,"MainThread","MessageQueue#2.acquire_read","timeout=300, cancel=<Event>","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:430","",[[380,0,75854,75855,29903.946,0.011,"MainThread","ShmRingBuffer#2.get_data","current_idx=6","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[381,0,75857,75864,29904.107,0.09,"MainThread","MessageQueue#2.acquire_read","timeout=300, cancel=<Event>","None","vllm/distributed/device_communicators/shm_broadcast.py:475","",[[382,0,75858,75859,29904.132,0.007,"MainThread","ShmRingBuffer#2.get_data","current_idx=6","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]],[383,0,75860,75861,29904.16,0.006,"MainThread","SpinTimer#1.record_activity","","None","vllm/distributed/device_communicators/shm_broadcast.py:33","",[]]]]]]]]]]]]]],[384,0,75870,75893,29904.859,2.914,"MainThread","Scheduler#1.update_from_output","scheduler_output=SchedulerOutput(new=1, running=0, toks={'0': 20}, total=20), model_runner_output=ModelRunnerOutput(req_ids=['0'], req_id_to_index={'0': 0}, sampled_token_ids=[<list>]...)","{0: <EngineCoreOutputs>}","vllm/v1/core/sched/scheduler.py:862","",[[385,0,75871,75884,29905.247,1.062,"MainThread","Scheduler#1._update_request_with_output","request=Request(id='0', st=RUNNING, comp=20/20), new_token_ids=[198]","([198], False)","vllm/v1/core/sched/scheduler.py:1021","",[[386,0,75872,75877,29905.526,0.103,"MainThread","Request#1.append_output_token_ids","token_ids=198","None","vllm/v1/request.py:146","",[[387,0,75873,75876,29905.572,0.045,"MainThread","vllm.v1.core.kv_cache_utils::get_request_block_hasher.<locals>.request_block_hasher","request=Request(id='0', st=RUNNING, comp=20/21)","[]","vllm/v1/core/kv_cache_utils.py:576","",[[388,0,75874,75875,29905.598,0.01,"MainThread","Request#1.num_tokens","","21","vllm/v1/request.py:164","",[]]]]]],[389,0,75878,75883,29905.94,0.361,"MainThread","vllm.v1.core.sched.utils::check_stop","request=Request(id='0', st=RUNNING, comp=20/21), max_model_len=256, pooler_output=None","False","vllm/v1/core/sched/utils.py:43","",[[390,0,75879,75880,29905.98,0.012,"MainThread","Request#1.num_tokens","","21","vllm/v1/request.py:164","",[]],[391,0,75881,75882,29906.261,0.016,"MainThread","Request#1.num_output_tokens","","1","vllm/v1/request.py:172","",[]]]]]],[392,0,75885,75888,29906.848,0.305,"MainThread","Request#1.get_finished_reason","","None","vllm/v1/request.py:179","",[[393,0,75886,75887,29907.126,0.018,"MainThread","vllm.v1.request::RequestStatus.get_finished_reason","status=<RequestStatus.RUNNING: 4>","None","vllm/v1/request.py:222","",[]]]],[394,0,75889,75890,29907.416,0.015,"MainThread","Request#1.take_events","","None","vllm/v1/request.py:194","",[]],[395,0,75891,75892,29907.749,0.015,"MainThread","Scheduler#1.make_stats","spec_decoding_stats=None","None","vllm/v1/core/sched/scheduler.py:1173","",[]]]]]]]],[396,0,75896,75909,29908.207,2.223,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[397,0,75897,75898,29908.556,0.017,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[398,0,75899,75904,29908.908,0.488,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[198], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[399,0,75900,75903,29909.251,0.133,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=198","'��������������������\\n'","vllm/v1/engine/detokenizer.py:217","",[[400,0,75901,75902,29909.286,0.081,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=198","'��������������������\\n'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[401,0,75905,75906,29909.726,0.016,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[402,0,75907,75908,29910.081,0.019,"MainThread","RequestState#1.make_request_output","new_token_ids=[198], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[403,0,75910,75911,29910.756,0.017,"MainThread","InprocClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:258","",[]]]],[404,0,75913,75916,29910.817,0.04,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[405,0,75914,75915,29910.839,0.01,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[406,0,75917,75917,29910.878,-1,"MainThread","LLMEngine#1.step","","","vllm/v1/engine/llm_engine.py:240","",[[407,0,75918,75918,29910.897,-1,"MainThread","InprocClient#1.get_output","","","vllm/v1/engine/core_client.py:247","",[[408,0,75919,75919,29910.917,-1,"MainThread","EngineCore#1.step","","","vllm/v1/engine/core.py:280","",[[409,0,75920,75925,29910.934,0.096,"MainThread","Scheduler#1(SchedulerInterface).has_requests","","True","vllm/v1/core/sched/interface.py:126","",[[410,0,75921,75924,29910.95,0.065,"MainThread","Scheduler#1(SchedulerInterface).has_unfinished_requests","","True","vllm/v1/core/sched/interface.py:106","",[[411,0,75922,75923,29910.985,0.021,"MainThread","Scheduler#1.get_num_unfinished_requests","","1","vllm/v1/core/sched/scheduler.py:1164","",[]]]]]],[412,0,75926,75981,29911.083,1.571,"MainThread","Scheduler#1.schedule","","SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1)","vllm/v1/core/sched/scheduler.py:177","",[[413,0,75927,75928,29911.413,0.019,"MainThread","Request#1.num_tokens_with_spec","","21","vllm/v1/request.py:168","",[]],[414,0,75929,75958,29911.493,0.541,"MainThread","KVCacheManager#1.allocate_slots","request=Request(id='0', st=RUNNING, comp=20/21), num_new_tokens=1, num_new_computed_tokens=0, new_computed_blocks=None, num_lookahead_tokens=0, ...","KVCacheBlocks(ids=([],))","vllm/v1/core/kv_cache_manager.py:192","",[[415,0,75930,75933,29911.536,0.035,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).remove_skipped_blocks","request_id='0', num_computed_tokens=20","None","vllm/v1/core/kv_cache_coordinator.py:163","",[[416,0,75931,75932,29911.557,0.007,"MainThread","FullAttentionManager#1.remove_skipped_blocks","request_id='0', num_computed_tokens=20","None","vllm/v1/core/single_type_kv_cache_manager.py:287","",[]]]],[417,0,75934,75937,29911.61,0.067,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_blocks_to_allocate","request_id='0', num_tokens=21, new_computed_blocks=([]), num_encoder_tokens=0","0","vllm/v1/core/kv_cache_coordinator.py:47","",[[418,0,75935,75936,29911.647,0.022,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).get_num_blocks_to_allocate","request_id='0', num_tokens=21, new_computed_blocks=[]","0","vllm/v1/core/single_type_kv_cache_manager.py:59","",[]]]],[419,0,75938,75939,29911.692,0.006,"MainThread","BlockPool#1.get_num_free_blocks","","29","vllm/v1/core/block_pool.py:299","",[]],[420,0,75940,75941,29911.724,0.007,"MainThread","BlockPool#1.touch","blocks=([])","None","vllm/v1/core/block_pool.py:236","",[]],[421,0,75942,75945,29911.756,0.032,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).save_new_computed_blocks","request_id='0', new_computed_blocks=([])","None","vllm/v1/core/kv_cache_coordinator.py:78","",[[422,0,75943,75944,29911.775,0.007,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).save_new_computed_blocks","request_id='0', new_computed_blocks=[]","None","vllm/v1/core/single_type_kv_cache_manager.py:88","",[]]]],[423,0,75946,75949,29911.808,0.054,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).allocate_new_blocks","request_id='0', num_tokens=21, num_encoder_tokens=0","([])","vllm/v1/core/kv_cache_coordinator.py:93","",[[424,0,75947,75948,29911.836,0.012,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).allocate_new_blocks","request_id='0', num_tokens=21","[]","vllm/v1/core/single_type_kv_cache_manager.py:109","",[]]]],[425,0,75950,75951,29911.884,0.007,"MainThread","Request#1.num_tokens","","21","vllm/v1/request.py:164","",[]],[426,0,75952,75957,29911.915,0.108,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).cache_blocks","request=Request(id='0', st=RUNNING, comp=20/21), num_computed_tokens=21","None","vllm/v1/core/kv_cache_coordinator.py:118","",[[427,0,75953,75956,29911.937,0.08,"MainThread","FullAttentionManager#1(SingleTypeKVCacheManager).cache_blocks","request=Request(id='0', st=RUNNING, comp=20/21), num_tokens=21","None","vllm/v1/core/single_type_kv_cache_manager.py:133","",[[428,0,75954,75955,29911.999,0.011,"MainThread","BlockPool#1.cache_full_blocks","request=Request(id='0', st=RUNNING, comp=20/21), blocks=[Block(id=1, ref=1, hashed=True), Block(id=2, ref=1, hashed=...], num_cached_blocks=1, num_full_blocks=1, block_size=16, ...","None","vllm/v1/core/block_pool.py:101","",[]]]]]]]],[429,0,75959,75960,29912.144,0.013,"MainThread","vllm.v1.core.sched.request_queue::create_request_queue","policy=SchedulingPolicy.FCFS","<FCFSRequestQueue>","vllm/v1/core/sched/request_queue.py:217","",[]],[430,0,75961,75966,29912.218,0.08,"MainThread","KVCacheManager#1.get_num_common_prefix_blocks","request=Request(id='0', st=RUNNING, comp=20/21), num_running_requests=1","[2]","vllm/v1/core/kv_cache_manager.py:331","",[[431,0,75962,75965,29912.252,0.035,"MainThread","UnitaryKVCacheCoordinator#1(KVCacheCoordinator).get_num_common_prefix_blocks","request_id='0', num_running_requests=1","[2]","vllm/v1/core/kv_cache_coordinator.py:141","",[[432,0,75963,75964,29912.272,0.008,"MainThread","FullAttentionManager#1.get_num_common_prefix_blocks","request_id='0', num_running_requests=1","2","vllm/v1/core/single_type_kv_cache_manager.py:292","",[]]]]]],[433,0,75967,75970,29912.359,0.076,"MainThread","Scheduler#1._make_cached_request_data","running_reqs=[Request(id='0', st=RUNNING, comp=20/21)], resumed_reqs=[], num_scheduled_tokens={'0': 1}, spec_decode_tokens={}, req_to_new_blocks={'0': KVCacheBlocks(ids=([],))}","CachedRequestData(req_ids=['0'], resumed_from_preemption=[False], new_token_ids=[]...)","vllm/v1/core/sched/scheduler.py:661","",[[434,0,75968,75969,29912.392,0.02,"MainThread","KVCacheBlocks#2.get_block_ids","allow_none=True","None","vllm/v1/core/kv_cache_manager.py:54","",[]]]],[435,0,75971,75972,29912.495,0.01,"MainThread","Scheduler#1.get_grammar_bitmask","requests=[Request(id='0', st=RUNNING, comp=20/21)], scheduled_spec_decode_tokens={}","({}, None)","vllm/v1/core/sched/scheduler.py:832","",[]],[436,0,75973,75974,29912.531,0.007,"MainThread","EncoderCacheManager#1.get_freed_mm_hashes","","[]","vllm/v1/core/encoder_cache_manager.py:234","",[]],[437,0,75975,75978,29912.576,0.035,"MainThread","KVCacheManager#1.take_events","","[]","vllm/v1/core/kv_cache_manager.py:374","",[[438,0,75976,75977,29912.591,0.006,"MainThread","BlockPool#1.take_events","","[]","vllm/v1/core/block_pool.py:320","",[]]]],[439,0,75979,75980,29912.636,0.012,"MainThread","Scheduler#1._update_after_schedule","scheduler_output=SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1)","None","vllm/v1/core/sched/scheduler.py:630","",[]]]],[440,0,75982,75982,29912.747,-1,"MainThread","EngineCore#1.execute_model_with_error_logging","model_fn=<method>, scheduler_output=SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1)","","vllm/v1/engine/core.py:262","",[[441,0,75983,75983,29912.773,-1,"MainThread","MultiprocExecutor#1.execute_model","scheduler_output=SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1)","","vllm/v1/executor/multiproc_executor.py:168","",[[442,0,75984,75985,29912.79,0.008,"MainThread","MultiprocExecutor#1.max_concurrent_batches","","1","vllm/v1/executor/multiproc_executor.py:324","",[]],[443,0,75986,75986,29912.884,-1,"MainThread","MultiprocExecutor#1.collective_rpc","method='execute_model', timeout=300, args=(SchedulerOutput(new=0, running=1, toks={'0': 1}, total=1)), kwargs=None, non_block=False, ...","","vllm/v1/executor/multiproc_executor.py:207","",[[444,0,75987,76000,29912.932,0.346,"MainThread","MessageQueue#1.enqueue","obj=('execute_model', (SchedulerOutput(new=0, running=...), {}, 0), timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:486","",[[445,0,75988,75993,29913.024,0.111,"MainThread","MessageQueue#1.acquire_write","timeout=None","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:372","",[[446,0,75991,75992,29913.112,0.012,"MainThread","ShmRingBuffer#1.get_data","current_idx=7","<memoryview>","vllm/distributed/device_communicators/shm_broadcast.py:181","",[]]]],[447,0,75994,75999,29913.185,0.085,"MainThread","MessageQueue#1.acquire_write","timeout=None","None","vllm/distributed/device_communicators/shm_broadcast.py:414","",[[448,0,75995,75996,29913.208,0.008,"MainThread","ShmRingBuffer#1.get_data","current_idx=7","None","vllm/distributed/device_communicators/shm_broadcast.py:186","",[]]]]]],[449,0,76001,76001,29913.341,-1,"MainThread","vllm.v1.executor.multiproc_executor::MultiprocExecutor.collective_rpc.<locals>.get_response","w=WorkerProcHandle(proc=<SpawnProcess>, rank=0, worker_response_mq=<MessageQueue>...), dequeue_timeout=300, cancel_event=<Event>","","vllm/v1/executor/multiproc_executor.py:236","",[[450,0,76002,76002,29913.367,-1,"MainThread","MessageQueue#2.dequeue","timeout=300, cancel=<Event>","","vllm/distributed/device_communicators/shm_broadcast.py:502","",[[451,0,76003,76003,29913.405,-1,"MainThread","MessageQueue#2.acquire_read","timeout=300, cancel=<Event>","","vllm/distributed/device_communicators/shm_broadcast.py:430","",[]]]]]]]]]]]]]]]]]]]]]],[452,3,76003,76003,0.0,-1,"MainThread","[WARN] Reached max_events=250000, trace truncated. Pass --max-events <N> or use --scope kv_focus.","","","","",[]]]}],"milestones":[{"node_id":1,"seq":1,"ts_ms":23146.32,"title":"初始化 KV Cache","label":"EngineCore#1._initialize_kv_caches"},{"node_id":23,"seq":104,"ts_ms":23154.17,"title":"显存压测 Profile","label":"MultiprocExecutor#1(Executor).determine_available_memory"},{"node_id":209,"seq":476,"ts_ms":28194.36,"title":"分配 GPU KV 张量","label":"MultiprocExecutor#1(Executor).initialize_from_config"},{"node_id":250,"seq":38919,"ts_ms":29355.83,"title":"LLM.generate 推理入口","label":"LLM#1.generate"}],"kv_events":[{"ts_ms":23000.09,"seq":0,"tag":"KV-INIT-START","msg":"Starting KV Cache spec query, memory profile & allocation"},{"ts_ms":28555.66,"seq":38918,"tag":"KV-INIT-DONE","msg":"num_gpu_blocks=32, num_cpu_blocks=0, groups=1"},{"ts_ms":29246.6,"seq":39120,"tag":"ALLOC-SLOTS","msg":"req=0 comp=0 +new_toks=20 -> new_blocks=([1, 2],) req_table=[[1, 2]] free_left=29"},{"ts_ms":29251.36,"seq":39149,"tag":"STEP-001","msg":"scheduled_toks={'0': 20} total=20 free_blocks=29"},{"ts_ms":29766.68,"seq":75958,"tag":"ALLOC-SLOTS","msg":"req=0 comp=20 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":29767.29,"seq":75981,"tag":"STEP-002","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":32653.64,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=21 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":32653.78,"seq":250001,"tag":"STEP-003","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":32716.67,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=22 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":32716.77,"seq":250001,"tag":"STEP-004","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":32779.12,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=23 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":32779.22,"seq":250001,"tag":"STEP-005","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":32841.48,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=24 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":32841.6,"seq":250001,"tag":"STEP-006","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":32903.55,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=25 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":32903.66,"seq":250001,"tag":"STEP-007","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":32965.75,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=26 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":32965.86,"seq":250001,"tag":"STEP-008","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":33027.78,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=27 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":33027.89,"seq":250001,"tag":"STEP-009","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":33090.03,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=28 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":33090.13,"seq":250001,"tag":"STEP-010","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":33152.14,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=29 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":33152.24,"seq":250001,"tag":"STEP-011","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":33214.35,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=30 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":33214.45,"seq":250001,"tag":"STEP-012","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":33276.64,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=31 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2]] free_left=29"},{"ts_ms":33276.74,"seq":250001,"tag":"STEP-013","msg":"scheduled_toks={'0': 1} total=1 free_blocks=29"},{"ts_ms":33338.97,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=32 +new_toks=1 -> new_blocks=([3],) req_table=[[1, 2, 3]] free_left=28"},{"ts_ms":33339.09,"seq":250001,"tag":"STEP-014","msg":"scheduled_toks={'0': 1} total=1 free_blocks=28"},{"ts_ms":33401.71,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=33 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2, 3]] free_left=28"},{"ts_ms":33401.83,"seq":250001,"tag":"STEP-015","msg":"scheduled_toks={'0': 1} total=1 free_blocks=28"},{"ts_ms":33464.24,"seq":250001,"tag":"ALLOC-SLOTS","msg":"req=0 comp=34 +new_toks=1 -> new_blocks=([],) req_table=[[1, 2, 3]] free_left=28"},{"ts_ms":33464.34,"seq":250001,"tag":"STEP-016","msg":"scheduled_toks={'0': 1} total=1 free_blocks=28"},{"ts_ms":33526.59,"seq":250001,"tag":"FINISH-FREE","msg":"req=0 free_blocks_now=31 cached_hash_entries=2"}],"stats":{"total_calls":451,"total_leaves":245,"total_nodes":452,"max_seq":76003,"phase_count":2,"truncated":"[WARN] Reached max_events=250000, trace truncated. Pass --max-events <N> or use --scope kv_focus."}}</script>
+<script>
+(() => {
+  const PAYLOAD = JSON.parse(document.getElementById("trace-payload").textContent);
+  const { meta, phases, milestones, kv_events, stats } = PAYLOAD;
+
+  const nodeById = new Map();
+  const parentById = new Map();
+  const phaseOfNode = new Map();
+  const seqIndex = [];
+
+  function indexTree(nodes, parentId, phaseIdx) {
+    for (const n of nodes) {
+      const id = n[0];
+      nodeById.set(id, n);
+      parentById.set(id, parentId);
+      phaseOfNode.set(id, phaseIdx);
+      if (n[2] > 0) seqIndex.push({ seq: n[2], id });
+      if (n[12] && n[12].length) indexTree(n[12], id, phaseIdx);
+    }
+  }
+  phases.forEach((p, idx) => indexTree(p.roots, 0, idx));
+  seqIndex.sort((a, b) => a.seq - b.seq);
+
+  let hideModule = true;
+  let hideUtils = true;
+  let minDur = 0;
+  let currentMaxDepth = 2;
+  let activeSideTab = kv_events.length > 0 ? "kv" : "ms";
+  let kvTagFilter = "ALL";
+  let searchHits = [];
+  let searchCursor = -1;
+  let searchQuery = "";
+  let ipcOnline = false;
+
+  const statSummary = document.getElementById("statSummary");
+  const phasesContainer = document.getElementById("phasesContainer");
+  const sideList = document.getElementById("sideList");
+  const kvFilterBar = document.getElementById("kvFilterBar");
+  const repoRootInput = document.getElementById("repoRootInput");
+  const ipcUrlInput = document.getElementById("ipcUrlInput");
+  const selIdeScheme = document.getElementById("selIdeScheme");
+  const sshHostInput = document.getElementById("sshHostInput");
+  const ipcDot = document.getElementById("ipcDot");
+  const toastEl = document.getElementById("toast");
+
+  // 恢复持久化的跳转设置
+  try {
+    const savedHost = localStorage.getItem("vllm_trace_ssh_host");
+    if (savedHost) sshHostInput.value = savedHost;
+    const savedScheme = localStorage.getItem("vllm_trace_ide_scheme");
+    if (savedScheme) selIdeScheme.value = savedScheme;
+  } catch (_) {}
+
+  sshHostInput.addEventListener("input", () => {
+    try { localStorage.setItem("vllm_trace_ssh_host", sshHostInput.value.trim()); } catch (_) {}
+  });
+  selIdeScheme.addEventListener("change", () => {
+    try { localStorage.setItem("vllm_trace_ide_scheme", selIdeScheme.value); } catch (_) {}
+    sshHostInput.style.display = selIdeScheme.value === "copy" || selIdeScheme.value === "cursor-local" ? "none" : "";
+  });
+
+  // 自动探测是否由 --serve 打开，或本机 18765 端口 IPC 服务是否在线
+  function getIpcBase() {
+    if (location.protocol.startsWith("http") && location.port) {
+      // 如果当前页面本身就跑在 --serve 下，优先尝试同源 /_ping
+      return location.origin;
+    }
+    return ipcUrlInput.value.replace(/\/+$/, "");
+  }
+
+  async function checkIpcServer() {
+    const candidates = [];
+    if (location.protocol.startsWith("http")) candidates.push(location.origin);
+    candidates.push(ipcUrlInput.value.replace(/\/+$/, ""));
+    for (const base of candidates) {
+      try {
+        const ctl = new AbortController();
+        setTimeout(() => ctl.abort(), 600);
+        const r = await fetch(`${base}/_ping`, { signal: ctl.signal });
+        if (r.ok) {
+          ipcUrlInput.value = base;
+          ipcOnline = true;
+          ipcDot.classList.add("online");
+          ipcDot.title = `Cursor IPC 桥接在线 (${base})：点击源码链接将直接在当前远程 Cursor 窗口打开对应行`;
+          return;
+        }
+      } catch (_) {}
+    }
+    ipcOnline = false;
+    ipcDot.classList.remove("online");
+    ipcDot.title = "未检测到 --serve 进程：将使用 SSH 远程 URI 协议 (cursor://vscode-remote/ssh-remote+...) 唤醒 Cursor";
+  }
+  checkIpcServer();
+
+  // 兼容 HTTP / iframe / 非安全上下文的可靠剪贴板拷贝
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(
+        () => showToast(`已复制: ${text}`),
+        () => fallbackCopy(text)
+      );
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast(`已复制: ${text}`);
+    } catch (_) {
+      showToast(`复制受限，请直接选中文字 Ctrl+C: ${text}`);
+    }
+    document.body.removeChild(ta);
+  }
+
+  statSummary.textContent = `${stats.total_calls.toLocaleString()} 调用 | ${phases.length} 阶段`;
+  document.getElementById("kvCount").textContent = kv_events.length;
+  document.getElementById("msCount").textContent = milestones.length;
+
+  const metaGrid = document.getElementById("metaGrid");
+  for (const [k, v] of Object.entries(meta)) {
+    const div = document.createElement("div");
+    div.innerHTML = `<span class="meta-k">${esc(k)}:</span> <span class="meta-v">${esc(v)}</span>`;
+    metaGrid.appendChild(div);
+  }
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.style.display = "block";
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { toastEl.style.display = "none"; }, 2000);
+  }
+
+  function esc(s) {
+    if (!s) return "";
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  const NOISE_PREFIX_RE = /^vllm\.(utils|logger|plugins|envs)\b/;
+  function isNodeVisible(n) {
+    const kind = n[1];
+    const dur = n[5];
+    const label = n[7];
+    if (hideModule && kind === 0 && label.endsWith("::<module>")) return false;
+    if (hideUtils && kind === 0 && NOISE_PREFIX_RE.test(label)) return false;
+    if (minDur > 0 && kind === 0) {
+      if (dur >= 0 && dur < minDur && !hasSlowDescendant(n, minDur)) return false;
+    }
+    return true;
+  }
+
+  function hasSlowDescendant(n, threshold) {
+    const ch = n[12];
+    for (let i = 0; i < ch.length; i++) {
+      if (ch[i][5] >= threshold || hasSlowDescendant(ch[i], threshold)) return true;
+    }
+    return false;
+  }
+
+  function getVisibleChildren(n) {
+    const raw = n[12];
+    if (!raw || !raw.length) return [];
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw[i];
+      if (hideModule && c[1] === 0 && c[7].endsWith("::<module>")) {
+        const lifted = getVisibleChildren(c);
+        for (const lc of lifted) out.push(lc);
+        continue;
+      }
+      if (isNodeVisible(c)) out.push(c);
+    }
+    return out;
+  }
+
+  function formatLabelHtml(label) {
+    if (label.includes("::")) {
+      const idx = label.indexOf("::");
+      return `<span class="n-cls">${esc(label.slice(0, idx))}</span>::<span class="n-fn">${esc(label.slice(idx + 2))}</span>`;
+    }
+    const dot = label.lastIndexOf(".");
+    if (dot === -1) return `<span class="n-fn">${esc(label)}</span>`;
+    let owner = label.slice(0, dot);
+    const fn = label.slice(dot + 1);
+    let ownerHtml = esc(owner).replace(/\[([^\]]+)\]/g, `<span class="n-mod">[$1]</span>`);
+    return `<span class="n-cls">${ownerHtml}</span>.<span class="n-fn">${esc(fn)}</span>`;
+  }
+
+  function durBadgeHtml(dur) {
+    if (dur < 0) return "";
+    let cls = "dur-fast";
+    if (dur >= 100) cls = "dur-hot";
+    else if (dur >= 10) cls = "dur-slow";
+    else if (dur >= 1) cls = "dur-mid";
+    const txt = dur >= 100 ? `${dur.toFixed(1)}ms` : `${dur.toFixed(3)}ms`;
+    return `<span class="dur-badge ${cls}">${txt}</span>`;
+  }
+
+  function buildStaticUri(loc, mode) {
+    const root = repoRootInput.value.replace(/\/+$/, "");
+    const fullWithLine = `${root}/${loc}:1`;
+    if (mode === "cursor-local") {
+      return root.startsWith("/") ? `cursor://file${fullWithLine}` : `cursor://file/${fullWithLine}`;
+    }
+    const ide = mode === "vscode-ssh" ? "vscode" : "cursor";
+    const host = sshHostInput.value.trim();
+    if (!host) return "";
+    return `${ide}://vscode-remote/ssh-remote+${encodeURIComponent(host)}${fullWithLine.startsWith("/") ? "" : "/"}${fullWithLine}`;
+  }
+
+  async function handleOpenSource(e, loc) {
+    e.preventDefault();
+    e.stopPropagation();
+    const mode = selIdeScheme.value;
+    if (mode === "copy") {
+      copyText(loc);
+      return;
+    }
+
+    // 优先使用本地 IPC 桥接服务直接在当前已打开的远程 Cursor 窗口打开文件+行号
+    if (mode === "auto") {
+      const base = ipcUrlInput.value.replace(/\/+$/, "");
+      try {
+        const r = await fetch(`${base}/_open?loc=${encodeURIComponent(loc)}`);
+        if (r.ok) {
+          const data = await r.json();
+          if (data.ok) {
+            ipcOnline = true;
+            ipcDot.classList.add("online");
+            showToast(`已在 Cursor 打开: ${loc}`);
+            return;
+          }
+        }
+      } catch (_) {
+        ipcOnline = false;
+        ipcDot.classList.remove("online");
+      }
+    }
+
+    // 回退到 SSH 远程 URI 协议 (外部浏览器可前台唤醒已连接的远程 Cursor 窗口)
+    const effectiveMode = mode === "auto" ? "cursor-ssh" : mode;
+    if (effectiveMode === "cursor-ssh" || effectiveMode === "vscode-ssh") {
+      if (!sshHostInput.value.trim()) {
+        sshHostInput.focus();
+        copyText(loc);
+        showToast(`请先在顶栏填写 SSH 主机名 (或运行 --serve 免配置直跳)；已为你复制 ${loc}`);
+        return;
+      }
+    }
+    const uri = buildStaticUri(loc, effectiveMode);
+    if (uri) {
+      window.location.href = uri;
+    }
+  }
+
+  const domLiById = new Map();
+
+  function createNodeLi(n, relDepth, expandLimit) {
+    const id = n[0];
+    const kind = n[1];
+    const seq = n[2];
+    const dur = n[5];
+    const label = n[7];
+    const args = n[8];
+    const ret = n[9];
+    const loc = n[10];
+    const skipNote = n[11];
+
+    const li = document.createElement("li");
+    li.className = "tree-li";
+    li.dataset.nid = id;
+
+    if (kind !== 0) {
+      const div = document.createElement("div");
+      const cls = kind === 1 ? "special-collapsed" : (kind === 2 ? "special-ccall" : "special-warn");
+      div.className = `node-row ${cls}`;
+      div.innerHTML = `<span class="twisty leaf">·</span><span class="seq-tag">#${String(seq).padStart(6, "0")}</span><span>${esc(label)}</span>`;
+      li.appendChild(div);
+      domLiById.set(id, li);
+      return li;
+    }
+
+    const visChildren = getVisibleChildren(n);
+    const hasKids = visChildren.length > 0;
+    const shouldOpen = hasKids && relDepth < expandLimit && (expandLimit >= 99 || visChildren.length <= 80);
+
+    const row = document.createElement("div");
+    row.className = "node-row";
+    if (searchQuery && matchesQuery(n, searchQuery)) {
+      row.classList.add("search-hit");
+    }
+
+    const twisty = document.createElement("span");
+    twisty.className = hasKids ? "twisty" : "twisty leaf";
+    twisty.textContent = hasKids ? (shouldOpen ? "▾" : "▸") : "·";
+    row.appendChild(twisty);
+
+    const seqSpan = document.createElement("span");
+    seqSpan.className = "seq-tag";
+    seqSpan.textContent = `#${String(seq).padStart(6, "0")}`;
+    row.appendChild(seqSpan);
+
+    if (dur >= 0) {
+      row.insertAdjacentHTML("beforeend", durBadgeHtml(dur));
+    }
+
+    if (hasKids) {
+      const cntBadge = document.createElement("span");
+      cntBadge.className = "n-cnt";
+      cntBadge.textContent = `${visChildren.length}`;
+      cntBadge.title = `包含 ${visChildren.length} 个直接子调用 (点击展开/折叠)`;
+      cntBadge.onclick = (e) => { e.stopPropagation(); toggleNode(id, li, n, relDepth); };
+      row.appendChild(cntBadge);
+    }
+
+    const sigSpan = document.createElement("span");
+    let sigHtml = `${formatLabelHtml(label)}(<span class="n-args">${esc(args)}</span>)`;
+    if (ret !== "") {
+      sigHtml += `<span class="n-arrow">=&gt;</span><span class="n-ret">${esc(ret)}</span>`;
+    }
+    if (skipNote) {
+      sigHtml += ` <span class="n-cnt">${esc(skipNote)}</span>`;
+    }
+    sigSpan.innerHTML = sigHtml;
+    row.appendChild(sigSpan);
+
+    if (loc) {
+      const locBox = document.createElement("span");
+      locBox.className = "loc-box";
+
+      const a = document.createElement("a");
+      a.className = "n-loc";
+      a.textContent = `@ ${loc}`;
+      a.href = `#${loc}`;
+      a.title = `点击在远程 Cursor 中打开 ${loc}`;
+      a.onclick = (e) => handleOpenSource(e, loc);
+      locBox.appendChild(a);
+
+      const cpBtn = document.createElement("button");
+      cpBtn.className = "copy-btn";
+      cpBtn.textContent = "复制";
+      cpBtn.title = "复制 相对路径:行号 (可在 Cursor 按 Ctrl+P 粘贴回车直达)";
+      cpBtn.onclick = (e) => {
+        e.stopPropagation();
+        copyText(loc);
+      };
+      locBox.appendChild(cpBtn);
+
+      row.appendChild(locBox);
+    }
+
+    if (hasKids) {
+      twisty.onclick = () => toggleNode(id, li, n, relDepth);
+      sigSpan.style.cursor = "pointer";
+      sigSpan.ondblclick = () => toggleNode(id, li, n, relDepth);
+    }
+
+    li.appendChild(row);
+    domLiById.set(id, li);
+
+    if (shouldOpen) {
+      renderChildrenUl(li, visChildren, relDepth + 1, expandLimit);
+      li.dataset.open = "1";
+    } else {
+      li.dataset.open = "0";
+    }
+    return li;
+  }
+
+  function renderChildrenUl(parentLi, visChildren, nextDepth, expandLimit) {
+    let ul = parentLi.querySelector(":scope > ul.tree-ul");
+    if (!ul) {
+      ul = document.createElement("ul");
+      ul.className = "tree-ul";
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < visChildren.length; i++) {
+        frag.appendChild(createNodeLi(visChildren[i], nextDepth, expandLimit));
+      }
+      ul.appendChild(frag);
+      parentLi.appendChild(ul);
+    }
+    ul.style.display = "block";
+  }
+
+  function toggleNode(id, li, n, relDepth, forceOpen) {
+    const isOpen = li.dataset.open === "1";
+    const targetOpen = forceOpen !== undefined ? forceOpen : !isOpen;
+    const twisty = li.querySelector(":scope > .node-row > .twisty");
+    if (targetOpen) {
+      const visChildren = getVisibleChildren(n);
+      if (!visChildren.length) return;
+      renderChildrenUl(li, visChildren, relDepth + 1, 0);
+      li.dataset.open = "1";
+      if (twisty) twisty.textContent = "▾";
+    } else {
+      const ul = li.querySelector(":scope > ul.tree-ul");
+      if (ul) ul.style.display = "none";
+      li.dataset.open = "0";
+      if (twisty) twisty.textContent = "▸";
+    }
+  }
+
+  function renderAllPhases(expandLimit) {
+    domLiById.clear();
+    phasesContainer.innerHTML = "";
+    const frag = document.createDocumentFragment();
+
+    phases.forEach((p, pIdx) => {
+      const card = document.createElement("section");
+      card.className = "phase-card";
+      card.dataset.pidx = pIdx;
+
+      const header = document.createElement("div");
+      header.className = "phase-header";
+      header.innerHTML = `<span>[+${p.ts_ms.toFixed(2)}ms] ${esc(p.title)}</span><span style="font-size:11px;color:var(--text-dim);">点击标题折叠阶段 ▾</span>`;
+      header.onclick = () => card.classList.toggle("collapsed");
+      card.appendChild(header);
+
+      const body = document.createElement("div");
+      body.className = "phase-body";
+      const rootUl = document.createElement("ul");
+      rootUl.className = "tree-ul tree-root";
+
+      for (const r of p.roots) {
+        if (!isNodeVisible(r)) continue;
+        rootUl.appendChild(createNodeLi(r, 0, expandLimit));
+      }
+      body.appendChild(rootUl);
+      card.appendChild(body);
+      frag.appendChild(card);
+    });
+
+    phasesContainer.appendChild(frag);
+  }
+
+  function revealAndFocusNode(targetId) {
+    const n = nodeById.get(targetId);
+    if (!n) return;
+
+    if (hideModule && n[7].endsWith("::<module>")) {
+      hideModule = false;
+      document.getElementById("chkHideModule").checked = false;
+      renderAllPhases(currentMaxDepth);
+    }
+    if (hideUtils && NOISE_PREFIX_RE.test(n[7])) {
+      hideUtils = false;
+      document.getElementById("chkHideUtils").checked = false;
+      renderAllPhases(currentMaxDepth);
+    }
+
+    const chain = [];
+    let cur = targetId;
+    while (cur && cur !== 0) {
+      chain.push(cur);
+      cur = parentById.get(cur) || 0;
+    }
+    chain.reverse();
+
+    const pIdx = phaseOfNode.get(targetId);
+    const card = phasesContainer.querySelector(`.phase-card[data-pidx="${pIdx}"]`);
+    if (card) card.classList.remove("collapsed");
+
+    for (let i = 0; i < chain.length - 1; i++) {
+      const ancId = chain[i];
+      const ancLi = domLiById.get(ancId);
+      const ancNode = nodeById.get(ancId);
+      if (ancLi && ancNode) {
+        toggleNode(ancId, ancLi, ancNode, i, true);
+      }
+    }
+
+    const targetLi = domLiById.get(targetId);
+    if (!targetLi) return;
+    const row = targetLi.querySelector(":scope > .node-row");
+    if (!row) return;
+
+    document.querySelectorAll(".node-row.flash").forEach(el => el.classList.remove("flash"));
+    row.classList.add("flash");
+    row.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+  }
+
+  function findNearestNodeBySeq(targetSeq) {
+    if (!seqIndex.length) return null;
+    let lo = 0, hi = seqIndex.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (seqIndex[mid].seq < targetSeq) lo = mid + 1;
+      else hi = mid;
+    }
+    let best = seqIndex[lo];
+    if (lo > 0 && Math.abs(seqIndex[lo - 1].seq - targetSeq) < Math.abs(best.seq - targetSeq)) {
+      best = seqIndex[lo - 1];
+    }
+    return best.id;
+  }
+
+  function tagColorClass(tag) {
+    if (tag.startsWith("STEP")) return "step";
+    if (tag.includes("ALLOC") || tag.includes("INIT")) return "alloc";
+    if (tag.includes("SLOT")) return "slot";
+    if (tag.includes("FREE") || tag.includes("PREEMPT")) return "free";
+    if (tag.includes("HIT")) return "hit";
+    return "ms";
+  }
+
+  function renderSidebar() {
+    sideList.innerHTML = "";
+    kvFilterBar.innerHTML = "";
+
+    if (activeSideTab === "kv") {
+      const tags = ["ALL", "STEP", "ALLOC", "SLOT", "FREE", "HIT"];
+      kvFilterBar.style.display = "flex";
+      tags.forEach(t => {
+        const b = document.createElement("button");
+        b.className = "tag-btn" + (kvTagFilter === t ? " active" : "");
+        b.textContent = t;
+        b.onclick = () => { kvTagFilter = t; renderSidebar(); };
+        kvFilterBar.appendChild(b);
+      });
+
+      const frag = document.createDocumentFragment();
+      kv_events.forEach(ev => {
+        if (kvTagFilter !== "ALL" && !ev.tag.includes(kvTagFilter)) return;
+        const item = document.createElement("div");
+        item.className = "bm-item";
+        const tsTxt = ev.ts_ms >= 0 ? `+${ev.ts_ms.toFixed(1)}ms ` : "";
+        item.innerHTML = `
+          <div class="bm-head">
+            <span class="bm-tag ${tagColorClass(ev.tag)}">${esc(ev.tag)}</span>
+            <span class="bm-seq">${tsTxt}seq~${String(ev.seq).padStart(6, "0")}</span>
+          </div>
+          <div class="bm-msg">${esc(ev.msg)}</div>
+        `;
+        item.onclick = () => {
+          const nid = findNearestNodeBySeq(ev.seq);
+          if (nid) revealAndFocusNode(nid);
+        };
+        frag.appendChild(item);
+      });
+      if (!kv_events.length) {
+        sideList.innerHTML = `<div style="padding:14px;color:var(--text-muted);">未检测到同目录 kv_events.log，可切换到「核心里程碑」标签页导航。</div>`;
+      } else {
+        sideList.appendChild(frag);
+      }
+    } else {
+      kvFilterBar.style.display = "none";
+      const frag = document.createDocumentFragment();
+      milestones.forEach(ms => {
+        const item = document.createElement("div");
+        item.className = "bm-item";
+        item.innerHTML = `
+          <div class="bm-head">
+            <span class="bm-tag ms">${esc(ms.title)}</span>
+            <span class="bm-seq">+${ms.ts_ms}ms #${String(ms.seq).padStart(6, "0")}</span>
+          </div>
+          <div class="bm-msg">${esc(ms.label)}</div>
+        `;
+        item.onclick = () => revealAndFocusNode(ms.node_id);
+        frag.appendChild(item);
+      });
+      sideList.appendChild(frag);
+    }
+  }
+
+  function matchesQuery(n, q) {
+    if (n[1] !== 0) return false;
+    return (
+      n[7].toLowerCase().includes(q) ||
+      n[8].toLowerCase().includes(q) ||
+      n[10].toLowerCase().includes(q)
+    );
+  }
+
+  function runSearch(q) {
+    searchQuery = q.trim().toLowerCase();
+    searchHits = [];
+    searchCursor = -1;
+    document.querySelectorAll(".node-row.search-hit, .node-row.search-current").forEach(el => {
+      el.classList.remove("search-hit", "search-current");
+    });
+
+    if (!searchQuery) {
+      document.getElementById("searchStat").textContent = "0/0";
+      return;
+    }
+
+    for (const [id, n] of nodeById.entries()) {
+      if (isNodeVisible(n) && matchesQuery(n, searchQuery)) {
+        searchHits.push(id);
+        const li = domLiById.get(id);
+        if (li) {
+          const r = li.querySelector(":scope > .node-row");
+          if (r) r.classList.add("search-hit");
+        }
+      }
+    }
+    if (searchHits.length > 0) {
+      stepSearch(1);
+    } else {
+      document.getElementById("searchStat").textContent = "0/0";
+    }
+  }
+
+  function stepSearch(delta) {
+    if (!searchHits.length) return;
+    searchCursor = (searchCursor + delta + searchHits.length) % searchHits.length;
+    document.getElementById("searchStat").textContent = `${searchCursor + 1}/${searchHits.length}`;
+    const targetId = searchHits[searchCursor];
+    revealAndFocusNode(targetId);
+    document.querySelectorAll(".node-row.search-current").forEach(el => el.classList.remove("search-current"));
+    const li = domLiById.get(targetId);
+    if (li) {
+      const r = li.querySelector(":scope > .node-row");
+      if (r) { r.classList.add("search-hit", "search-current"); }
+    }
+  }
+
+  document.querySelectorAll("button[data-depth]").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll("button[data-depth]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentMaxDepth = parseInt(btn.dataset.depth, 10);
+      renderAllPhases(currentMaxDepth);
+    };
+  });
+
+  document.getElementById("chkHideModule").onchange = (e) => {
+    hideModule = e.target.checked;
+    renderAllPhases(currentMaxDepth);
+  };
+  document.getElementById("chkHideUtils").onchange = (e) => {
+    hideUtils = e.target.checked;
+    renderAllPhases(currentMaxDepth);
+  };
+  document.getElementById("selMinDur").onchange = (e) => {
+    minDur = parseFloat(e.target.value);
+    renderAllPhases(currentMaxDepth);
+  };
+  document.getElementById("chkWrap").onchange = (e) => {
+    document.getElementById("contentArea").classList.toggle("wrap-mode", e.target.checked);
+  };
+  document.getElementById("btnToggleSide").onclick = () => {
+    document.getElementById("sidebar").classList.toggle("hidden");
+  };
+  document.getElementById("btnTheme").onclick = () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+  };
+
+  document.querySelectorAll(".side-tab").forEach(tab => {
+    tab.onclick = () => {
+      document.querySelectorAll(".side-tab").forEach(t => t.classList.remove("active"));
+      tab.classList.add("active");
+      activeSideTab = tab.dataset.tab;
+      renderSidebar();
+    };
+  });
+  if (activeSideTab === "ms") {
+    document.querySelectorAll(".side-tab").forEach(t => t.classList.toggle("active", t.dataset.tab === "ms"));
+  }
+
+  const searchInput = document.getElementById("searchInput");
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const q = searchInput.value.trim().toLowerCase();
+      if (q === searchQuery && searchHits.length > 0) {
+        stepSearch(e.shiftKey ? -1 : 1);
+      } else {
+        runSearch(searchInput.value);
+      }
+    }
+  });
+  document.getElementById("btnNext").onclick = () => {
+    if (searchInput.value.trim().toLowerCase() !== searchQuery) runSearch(searchInput.value);
+    else stepSearch(1);
+  };
+  document.getElementById("btnPrev").onclick = () => stepSearch(-1);
+
+  renderSidebar();
+  renderAllPhases(currentMaxDepth);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1069 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>pp2 — trace.log | vLLM Call Tree</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-panel: #161922;
+    --bg-hover: #1e2330;
+    --bg-active: #28324a;
+    --bg-badge: #212634;
+    --border: #2a3040;
+    --scroll-track: #141821;
+    --scroll-thumb: #3b455e;
+    --scroll-thumb-hover: #56658a;
+    --text: #e2e8f0;
+    --text-dim: #8b95a8;
+    --text-muted: #5c667a;
+    --cls-color: #7dd3fc;
+    --fn-color: #fde047;
+    --mod-color: #c084fc;
+    --arg-name: #94a3b8;
+    --arg-val: #a7f3d0;
+    --ret-color: #fca5a5;
+    --loc-color: #60a5fa;
+    --accent: #38bdf8;
+    --dur-fast: #64748b;
+    --dur-mid: #38bdf8;
+    --dur-slow: #f59e0b;
+    --dur-hot: #f43f5e;
+    --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, monospace;
+  }
+  [data-theme="light"] {
+    --bg: #f8fafc;
+    --bg-panel: #ffffff;
+    --bg-hover: #f1f5f9;
+    --bg-active: #dbeafe;
+    --bg-badge: #e2e8f0;
+    --border: #cbd5e1;
+    --scroll-track: #e2e8f0;
+    --scroll-thumb: #94a3b8;
+    --scroll-thumb-hover: #64748b;
+    --text: #0f172a;
+    --text-dim: #475569;
+    --text-muted: #94a3b8;
+    --cls-color: #0369a1;
+    --fn-color: #b45309;
+    --mod-color: #7e22ce;
+    --arg-name: #64748b;
+    --arg-val: #047857;
+    --ret-color: #be123c;
+    --loc-color: #2563eb;
+    --accent: #0284c7;
+    --dur-fast: #64748b;
+    --dur-mid: #0284c7;
+    --dur-slow: #d97706;
+    --dur-hot: #e11d48;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-size: 13px; overflow: hidden;
+  }
+  /* 醒目易拖拽的横向/纵向滚动滑杆 */
+  ::-webkit-scrollbar { width: 12px; height: 12px; }
+  ::-webkit-scrollbar-track { background: var(--scroll-track); }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb); border-radius: 6px;
+    border: 2px solid var(--scroll-track);
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
+  ::-webkit-scrollbar-corner { background: var(--scroll-track); }
+
+  .app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* 顶部控制栏 */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    padding: 7px 12px; background: var(--bg-panel);
+    border-bottom: 1px solid var(--border); z-index: 30;
+  }
+  .brand {
+    font-weight: 700; font-size: 13.5px; color: var(--accent);
+    margin-right: 4px; display: flex; align-items: center; gap: 6px;
+  }
+  .stat-pill {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: var(--bg-badge); color: var(--text-dim); font-family: var(--font-mono);
+  }
+  .ctrl-group {
+    display: flex; align-items: center; gap: 4px;
+    padding-left: 7px; border-left: 1px solid var(--border);
+  }
+  button, select, input[type="text"] {
+    background: var(--bg-badge); color: var(--text);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 4px 7px; font-size: 12px; outline: none;
+  }
+  button { cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button:hover { background: var(--bg-hover); border-color: var(--accent); }
+  button.active { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+  input[type="text"] { width: 180px; font-family: var(--font-mono); }
+  input[type="text"]:focus { border-color: var(--accent); }
+  label.chk {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 12px; color: var(--text-dim); cursor: pointer; user-select: none;
+    padding: 2px 3px;
+  }
+  label.chk:hover { color: var(--text); }
+  .search-stat { font-size: 11px; color: var(--text-dim); min-width: 48px; text-align: center; font-family: var(--font-mono); }
+
+  /* 主体双栏：关键修复 min-width: 0 让右侧容器正常出现底部横向滑杆 */
+  .main { display: flex; flex: 1; min-height: 0; min-width: 0; }
+  .sidebar {
+    width: 300px; min-width: 210px; max-width: 440px; flex-shrink: 0;
+    background: var(--bg-panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sidebar.hidden { display: none; }
+  .side-tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .side-tab {
+    flex: 1; text-align: center; padding: 7px 6px; font-size: 12px; font-weight: 600;
+    cursor: pointer; color: var(--text-dim); border: none; border-radius: 0;
+    background: transparent; border-bottom: 2px solid transparent;
+  }
+  .side-tab.active { color: var(--accent); border-bottom-color: var(--accent); background: var(--bg-hover); }
+  .side-filter {
+    padding: 6px 8px; border-bottom: 1px solid var(--border);
+    display: flex; gap: 4px; flex-wrap: wrap;
+  }
+  .tag-btn { font-size: 10px; padding: 2px 6px; border-radius: 4px; }
+  .side-list { flex: 1; overflow-y: auto; padding: 6px; }
+  .bm-item {
+    padding: 6px 8px; margin-bottom: 4px; border-radius: 5px;
+    cursor: pointer; border: 1px solid transparent;
+    font-size: 12px; line-height: 1.4;
+  }
+  .bm-item:hover { background: var(--bg-hover); border-color: var(--border); }
+  .bm-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 2px; }
+  .bm-tag {
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 700;
+    padding: 1px 5px; border-radius: 3px; background: var(--bg-badge);
+  }
+  .bm-tag.step { color: #38bdf8; }
+  .bm-tag.alloc { color: #4ade80; }
+  .bm-tag.slot { color: #c084fc; }
+  .bm-tag.free { color: #fb923c; }
+  .bm-tag.hit { color: #facc15; }
+  .bm-tag.ms { color: #f472b6; }
+  .bm-seq { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+  .bm-msg { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); word-break: break-all; }
+
+  /* 右侧树视图区：同时承载纵向与横向滚动条（滑杆常驻窗口底边） */
+  .content {
+    flex: 1; min-width: 0; min-height: 0;
+    overflow-x: auto; overflow-y: auto;
+    padding: 10px 16px 40px 16px;
+  }
+  .meta-box {
+    margin-bottom: 12px; background: var(--bg-panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 12px; max-width: 100%;
+  }
+  .meta-box summary { cursor: pointer; font-weight: 600; color: var(--text-dim); font-size: 12px; }
+  .meta-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 4px 16px; margin-top: 8px; font-family: var(--font-mono); font-size: 11.5px;
+  }
+  .meta-k { color: var(--text-muted); }
+  .meta-v { color: var(--text); word-break: break-all; }
+
+  /* 重要：移除 overflow:hidden，使用 width:max-content 让长行完整撑开横向滑杆 */
+  .phase-card {
+    margin-bottom: 14px; border: 1px solid var(--border);
+    border-radius: 7px; background: var(--bg-panel);
+    min-width: 100%; width: max-content;
+  }
+  .wrap-mode .phase-card { width: 100%; }
+  .phase-header {
+    padding: 7px 12px; background: var(--bg-badge);
+    border-bottom: 1px solid var(--border); border-radius: 6px 6px 0 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 20px;
+    font-weight: 700; font-size: 12.5px; color: var(--accent);
+    cursor: pointer; user-select: none;
+    position: sticky; left: 0;
+  }
+  .phase-body { padding: 6px 10px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
+  .phase-card.collapsed .phase-body { display: none; }
+
+  /* 树节点 */
+  .tree-ul {
+    list-style: none; margin: 0; padding-left: 17px;
+    border-left: 1px dashed var(--border);
+  }
+  .tree-root { padding-left: 2px; border-left: none; }
+  .tree-li { margin: 1px 0; }
+  .node-row {
+    display: flex; align-items: baseline; gap: 5px;
+    padding: 1.5px 6px; border-radius: 4px;
+    white-space: nowrap;
+  }
+  .wrap-mode .node-row { white-space: pre-wrap; word-break: break-all; }
+  .node-row:hover { background: var(--bg-hover); }
+  .node-row.flash {
+    background: var(--bg-active) !important;
+    outline: 1px solid var(--accent);
+  }
+  .node-row.search-hit { background: rgba(250, 204, 21, 0.14); }
+  .node-row.search-current {
+    background: rgba(56, 189, 248, 0.26) !important;
+    outline: 1px solid var(--accent);
+  }
+
+  .twisty {
+    display: inline-block; width: 14px; text-align: center;
+    cursor: pointer; user-select: none; color: var(--text-dim);
+    font-size: 11px; flex-shrink: 0;
+  }
+  .twisty:hover { color: var(--accent); transform: scale(1.15); }
+  .twisty.leaf { color: var(--text-muted); cursor: default; transform: none; }
+
+  .seq-tag { color: var(--text-muted); font-size: 10.5px; flex-shrink: 0; user-select: none; }
+  .dur-badge {
+    font-size: 10.5px; padding: 0 5px; border-radius: 3px;
+    background: var(--bg-badge); flex-shrink: 0;
+  }
+  .dur-fast { color: var(--dur-fast); }
+  .dur-mid { color: var(--dur-mid); font-weight: 600; }
+  .dur-slow { color: var(--dur-slow); font-weight: 700; background: rgba(245, 158, 11, 0.14); }
+  .dur-hot { color: var(--dur-hot); font-weight: 700; background: rgba(244, 63, 94, 0.16); }
+
+  .n-cls { color: var(--cls-color); font-weight: 600; }
+  .n-mod { color: var(--mod-color); }
+  .n-fn { color: var(--fn-color); font-weight: 600; }
+  .n-args { color: var(--arg-val); }
+  .n-arrow { color: var(--text-muted); margin: 0 2px; }
+  .n-ret { color: var(--ret-color); }
+  .n-cnt {
+    font-size: 10px; color: var(--text-muted);
+    background: var(--bg-badge); padding: 0 5px; border-radius: 999px;
+    cursor: pointer; flex-shrink: 0;
+  }
+
+  /* 右侧常驻吸边源码位置胶囊：无论行多长，不用拉滑杆也能直接点击跳转或拷贝！ */
+  .loc-box {
+    margin-left: auto;
+    position: sticky; right: 0;
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 0 6px 0 18px;
+    background: linear-gradient(90deg, transparent 0%, var(--bg-panel) 14px, var(--bg-panel) 100%);
+    flex-shrink: 0;
+  }
+  .node-row:hover .loc-box {
+    background: linear-gradient(90deg, transparent 0%, var(--bg-hover) 14px, var(--bg-hover) 100%);
+  }
+  .n-loc {
+    color: var(--loc-color); font-size: 11px; text-decoration: none;
+    opacity: 0.92; user-select: text; cursor: pointer;
+  }
+  .n-loc:hover { opacity: 1; text-decoration: underline; }
+  .copy-btn {
+    font-size: 10px; padding: 0px 5px;
+    background: var(--bg-badge); border: 1px solid var(--border);
+    color: var(--text-dim); border-radius: 3px; line-height: 1.4;
+  }
+  .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
+
+  .ipc-dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: #64748b; margin-right: 2px;
+  }
+  .ipc-dot.online { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+
+  .special-collapsed {
+    color: var(--mod-color); font-style: italic; font-size: 11.5px;
+    padding: 2px 8px; opacity: 0.9;
+  }
+  .special-ccall { color: var(--text-dim); font-size: 11px; }
+  .special-warn { color: var(--dur-hot); font-weight: 700; padding: 4px 8px; }
+  .toast {
+    position: fixed; bottom: 22px; right: 24px; padding: 7px 14px;
+    background: var(--accent); color: #0f172a; font-weight: 600;
+    border-radius: 6px; font-size: 12px; display: none; z-index: 99;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <button id="btnToggleSide" title="切换左侧书签导航栏">☰</button>
+      <span>vLLM Trace · pp2 (trace.log)</span>
+      <span class="stat-pill" id="statSummary"></span>
+    </div>
+
+    <div class="ctrl-group" title="按调用栈深度一键折叠或展开">
+      <span style="color:var(--text-dim);font-size:11.5px;">层级:</span>
+      <button data-depth="0">折叠</button>
+      <button data-depth="1">L1</button>
+      <button data-depth="2" class="active">L2</button>
+      <button data-depth="3">L3</button>
+      <button data-depth="4">L4</button>
+      <button data-depth="99">全部</button>
+    </div>
+
+    <div class="ctrl-group">
+      <input type="text" id="searchInput" placeholder="搜索类名/函数/参数 (Enter)...">
+      <button id="btnPrev" title="上一个匹配">↑</button>
+      <button id="btnNext" title="下一个匹配">↓</button>
+      <span class="search-stat" id="searchStat">0/0</span>
+    </div>
+
+    <div class="ctrl-group">
+      <label class="chk" title="隐藏 Python 首次 import 模块产生的 ::<module>() 节点">
+        <input type="checkbox" id="chkHideModule" checked> 隐藏 &lt;module&gt;
+      </label>
+      <label class="chk" title="隐藏 vllm.utils / logger / plugins 等辅助工具函数">
+        <input type="checkbox" id="chkHideUtils" checked> 隐藏 utils/plugins
+      </label>
+      <select id="selMinDur" title="只显示耗时达到阈值的调用分支">
+        <option value="0">耗时: 全部</option>
+        <option value="0.1">≥ 0.1 ms</option>
+        <option value="1">≥ 1 ms</option>
+        <option value="10">≥ 10 ms</option>
+        <option value="100">≥ 100 ms</option>
+      </select>
+    </div>
+
+    <div class="ctrl-group">
+      <label class="chk" title="长参数自动换行显示">
+        <input type="checkbox" id="chkWrap"> 换行
+      </label>
+      <span class="ipc-dot" id="ipcDot" title="Cursor 本地跳转服务状态"></span>
+      <select id="selIdeScheme" title="点击 @ 文件:行号 时的跳转方式">
+        <option value="auto">跳转: 自动 (优先IPC直跳 / SSH远程Cursor)</option>
+        <option value="cursor-ssh">跳转: Cursor (SSH 远程窗口)</option>
+        <option value="vscode-ssh">跳转: VS Code (SSH 远程窗口)</option>
+        <option value="cursor-local">跳转: Cursor (纯本地文件)</option>
+        <option value="copy">点击仅复制 路径:行号</option>
+      </select>
+      <input type="text" id="sshHostInput" style="width:128px;" placeholder="SSH主机名(如p40)" title="填写 Cursor 左下角绿色状态栏 'SSH: xxx' 中的主机名，外部浏览器点击即可唤醒该远程窗口">
+      <button id="btnTheme" title="切换深色/浅色主题">☀/☾</button>
+    </div>
+  </div>
+
+  <div class="main">
+    <aside class="sidebar" id="sidebar">
+      <div class="side-tabs">
+        <button class="side-tab active" data-tab="kv">KV 语义事件 (<span id="kvCount">0</span>)</button>
+        <button class="side-tab" data-tab="ms">核心里程碑 (<span id="msCount">0</span>)</button>
+      </div>
+      <div class="side-filter" id="kvFilterBar"></div>
+      <div class="side-list" id="sideList"></div>
+    </aside>
+
+    <main class="content" id="contentArea">
+      <details class="meta-box">
+        <summary>运行环境、源码根路径设置与使用提示 (点击展开)</summary>
+        <div style="margin-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12px;">
+          <span style="color:var(--text-dim);">远端仓库绝对路径:</span>
+          <input type="text" id="repoRootInput" style="width:360px;" value="/data/home/paulning/study/vllm">
+          <span style="color:var(--text-dim);">IPC 服务地址:</span>
+          <input type="text" id="ipcUrlInput" style="width:200px;" value="http://127.0.0.1:18765">
+        </div>
+        <div class="meta-grid" id="metaGrid"></div>
+      </details>
+      <div id="phasesContainer"></div>
+    </main>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script id="trace-payload" type="application/json">{"meta":{"Installed Package":"/data/paul/work/p40-ai/envs/vllm-0102/lib/python3.12/site-packages/vllm","PyTorch":"2.8.0+cu126 (CUDA=12.6)","GPU":"Tesla P40 (CUDA_VISIBLE_DEVICES=0,1)","Attention Backend":"TRITON_ATTN_VLLM_V1","Case":"pp2 | EngineMP=1","Scope":"kv_focus | Phase: kv_init+generate | CollapseLayers: True","LLM Kwargs":"{'model': '/data/paul/work/p40-ai/models/Qwen2.5-0.5B-Instruct', 'dtype': 'half', 'enforce_eager': True, 'block_size': 16, 'max_model_len': 256, 'max_num_seqs': 4, 'max_num_batched_tokens': 256, 'gpu_memory_utilization': 0.5, 'num_gpu_blocks_override': 32, 'enable_prefix_caching': True, 'pipeline_parallel_size': 2, 'distributed_executor_backend': 'mp'}"},"phases":[{"index":0,"ts_ms":43115.64,"title":"CASE [pp2]: 3 concurrent requests across 2 Pipeline Stages (microbatch queue)","roots":[[1,0,1,750,43116.65,6197.294,"MainThread","LLM#1.generate","prompts=[{'prompt_token_ids': <list>}, {'prompt_token_ids': <list>},...], sampling_params=SamplingParams(max_toks=8, temp=0.0), use_tqdm=False, lora_request=None, priority=None","[<RequestOutput>, <RequestOutput>, <RequestOutput>]","vllm/entrypoints/llm.py:330","",[[2,0,2,3,43116.989,0.022,"MainThread","LLM#1._get_modality_specific_lora_reqs","prompts=[{'prompt_token_ids': <list>}, {'prompt_token_ids': <list>},...], lora_request=None","None","vllm/entrypoints/llm.py:399","",[]],[3,0,4,223,43117.329,26.498,"MainThread","LLM#1._validate_and_add_requests","prompts=[{'prompt_token_ids': <list>}, {'prompt_token_ids': <list>},...], params=SamplingParams(max_toks=8, temp=0.0), use_tqdm=False, lora_request=None, priority=None","None","vllm/entrypoints/llm.py:1456","",[[4,0,5,6,43118.019,0.029,"MainThread","vllm.entrypoints.utils::_validate_truncation_size","max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={}","None","vllm/entrypoints/utils.py:172","",[]],[5,0,7,98,43118.377,21.057,"MainThread","LLM#1._add_request","prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0","None","vllm/entrypoints/llm.py:1510","",[[6,0,8,97,43118.757,20.668,"MainThread","LLMEngine#1.add_request","request_id='0', prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...","None","vllm/v1/engine/llm_engine.py:196","",[[7,0,9,32,43119.125,13.11,"MainThread","Processor#1.process_inputs","request_id='0', prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...","(None, <EngineCoreRequest>)","vllm/v1/engine/processor.py:314","",[[8,0,10,11,43119.436,0.017,"MainThread","Processor#1._validate_lora","lora_request=None","None","vllm/v1/engine/processor.py:204","",[]],[9,0,12,23,43119.75,1.565,"MainThread","Processor#1._validate_params","params=SamplingParams(max_toks=8, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:144","",[[10,0,13,14,43120.048,0.018,"MainThread","Processor#1._validate_logprobs","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:62","",[]],[11,0,15,20,43120.356,0.644,"MainThread","Processor#1._validate_sampling_params","params=SamplingParams(max_toks=8, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:90","",[[12,0,16,17,43120.676,0.016,"MainThread","Processor#1._validate_structured_output","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:209","",[]],[13,0,18,19,43120.975,0.015,"MainThread","Processor#1._validate_logit_bias","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:112","",[]]]],[14,0,21,22,43121.291,0.015,"MainThread","Processor#1._validate_supported_sampling_params","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:132","",[]]]],[15,0,24,27,43121.653,2.293,"MainThread","Processor#1._validate_multi_modal_uuids","prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}","None","vllm/v1/engine/processor.py:161","",[[16,0,25,26,43123.913,0.023,"MainThread","vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt","single_prompt={'prompt_token_ids': [150, 151, 152, 153, ...+16]}","None","vllm/v1/engine/processor.py:169","",[]]]],[17,0,28,31,43128.848,1.125,"MainThread","Processor#1._validate_model_inputs","inputs={'type': 'token', 'prompt_token_ids': [150, 151, 152, 153, .....}, lora_request=None","None","vllm/v1/engine/processor.py:439","",[[18,0,29,30,43129.394,0.564,"MainThread","Processor#1._validate_model_input","prompt_inputs={'type': 'token', 'prompt_token_ids': [150, 151, 152, 153, .....}, lora_request=None, prompt_type='decoder'","None","vllm/v1/engine/processor.py:453","",[]]]]]],[19,0,33,88,43132.591,4.344,"MainThread","OutputProcessor#1.add_request","request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None","None","vllm/v1/engine/output_processor.py:338","",[[20,0,34,87,43132.921,3.445,"MainThread","RequestState.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...","<RequestState>","vllm/v1/engine/output_processor.py:122","",[[21,0,35,36,43133.231,0.032,"MainThread","LogprobsProcessor.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)","vllm/v1/engine/logprobs.py:35","",[]],[22,0,37,84,43133.822,2.161,"MainThread","IncrementalDetokenizer.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","<FastIncrementalDetokenizer>","vllm/v1/engine/detokenizer.py:46","",[[23,0,38,83,43134.163,1.813,"MainThread","FastIncrementalDetokenizer#1.__init__","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:167","",[[24,0,39,42,43134.489,0.328,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).__init__","request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:70","",[[25,0,40,41,43134.787,0.016,"MainThread","FastIncrementalDetokenizer#1(IncrementalDetokenizer).__init__","","None","vllm/v1/engine/detokenizer.py:31","",[]]]],[26,0,43,44,43135.326,0.027,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=150","None","vllm/v1/engine/detokenizer.py:230","",[]],[27,0,45,46,43135.381,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=151","None","vllm/v1/engine/detokenizer.py:230","",[]],[28,0,47,48,43135.433,0.013,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=152","None","vllm/v1/engine/detokenizer.py:230","",[]],[29,0,49,50,43135.463,0.01,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=153","None","vllm/v1/engine/detokenizer.py:230","",[]],[30,0,51,52,43135.502,0.025,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=154","None","vllm/v1/engine/detokenizer.py:230","",[]],[31,0,53,54,43135.545,0.011,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=155","None","vllm/v1/engine/detokenizer.py:230","",[]],[32,0,55,56,43135.571,0.013,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=156","None","vllm/v1/engine/detokenizer.py:230","",[]],[33,0,57,58,43135.599,0.012,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=157","None","vllm/v1/engine/detokenizer.py:230","",[]],[34,0,59,60,43135.626,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=158","None","vllm/v1/engine/detokenizer.py:230","",[]],[35,0,61,62,43135.655,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=159","None","vllm/v1/engine/detokenizer.py:230","",[]],[36,0,63,64,43135.684,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=160","None","vllm/v1/engine/detokenizer.py:230","",[]],[37,0,65,66,43135.713,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=161","None","vllm/v1/engine/detokenizer.py:230","",[]],[38,0,67,68,43135.741,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=162","None","vllm/v1/engine/detokenizer.py:230","",[]],[39,0,69,70,43135.769,0.014,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=163","None","vllm/v1/engine/detokenizer.py:230","",[]],[40,0,71,72,43135.797,0.016,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=164","None","vllm/v1/engine/detokenizer.py:230","",[]],[41,0,73,74,43135.828,0.015,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=165","None","vllm/v1/engine/detokenizer.py:230","",[]],[42,0,75,76,43135.857,0.018,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=166","None","vllm/v1/engine/detokenizer.py:230","",[]],[43,0,77,78,43135.889,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=167","None","vllm/v1/engine/detokenizer.py:230","",[]],[44,0,79,80,43135.921,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=168","None","vllm/v1/engine/detokenizer.py:230","",[]],[45,0,81,82,43135.952,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=169","None","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[46,0,85,86,43136.332,0.023,"MainThread","RequestState#1.__init__","request_id='0', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...","None","vllm/v1/engine/output_processor.py:82","",[]]]]]],[47,0,89,96,43137.221,2.196,"MainThread","SyncMPClient#1.add_request","request=<EngineCoreRequest>","None","vllm/v1/engine/core_client.py:702","",[[48,0,90,95,43137.539,1.851,"MainThread","SyncMPClient#1._send_input","request_type=EngineCoreRequestType.ADD, request=<EngineCoreRequest>","None","vllm/v1/engine/core_client.py:675","",[[49,0,91,92,43137.814,0.015,"MainThread","SyncMPClient#1(MPClient).ensure_alive","","None","vllm/v1/engine/core_client.py:526","",[]],[50,0,93,94,43138.104,0.015,"MainThread","SyncMPClient#1(MPClient).free_pending_messages","","None","vllm/v1/engine/core_client.py:534","",[]]]]]]]]]],[51,0,99,100,43139.472,0.02,"MainThread","vllm.entrypoints.utils::_validate_truncation_size","max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={}","None","vllm/entrypoints/utils.py:172","",[]],[52,0,101,160,43139.56,2.133,"MainThread","LLM#1._add_request","prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0","None","vllm/entrypoints/llm.py:1510","",[[53,0,102,159,43139.617,2.068,"MainThread","LLMEngine#1.add_request","request_id='1', prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...","None","vllm/v1/engine/llm_engine.py:196","",[[54,0,103,126,43139.666,1.237,"MainThread","Processor#1.process_inputs","request_id='1', prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...","(None, <EngineCoreRequest>)","vllm/v1/engine/processor.py:314","",[[55,0,104,105,43139.687,0.007,"MainThread","Processor#1._validate_lora","lora_request=None","None","vllm/v1/engine/processor.py:204","",[]],[56,0,106,117,43139.713,0.141,"MainThread","Processor#1._validate_params","params=SamplingParams(max_toks=8, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:144","",[[57,0,107,108,43139.733,0.008,"MainThread","Processor#1._validate_logprobs","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:62","",[]],[58,0,109,114,43139.762,0.064,"MainThread","Processor#1._validate_sampling_params","params=SamplingParams(max_toks=8, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:90","",[[59,0,110,111,43139.781,0.006,"MainThread","Processor#1._validate_structured_output","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:209","",[]],[60,0,112,113,43139.814,0.007,"MainThread","Processor#1._validate_logit_bias","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:112","",[]]]],[61,0,115,116,43139.843,0.006,"MainThread","Processor#1._validate_supported_sampling_params","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:132","",[]]]],[62,0,118,121,43139.888,0.059,"MainThread","Processor#1._validate_multi_modal_uuids","prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}","None","vllm/v1/engine/processor.py:161","",[[63,0,119,120,43139.928,0.012,"MainThread","vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt","single_prompt={'prompt_token_ids': [200, 201, 202, 203, ...+16]}","None","vllm/v1/engine/processor.py:169","",[]]]],[64,0,122,125,43140.205,0.095,"MainThread","Processor#1._validate_model_inputs","inputs={'type': 'token', 'prompt_token_ids': [200, 201, 202, 203, .....}, lora_request=None","None","vllm/v1/engine/processor.py:439","",[[65,0,123,124,43140.253,0.038,"MainThread","Processor#1._validate_model_input","prompt_inputs={'type': 'token', 'prompt_token_ids': [200, 201, 202, 203, .....}, lora_request=None, prompt_type='decoder'","None","vllm/v1/engine/processor.py:453","",[]]]]]],[66,0,127,150,43140.96,0.474,"MainThread","OutputProcessor#1.add_request","request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None","None","vllm/v1/engine/output_processor.py:338","",[[67,0,128,149,43141.009,0.404,"MainThread","RequestState.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...","<RequestState>","vllm/v1/engine/output_processor.py:122","",[[68,0,129,130,43141.043,0.017,"MainThread","LogprobsProcessor.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)","vllm/v1/engine/logprobs.py:35","",[]],[69,0,131,146,43141.111,0.235,"MainThread","IncrementalDetokenizer.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","<FastIncrementalDetokenizer>","vllm/v1/engine/detokenizer.py:46","",[[70,0,132,145,43141.146,0.194,"MainThread","FastIncrementalDetokenizer#2.__init__","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:167","",[[71,0,133,136,43141.17,0.031,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).__init__","request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:70","",[[72,0,134,135,43141.185,0.006,"MainThread","FastIncrementalDetokenizer#2(IncrementalDetokenizer).__init__","","None","vllm/v1/engine/detokenizer.py:31","",[]]]],[73,0,137,138,43141.243,0.014,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=216","'\\x1c'","vllm/v1/engine/detokenizer.py:230","",[]],[74,0,139,140,43141.275,0.01,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=217","'\\x1d'","vllm/v1/engine/detokenizer.py:230","",[]],[75,0,141,142,43141.301,0.009,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:230","",[]],[76,0,143,144,43141.325,0.009,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[77,0,147,148,43141.383,0.011,"MainThread","RequestState#2.__init__","request_id='1', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...","None","vllm/v1/engine/output_processor.py:82","",[]]]]]],[78,0,151,158,43141.454,0.225,"MainThread","SyncMPClient#1.add_request","request=<EngineCoreRequest>","None","vllm/v1/engine/core_client.py:702","",[[79,0,152,157,43141.485,0.185,"MainThread","SyncMPClient#1._send_input","request_type=EngineCoreRequestType.ADD, request=<EngineCoreRequest>","None","vllm/v1/engine/core_client.py:675","",[[80,0,153,154,43141.502,0.006,"MainThread","SyncMPClient#1(MPClient).ensure_alive","","None","vllm/v1/engine/core_client.py:526","",[]],[81,0,155,156,43141.52,0.005,"MainThread","SyncMPClient#1(MPClient).free_pending_messages","","None","vllm/v1/engine/core_client.py:534","",[]]]]]]]]]],[82,0,161,162,43141.724,0.008,"MainThread","vllm.entrypoints.utils::_validate_truncation_size","max_model_len=256, truncate_prompt_tokens=None, tokenization_kwargs={}","None","vllm/entrypoints/utils.py:172","",[]],[83,0,163,222,43141.788,2.033,"MainThread","LLM#1._add_request","prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), tokenization_kwargs={'truncation': False}, lora_request=None, priority=0","None","vllm/entrypoints/llm.py:1510","",[[84,0,164,221,43141.837,1.976,"MainThread","LLMEngine#1.add_request","request_id='2', prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...","None","vllm/v1/engine/llm_engine.py:196","",[[85,0,165,188,43141.884,1.18,"MainThread","Processor#1.process_inputs","request_id='2', prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}, params=SamplingParams(max_toks=8, temp=0.0), arrival_time=None, lora_request=None, ...","(None, <EngineCoreRequest>)","vllm/v1/engine/processor.py:314","",[[86,0,166,167,43141.903,0.006,"MainThread","Processor#1._validate_lora","lora_request=None","None","vllm/v1/engine/processor.py:204","",[]],[87,0,168,179,43141.935,0.117,"MainThread","Processor#1._validate_params","params=SamplingParams(max_toks=8, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:144","",[[88,0,169,170,43141.954,0.007,"MainThread","Processor#1._validate_logprobs","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:62","",[]],[89,0,171,176,43141.979,0.049,"MainThread","Processor#1._validate_sampling_params","params=SamplingParams(max_toks=8, temp=0.0), lora_request=None","None","vllm/v1/engine/processor.py:90","",[[90,0,172,173,43141.997,0.005,"MainThread","Processor#1._validate_structured_output","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:209","",[]],[91,0,174,175,43142.018,0.005,"MainThread","Processor#1._validate_logit_bias","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:112","",[]]]],[92,0,177,178,43142.043,0.005,"MainThread","Processor#1._validate_supported_sampling_params","params=SamplingParams(max_toks=8, temp=0.0)","None","vllm/v1/engine/processor.py:132","",[]]]],[93,0,180,183,43142.083,0.053,"MainThread","Processor#1._validate_multi_modal_uuids","prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}","None","vllm/v1/engine/processor.py:161","",[[94,0,181,182,43142.12,0.011,"MainThread","vllm.v1.engine.processor::Processor._validate_multi_modal_uuids.<locals>._validate_single_prompt","single_prompt={'prompt_token_ids': [250, 251, 252, 253, ...+16]}","None","vllm/v1/engine/processor.py:169","",[]]]],[95,0,184,187,43142.379,0.116,"MainThread","Processor#1._validate_model_inputs","inputs={'type': 'token', 'prompt_token_ids': [250, 251, 252, 253, .....}, lora_request=None","None","vllm/v1/engine/processor.py:439","",[[96,0,185,186,43142.44,0.046,"MainThread","Processor#1._validate_model_input","prompt_inputs={'type': 'token', 'prompt_token_ids': [250, 251, 252, 253, .....}, lora_request=None, prompt_type='decoder'","None","vllm/v1/engine/processor.py:453","",[]]]]]],[97,0,189,212,43143.115,0.466,"MainThread","OutputProcessor#1.add_request","request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, queue=None","None","vllm/v1/engine/output_processor.py:338","",[[98,0,190,211,43143.163,0.401,"MainThread","RequestState.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>, prompt=None, parent_req=None, request_index=0, ...","<RequestState>","vllm/v1/engine/output_processor.py:122","",[[99,0,191,192,43143.194,0.015,"MainThread","LogprobsProcessor.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","LogprobsProcessor(tokenizer=<CachedQwen2TokenizerFast>, logprobs=None, prompt_logprobs=None...)","vllm/v1/engine/logprobs.py:35","",[]],[100,0,193,208,43143.256,0.253,"MainThread","IncrementalDetokenizer.from_new_request","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","<FastIncrementalDetokenizer>","vllm/v1/engine/detokenizer.py:46","",[[101,0,194,207,43143.29,0.214,"MainThread","FastIncrementalDetokenizer#3.__init__","tokenizer=<CachedQwen2TokenizerFast>, request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:167","",[[102,0,195,198,43143.313,0.029,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).__init__","request=<EngineCoreRequest>","None","vllm/v1/engine/detokenizer.py:70","",[[103,0,196,197,43143.328,0.006,"MainThread","FastIncrementalDetokenizer#3(IncrementalDetokenizer).__init__","","None","vllm/v1/engine/detokenizer.py:31","",[]]]],[104,0,199,200,43143.382,0.012,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=266","'at'","vllm/v1/engine/detokenizer.py:230","",[]],[105,0,201,202,43143.426,0.011,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=267","'st'","vllm/v1/engine/detokenizer.py:230","",[]],[106,0,203,204,43143.453,0.009,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=268","'en'","vllm/v1/engine/detokenizer.py:230","",[]],[107,0,205,206,43143.486,0.011,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=269","'or'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[108,0,209,210,43143.547,0.009,"MainThread","RequestState#3.__init__","request_id='2', parent_req=None, request_index=0, lora_name=None, output_kind=RequestOutputKind.FINAL_ONLY, ...","None","vllm/v1/engine/output_processor.py:82","",[]]]]]],[109,0,213,220,43143.598,0.21,"MainThread","SyncMPClient#1.add_request","request=<EngineCoreRequest>","None","vllm/v1/engine/core_client.py:702","",[[110,0,214,219,43143.619,0.179,"MainThread","SyncMPClient#1._send_input","request_type=EngineCoreRequestType.ADD, request=<EngineCoreRequest>","None","vllm/v1/engine/core_client.py:675","",[[111,0,215,216,43143.633,0.006,"MainThread","SyncMPClient#1(MPClient).ensure_alive","","None","vllm/v1/engine/core_client.py:526","",[]],[112,0,217,218,43143.651,0.005,"MainThread","SyncMPClient#1(MPClient).free_pending_messages","","None","vllm/v1/engine/core_client.py:534","",[]]]]]]]]]]]],[113,0,224,747,43144.15,6169.426,"MainThread","LLM#1._run_engine","use_tqdm=False","[<RequestOutput>, <RequestOutput>, <RequestOutput>]","vllm/entrypoints/llm.py:1528","",[[114,0,225,228,43144.451,0.32,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[115,0,226,227,43144.735,0.026,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[116,0,229,248,43145.039,5258.393,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[117,0,230,231,43145.308,5255.334,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[118,0,232,245,48401.057,2.019,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[119,0,233,234,48401.366,0.016,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[120,0,235,240,48401.728,0.419,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[252], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[121,0,236,239,48402.017,0.119,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=252","''","vllm/v1/engine/detokenizer.py:217","",[[122,0,237,238,48402.049,0.077,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=252","None","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[123,0,241,242,48402.456,0.025,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[124,0,243,244,48402.774,0.018,"MainThread","RequestState#1.make_request_output","new_token_ids=[252], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[125,0,246,247,48403.393,0.029,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[126,0,249,252,48403.473,0.039,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[127,0,250,251,48403.494,0.01,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[128,0,253,284,48403.531,23.739,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[129,0,254,255,48403.547,23.171,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[130,0,256,281,48426.792,0.432,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[131,0,257,258,48426.833,0.009,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[132,0,259,264,48426.877,0.093,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[218], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[133,0,260,263,48426.915,0.048,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:217","",[[134,0,261,262,48426.933,0.019,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[135,0,265,266,48426.992,0.007,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[136,0,267,268,48427.026,0.009,"MainThread","RequestState#2.make_request_output","new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]],[137,0,269,270,48427.062,0.006,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[138,0,271,276,48427.092,0.06,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[220], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[139,0,272,275,48427.111,0.035,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=220","' '","vllm/v1/engine/detokenizer.py:217","",[[140,0,273,274,48427.126,0.014,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=220","' '","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[141,0,277,278,48427.171,0.005,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[142,0,279,280,48427.199,0.007,"MainThread","RequestState#3.make_request_output","new_token_ids=[220], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[143,0,282,283,48427.258,0.007,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[144,0,285,288,48427.289,0.027,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[145,0,286,287,48427.302,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[146,0,289,308,48427.345,335.766,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[147,0,290,291,48427.359,335.367,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[148,0,292,305,48762.799,0.265,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[149,0,293,294,48762.839,0.009,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[150,0,295,300,48762.88,0.106,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[271], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[151,0,296,299,48762.902,0.076,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=271","'��������������������\\n\\n'","vllm/v1/engine/detokenizer.py:217","",[[152,0,297,298,48762.918,0.046,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=271","'��������������������\\n\\n'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[153,0,301,302,48763.007,0.006,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[154,0,303,304,48763.04,0.008,"MainThread","RequestState#1.make_request_output","new_token_ids=[271], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[155,0,306,307,48763.098,0.007,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[156,0,309,312,48763.129,0.026,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[157,0,310,311,48763.142,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[158,0,313,344,48763.17,67.072,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[159,0,314,315,48763.184,66.526,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[160,0,316,341,48829.783,0.413,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[161,0,317,318,48829.823,0.009,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[162,0,319,324,48829.863,0.072,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[219], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[163,0,320,323,48829.886,0.043,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:217","",[[164,0,321,322,48829.902,0.018,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[165,0,325,326,48829.954,0.006,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[166,0,327,328,48829.986,0.008,"MainThread","RequestState#2.make_request_output","new_token_ids=[219], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]],[167,0,329,330,48830.019,0.007,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[168,0,331,336,48830.049,0.059,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[16], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[169,0,332,335,48830.069,0.034,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=16","'1'","vllm/v1/engine/detokenizer.py:217","",[[170,0,333,334,48830.083,0.012,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=16","'1'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[171,0,337,338,48830.142,0.006,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[172,0,339,340,48830.172,0.007,"MainThread","RequestState#3.make_request_output","new_token_ids=[16], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[173,0,342,343,48830.23,0.006,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[174,0,345,348,48830.26,0.027,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[175,0,346,347,48830.274,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[176,0,349,368,48830.302,26.742,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[177,0,350,351,48830.327,26.372,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[178,0,352,365,48856.762,0.238,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[179,0,353,354,48856.798,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[180,0,355,360,48856.836,0.089,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[27473], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[181,0,356,359,48856.858,0.061,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=27473","'Translate'","vllm/v1/engine/detokenizer.py:217","",[[182,0,357,358,48856.874,0.036,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=27473","'Translate'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[183,0,361,362,48856.944,0.006,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[184,0,363,364,48856.976,0.007,"MainThread","RequestState#1.make_request_output","new_token_ids=[27473], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[185,0,366,367,48857.032,0.007,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[186,0,369,372,48857.061,0.026,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[187,0,370,371,48857.075,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[188,0,373,404,48857.103,72.38,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[189,0,374,375,48857.116,71.832,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[190,0,376,401,48929.016,0.405,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[191,0,377,378,48929.053,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[192,0,379,384,48929.091,0.069,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[218], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[193,0,380,383,48929.112,0.042,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:217","",[[194,0,381,382,48929.128,0.017,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[195,0,385,386,48929.178,0.006,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[196,0,387,388,48929.21,0.008,"MainThread","RequestState#2.make_request_output","new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]],[197,0,389,390,48929.243,0.006,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[198,0,391,396,48929.273,0.059,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[15], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[199,0,392,395,48929.292,0.034,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:217","",[[200,0,393,394,48929.307,0.012,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[201,0,397,398,48929.349,0.005,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[202,0,399,400,48929.378,0.007,"MainThread","RequestState#3.make_request_output","new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[203,0,402,403,48929.468,0.009,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[204,0,405,408,48929.502,0.025,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[205,0,406,407,48929.515,0.006,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[206,0,409,428,48929.542,0.524,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[207,0,410,411,48929.555,0.186,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[208,0,412,425,48929.82,0.204,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[209,0,413,414,48929.853,0.007,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[210,0,415,420,48929.887,0.065,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[419], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[211,0,416,419,48929.907,0.039,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=419","' this'","vllm/v1/engine/detokenizer.py:217","",[[212,0,417,418,48929.923,0.016,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=419","' this'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[213,0,421,422,48929.97,0.006,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[214,0,423,424,48930.0,0.008,"MainThread","RequestState#1.make_request_output","new_token_ids=[419], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[215,0,426,427,48930.054,0.006,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[216,0,429,432,48930.082,0.025,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[217,0,430,431,48930.095,0.006,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[218,0,433,464,48930.121,73.125,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[219,0,434,435,48930.134,72.598,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[220,0,436,461,49002.802,0.4,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[221,0,437,438,49002.839,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[222,0,439,444,49002.878,0.085,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[219], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[223,0,440,443,49002.899,0.057,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:217","",[[224,0,441,442,49002.929,0.018,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[225,0,445,446,49002.982,0.006,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[226,0,447,448,49003.015,0.008,"MainThread","RequestState#2.make_request_output","new_token_ids=[219], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]],[227,0,449,450,49003.048,0.007,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[228,0,451,456,49003.078,0.057,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[15], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[229,0,452,455,49003.096,0.033,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:217","",[[230,0,453,454,49003.111,0.011,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[231,0,457,458,49003.151,0.006,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[232,0,459,460,49003.179,0.007,"MainThread","RequestState#3.make_request_output","new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[233,0,462,463,49003.234,0.007,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[234,0,465,468,49003.265,0.026,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[235,0,466,467,49003.278,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[236,0,469,488,49003.305,38.788,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[237,0,470,471,49003.318,38.365,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[238,0,472,485,49041.742,0.306,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[239,0,473,474,49041.867,0.009,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[240,0,475,480,49041.906,0.069,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[311], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[241,0,476,479,49041.927,0.041,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=311","' to'","vllm/v1/engine/detokenizer.py:217","",[[242,0,477,478,49041.944,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=311","' to'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[243,0,481,482,49041.994,0.006,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[244,0,483,484,49042.026,0.007,"MainThread","RequestState#1.make_request_output","new_token_ids=[311], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[245,0,486,487,49042.082,0.006,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[246,0,489,492,49042.111,0.026,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[247,0,490,491,49042.125,0.006,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[248,0,493,524,49042.153,33.673,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[249,0,494,495,49042.167,33.122,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[250,0,496,521,49075.353,0.43,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[251,0,497,498,49075.388,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[252,0,499,504,49075.445,0.086,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[218], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[253,0,500,503,49075.48,0.045,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:217","",[[254,0,501,502,49075.498,0.017,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[255,0,505,506,49075.55,0.007,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[256,0,507,508,49075.591,0.009,"MainThread","RequestState#2.make_request_output","new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]],[257,0,509,510,49075.628,0.006,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[258,0,511,516,49075.658,0.058,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[15], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[259,0,512,515,49075.676,0.034,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:217","",[[260,0,513,514,49075.691,0.012,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[261,0,517,518,49075.732,0.005,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[262,0,519,520,49075.76,0.007,"MainThread","RequestState#3.make_request_output","new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[263,0,522,523,49075.815,0.006,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[264,0,525,528,49075.844,0.026,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[265,0,526,527,49075.858,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[266,0,529,548,49075.885,39.189,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[267,0,530,531,49075.898,38.818,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[268,0,532,545,49114.796,0.232,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[269,0,533,534,49114.836,0.015,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[270,0,535,540,49114.883,0.071,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[6364], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[271,0,536,539,49114.905,0.043,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=6364","' English'","vllm/v1/engine/detokenizer.py:217","",[[272,0,537,538,49114.922,0.018,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=6364","' English'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[273,0,541,542,49114.973,0.006,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[274,0,543,544,49115.005,0.008,"MainThread","RequestState#1.make_request_output","new_token_ids=[6364], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[275,0,546,547,49115.061,0.006,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[276,0,549,552,49115.091,0.026,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[277,0,550,551,49115.104,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[278,0,553,584,49115.131,26.298,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[279,0,554,555,49115.145,25.793,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[280,0,556,581,49141.0,0.368,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[281,0,557,558,49141.034,0.007,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[282,0,559,564,49141.069,0.066,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[219], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[283,0,560,563,49141.089,0.04,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:217","",[[284,0,561,562,49141.105,0.016,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[285,0,565,566,49141.152,0.006,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[286,0,567,568,49141.183,0.007,"MainThread","RequestState#2.make_request_output","new_token_ids=[219], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]],[287,0,569,570,49141.215,0.006,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[288,0,571,576,49141.244,0.057,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[15], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[289,0,572,575,49141.263,0.033,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:217","",[[290,0,573,574,49141.277,0.011,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[291,0,577,578,49141.318,0.006,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[292,0,579,580,49141.346,0.007,"MainThread","RequestState#3.make_request_output","new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[293,0,582,583,49141.415,0.008,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[294,0,585,588,49141.447,0.042,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[295,0,586,587,49141.474,0.009,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[296,0,589,608,49141.517,84.498,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[297,0,590,591,49141.532,84.148,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[298,0,592,605,49225.744,0.226,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[299,0,593,594,49225.779,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[300,0,595,600,49225.817,0.078,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[271], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[301,0,596,599,49225.846,0.042,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=271","'\\n\\n'","vllm/v1/engine/detokenizer.py:217","",[[302,0,597,598,49225.863,0.017,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=271","'\\n\\n'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[303,0,601,602,49225.913,0.006,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[304,0,603,604,49225.945,0.008,"MainThread","RequestState#1.make_request_output","new_token_ids=[271], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[305,0,606,607,49226.003,0.007,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[306,0,609,612,49226.032,0.026,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[307,0,610,611,49226.046,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[308,0,613,644,49226.073,23.062,"MainThread","LLMEngine#1.step","","[]","vllm/v1/engine/llm_engine.py:240","",[[309,0,614,615,49226.086,22.571,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[310,0,616,641,49248.718,0.372,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[311,0,617,618,49248.752,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[312,0,619,624,49248.788,0.067,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[218], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[313,0,620,623,49248.809,0.04,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:217","",[[314,0,621,622,49248.825,0.016,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=218","'\\x1e'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[315,0,625,626,49248.872,0.006,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[316,0,627,628,49248.903,0.007,"MainThread","RequestState#2.make_request_output","new_token_ids=[218], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]],[317,0,629,630,49248.935,0.006,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[318,0,631,636,49248.964,0.058,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[15], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[319,0,632,635,49248.983,0.034,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:217","",[[320,0,633,634,49248.998,0.012,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[321,0,637,638,49249.039,0.006,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[322,0,639,640,49249.068,0.007,"MainThread","RequestState#3.make_request_output","new_token_ids=[15], pooling_output=None, finish_reason=None, stop_reason=None, kv_transfer_params=None","None","vllm/v1/engine/output_processor.py:180","",[]]]],[323,0,642,643,49249.123,0.006,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[324,0,645,648,49249.152,0.025,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[325,0,646,647,49249.165,0.006,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[326,0,649,680,49249.191,55.233,"MainThread","LLMEngine#1.step","","[<RequestOutput>]","vllm/v1/engine/llm_engine.py:240","",[[327,0,650,651,49249.204,52.492,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[328,0,652,677,49301.759,2.577,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[<RequestOutput>], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[329,0,653,654,49301.795,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[330,0,655,660,49301.832,0.075,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).update","new_token_ids=[785], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[331,0,656,659,49301.853,0.047,"MainThread","FastIncrementalDetokenizer#1.decode_next","next_token_id=785","'The'","vllm/v1/engine/detokenizer.py:217","",[[332,0,657,658,49301.868,0.023,"MainThread","FastIncrementalDetokenizer#1._protected_step","next_token_id=785","'The'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[333,0,661,662,49301.926,0.006,"MainThread","LogprobsProcessor#1.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[334,0,663,672,49301.969,1.749,"MainThread","RequestState#1.make_request_output","new_token_ids=[785], pooling_output=None, finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None, kv_transfer_params=None","<RequestOutput>","vllm/v1/engine/output_processor.py:180","",[[335,0,664,669,49302.318,0.717,"MainThread","RequestState#1._new_completion_output","token_ids=[785], finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None","CompletionOutput(index=0, text='��������������������\\n\\nTranslate this ...', token_ids=[252, 271, 27473, 419, 311, 6364, 271, 785]...)","vllm/v1/engine/output_processor.py:251","",[[336,0,665,666,49302.656,0.022,"MainThread","FastIncrementalDetokenizer#1(BaseIncrementalDetokenizer).get_next_output_text","finished=True, delta=False","'��������������������\\n\\nTranslate this ...'","vllm/v1/engine/detokenizer.py:148","",[]],[337,0,667,668,49302.957,0.015,"MainThread","FastIncrementalDetokenizer#1(IncrementalDetokenizer).output_token_ids","","[252, 271, 27473, 419, 311, 6364, 271, 785]","vllm/v1/engine/detokenizer.py:34","",[]]]],[338,0,670,671,49303.387,0.307,"MainThread","RequestState#1._new_request_output","request_id='0', outputs=[CompletionOutput(index=0, text='��������������������\\n\\nTra...], finished=True, kv_transfer_params=None","<RequestOutput>","vllm/v1/engine/output_processor.py:216","",[]]]],[339,0,673,674,49304.002,0.015,"MainThread","EngineCoreOutput#1.finished","","True","vllm/v1/engine/__init__.py:121","",[]],[340,0,675,676,49304.299,0.015,"MainThread","OutputProcessor#1._update_stats_from_finished","req_state=<RequestState>, finish_reason=<FinishReason.LENGTH: 1>, iteration_stats=None","None","vllm/v1/engine/output_processor.py:541","",[]]]],[341,0,678,679,49304.392,0.024,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[342,0,681,684,49304.467,0.033,"MainThread","LLMEngine#1.has_unfinished_requests","","True","vllm/v1/engine/llm_engine.py:170","",[[343,0,682,683,49304.485,0.008,"MainThread","OutputProcessor#1.has_unfinished_requests","","True","vllm/v1/engine/output_processor.py:304","",[]]]],[344,0,685,740,49304.516,8.579,"MainThread","LLMEngine#1.step","","[<RequestOutput>, <RequestOutput>]","vllm/v1/engine/llm_engine.py:240","",[[345,0,686,687,49304.531,7.466,"MainThread","SyncMPClient#1.get_output","","<EngineCoreOutputs>","vllm/v1/engine/core_client.py:664","",[]],[346,0,688,737,49312.063,0.978,"MainThread","OutputProcessor#1.process_outputs","engine_core_outputs=[<EngineCoreOutput>, <EngineCoreOutput>], engine_core_timestamp=1.11e+06, iteration_stats=None","OutputProcessorOutput(request_outputs=[<RequestOutput>, <Reque...], reqs_to_abort=[])","vllm/v1/engine/output_processor.py:365","",[[347,0,689,690,49312.098,0.008,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[348,0,691,696,49312.136,0.069,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).update","new_token_ids=[219], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[349,0,692,695,49312.157,0.041,"MainThread","FastIncrementalDetokenizer#2.decode_next","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:217","",[[350,0,693,694,49312.173,0.016,"MainThread","FastIncrementalDetokenizer#2._protected_step","next_token_id=219","'\\x1f'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[351,0,697,698,49312.224,0.006,"MainThread","LogprobsProcessor#2.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[352,0,699,708,49312.259,0.252,"MainThread","RequestState#2.make_request_output","new_token_ids=[219], pooling_output=None, finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None, kv_transfer_params=None","<RequestOutput>","vllm/v1/engine/output_processor.py:180","",[[353,0,700,705,49312.287,0.089,"MainThread","RequestState#2._new_completion_output","token_ids=[219], finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None","CompletionOutput(index=0, text='\\x1e\\x1f\\x1e\\x1f\\x1e\\x1f\\x1e\\x1f', token_ids=[218, 219, 218, 219, 218, 219, 218, 219]...)","vllm/v1/engine/output_processor.py:251","",[[354,0,701,702,49312.308,0.009,"MainThread","FastIncrementalDetokenizer#2(BaseIncrementalDetokenizer).get_next_output_text","finished=True, delta=False","'\\x1e\\x1f\\x1e\\x1f\\x1e\\x1f\\x1e\\x1f'","vllm/v1/engine/detokenizer.py:148","",[]],[355,0,703,704,49312.333,0.006,"MainThread","FastIncrementalDetokenizer#2(IncrementalDetokenizer).output_token_ids","","[218, 219, 218, 219, 218, 219, 218, 219]","vllm/v1/engine/detokenizer.py:34","",[]]]],[356,0,706,707,49312.469,0.032,"MainThread","RequestState#2._new_request_output","request_id='1', outputs=[CompletionOutput(index=0, text='\\x1e\\x1f\\x1e\\x1f\\x1e\\x1f\\x1...], finished=True, kv_transfer_params=None","<RequestOutput>","vllm/v1/engine/output_processor.py:216","",[]]]],[357,0,709,710,49312.535,0.007,"MainThread","EngineCoreOutput#2.finished","","True","vllm/v1/engine/__init__.py:121","",[]],[358,0,711,712,49312.565,0.007,"MainThread","OutputProcessor#1._update_stats_from_finished","req_state=<RequestState>, finish_reason=<FinishReason.LENGTH: 1>, iteration_stats=None","None","vllm/v1/engine/output_processor.py:541","",[]],[359,0,713,714,49312.613,0.007,"MainThread","OutputProcessor#1._update_stats_from_output","req_state=<RequestState>, engine_core_output=<EngineCoreOutput>, engine_core_timestamp=1.11e+06, iteration_stats=None","None","vllm/v1/engine/output_processor.py:524","",[]],[360,0,715,720,49312.647,0.062,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).update","new_token_ids=[15], stop_terminated=False","None","vllm/v1/engine/detokenizer.py:91","",[[361,0,716,719,49312.667,0.036,"MainThread","FastIncrementalDetokenizer#3.decode_next","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:217","",[[362,0,717,718,49312.682,0.013,"MainThread","FastIncrementalDetokenizer#3._protected_step","next_token_id=15","'0'","vllm/v1/engine/detokenizer.py:230","",[]]]]]],[363,0,721,722,49312.727,0.006,"MainThread","LogprobsProcessor#3.update_from_output","output=<EngineCoreOutput>","None","vllm/v1/engine/logprobs.py:197","",[]],[364,0,723,732,49312.762,0.209,"MainThread","RequestState#3.make_request_output","new_token_ids=[15], pooling_output=None, finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None, kv_transfer_params=None","<RequestOutput>","vllm/v1/engine/output_processor.py:180","",[[365,0,724,729,49312.788,0.078,"MainThread","RequestState#3._new_completion_output","token_ids=[15], finish_reason=<FinishReason.LENGTH: 1>, stop_reason=None","CompletionOutput(index=0, text=' 1000000', token_ids=[220, 16, 15, 15, 15, 15, 15, 15]...)","vllm/v1/engine/output_processor.py:251","",[[366,0,725,726,49312.807,0.007,"MainThread","FastIncrementalDetokenizer#3(BaseIncrementalDetokenizer).get_next_output_text","finished=True, delta=False","' 1000000'","vllm/v1/engine/detokenizer.py:148","",[]],[367,0,727,728,49312.828,0.005,"MainThread","FastIncrementalDetokenizer#3(IncrementalDetokenizer).output_token_ids","","[220, 16, 15, 15, 15, 15, 15, 15]","vllm/v1/engine/detokenizer.py:34","",[]]]],[368,0,730,731,49312.936,0.026,"MainThread","RequestState#3._new_request_output","request_id='2', outputs=[CompletionOutput(index=0, text=' 1000000', token_ids=<list>...], finished=True, kv_transfer_params=None","<RequestOutput>","vllm/v1/engine/output_processor.py:216","",[]]]],[369,0,733,734,49312.992,0.006,"MainThread","EngineCoreOutput#3.finished","","True","vllm/v1/engine/__init__.py:121","",[]],[370,0,735,736,49313.019,0.007,"MainThread","OutputProcessor#1._update_stats_from_finished","req_state=<RequestState>, finish_reason=<FinishReason.LENGTH: 1>, iteration_stats=None","None","vllm/v1/engine/output_processor.py:541","",[]]]],[371,0,738,739,49313.083,0.007,"MainThread","SyncMPClient#1.abort_requests","request_ids=[]","None","vllm/v1/engine/core_client.py:707","",[]]]],[372,0,741,746,49313.125,0.42,"MainThread","LLMEngine#1.has_unfinished_requests","","False","vllm/v1/engine/llm_engine.py:170","",[[373,0,742,743,49313.155,0.007,"MainThread","OutputProcessor#1.has_unfinished_requests","","False","vllm/v1/engine/output_processor.py:304","",[]],[374,0,744,745,49313.518,0.017,"MainThread","SyncMPClient#1(MPClient).dp_engines_running","","False","vllm/v1/engine/core_client.py:538","",[]]]]]],[375,0,748,749,49313.907,0.015,"MainThread","LLMEngine.validate_outputs","outputs=[<RequestOutput>, <RequestOutput>, <RequestOutput>], output_type=<type>","[<RequestOutput>, <RequestOutput>, <RequestOutput>]","vllm/v1/engine/llm_engine.py:183","",[]]]]]}],"milestones":[{"node_id":1,"seq":1,"ts_ms":43116.65,"title":"LLM.generate 推理入口","label":"LLM#1.generate"}],"kv_events":[],"stats":{"total_calls":375,"total_leaves":227,"total_nodes":375,"max_seq":750,"phase_count":1,"truncated":""}}</script>
+<script>
+(() => {
+  const PAYLOAD = JSON.parse(document.getElementById("trace-payload").textContent);
+  const { meta, phases, milestones, kv_events, stats } = PAYLOAD;
+
+  const nodeById = new Map();
+  const parentById = new Map();
+  const phaseOfNode = new Map();
+  const seqIndex = [];
+
+  function indexTree(nodes, parentId, phaseIdx) {
+    for (const n of nodes) {
+      const id = n[0];
+      nodeById.set(id, n);
+      parentById.set(id, parentId);
+      phaseOfNode.set(id, phaseIdx);
+      if (n[2] > 0) seqIndex.push({ seq: n[2], id });
+      if (n[12] && n[12].length) indexTree(n[12], id, phaseIdx);
+    }
+  }
+  phases.forEach((p, idx) => indexTree(p.roots, 0, idx));
+  seqIndex.sort((a, b) => a.seq - b.seq);
+
+  let hideModule = true;
+  let hideUtils = true;
+  let minDur = 0;
+  let currentMaxDepth = 2;
+  let activeSideTab = kv_events.length > 0 ? "kv" : "ms";
+  let kvTagFilter = "ALL";
+  let searchHits = [];
+  let searchCursor = -1;
+  let searchQuery = "";
+  let ipcOnline = false;
+
+  const statSummary = document.getElementById("statSummary");
+  const phasesContainer = document.getElementById("phasesContainer");
+  const sideList = document.getElementById("sideList");
+  const kvFilterBar = document.getElementById("kvFilterBar");
+  const repoRootInput = document.getElementById("repoRootInput");
+  const ipcUrlInput = document.getElementById("ipcUrlInput");
+  const selIdeScheme = document.getElementById("selIdeScheme");
+  const sshHostInput = document.getElementById("sshHostInput");
+  const ipcDot = document.getElementById("ipcDot");
+  const toastEl = document.getElementById("toast");
+
+  // 恢复持久化的跳转设置
+  try {
+    const savedHost = localStorage.getItem("vllm_trace_ssh_host");
+    if (savedHost) sshHostInput.value = savedHost;
+    const savedScheme = localStorage.getItem("vllm_trace_ide_scheme");
+    if (savedScheme) selIdeScheme.value = savedScheme;
+  } catch (_) {}
+
+  sshHostInput.addEventListener("input", () => {
+    try { localStorage.setItem("vllm_trace_ssh_host", sshHostInput.value.trim()); } catch (_) {}
+  });
+  selIdeScheme.addEventListener("change", () => {
+    try { localStorage.setItem("vllm_trace_ide_scheme", selIdeScheme.value); } catch (_) {}
+    sshHostInput.style.display = selIdeScheme.value === "copy" || selIdeScheme.value === "cursor-local" ? "none" : "";
+  });
+
+  // 自动探测是否由 --serve 打开，或本机 18765 端口 IPC 服务是否在线
+  function getIpcBase() {
+    if (location.protocol.startsWith("http") && location.port) {
+      // 如果当前页面本身就跑在 --serve 下，优先尝试同源 /_ping
+      return location.origin;
+    }
+    return ipcUrlInput.value.replace(/\/+$/, "");
+  }
+
+  async function checkIpcServer() {
+    const candidates = [];
+    if (location.protocol.startsWith("http")) candidates.push(location.origin);
+    candidates.push(ipcUrlInput.value.replace(/\/+$/, ""));
+    for (const base of candidates) {
+      try {
+        const ctl = new AbortController();
+        setTimeout(() => ctl.abort(), 600);
+        const r = await fetch(`${base}/_ping`, { signal: ctl.signal });
+        if (r.ok) {
+          ipcUrlInput.value = base;
+          ipcOnline = true;
+          ipcDot.classList.add("online");
+          ipcDot.title = `Cursor IPC 桥接在线 (${base})：点击源码链接将直接在当前远程 Cursor 窗口打开对应行`;
+          return;
+        }
+      } catch (_) {}
+    }
+    ipcOnline = false;
+    ipcDot.classList.remove("online");
+    ipcDot.title = "未检测到 --serve 进程：将使用 SSH 远程 URI 协议 (cursor://vscode-remote/ssh-remote+...) 唤醒 Cursor";
+  }
+  checkIpcServer();
+
+  // 兼容 HTTP / iframe / 非安全上下文的可靠剪贴板拷贝
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(
+        () => showToast(`已复制: ${text}`),
+        () => fallbackCopy(text)
+      );
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast(`已复制: ${text}`);
+    } catch (_) {
+      showToast(`复制受限，请直接选中文字 Ctrl+C: ${text}`);
+    }
+    document.body.removeChild(ta);
+  }
+
+  statSummary.textContent = `${stats.total_calls.toLocaleString()} 调用 | ${phases.length} 阶段`;
+  document.getElementById("kvCount").textContent = kv_events.length;
+  document.getElementById("msCount").textContent = milestones.length;
+
+  const metaGrid = document.getElementById("metaGrid");
+  for (const [k, v] of Object.entries(meta)) {
+    const div = document.createElement("div");
+    div.innerHTML = `<span class="meta-k">${esc(k)}:</span> <span class="meta-v">${esc(v)}</span>`;
+    metaGrid.appendChild(div);
+  }
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.style.display = "block";
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { toastEl.style.display = "none"; }, 2000);
+  }
+
+  function esc(s) {
+    if (!s) return "";
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  const NOISE_PREFIX_RE = /^vllm\.(utils|logger|plugins|envs)\b/;
+  function isNodeVisible(n) {
+    const kind = n[1];
+    const dur = n[5];
+    const label = n[7];
+    if (hideModule && kind === 0 && label.endsWith("::<module>")) return false;
+    if (hideUtils && kind === 0 && NOISE_PREFIX_RE.test(label)) return false;
+    if (minDur > 0 && kind === 0) {
+      if (dur >= 0 && dur < minDur && !hasSlowDescendant(n, minDur)) return false;
+    }
+    return true;
+  }
+
+  function hasSlowDescendant(n, threshold) {
+    const ch = n[12];
+    for (let i = 0; i < ch.length; i++) {
+      if (ch[i][5] >= threshold || hasSlowDescendant(ch[i], threshold)) return true;
+    }
+    return false;
+  }
+
+  function getVisibleChildren(n) {
+    const raw = n[12];
+    if (!raw || !raw.length) return [];
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw[i];
+      if (hideModule && c[1] === 0 && c[7].endsWith("::<module>")) {
+        const lifted = getVisibleChildren(c);
+        for (const lc of lifted) out.push(lc);
+        continue;
+      }
+      if (isNodeVisible(c)) out.push(c);
+    }
+    return out;
+  }
+
+  function formatLabelHtml(label) {
+    if (label.includes("::")) {
+      const idx = label.indexOf("::");
+      return `<span class="n-cls">${esc(label.slice(0, idx))}</span>::<span class="n-fn">${esc(label.slice(idx + 2))}</span>`;
+    }
+    const dot = label.lastIndexOf(".");
+    if (dot === -1) return `<span class="n-fn">${esc(label)}</span>`;
+    let owner = label.slice(0, dot);
+    const fn = label.slice(dot + 1);
+    let ownerHtml = esc(owner).replace(/\[([^\]]+)\]/g, `<span class="n-mod">[$1]</span>`);
+    return `<span class="n-cls">${ownerHtml}</span>.<span class="n-fn">${esc(fn)}</span>`;
+  }
+
+  function durBadgeHtml(dur) {
+    if (dur < 0) return "";
+    let cls = "dur-fast";
+    if (dur >= 100) cls = "dur-hot";
+    else if (dur >= 10) cls = "dur-slow";
+    else if (dur >= 1) cls = "dur-mid";
+    const txt = dur >= 100 ? `${dur.toFixed(1)}ms` : `${dur.toFixed(3)}ms`;
+    return `<span class="dur-badge ${cls}">${txt}</span>`;
+  }
+
+  function buildStaticUri(loc, mode) {
+    const root = repoRootInput.value.replace(/\/+$/, "");
+    const fullWithLine = `${root}/${loc}:1`;
+    if (mode === "cursor-local") {
+      return root.startsWith("/") ? `cursor://file${fullWithLine}` : `cursor://file/${fullWithLine}`;
+    }
+    const ide = mode === "vscode-ssh" ? "vscode" : "cursor";
+    const host = sshHostInput.value.trim();
+    if (!host) return "";
+    return `${ide}://vscode-remote/ssh-remote+${encodeURIComponent(host)}${fullWithLine.startsWith("/") ? "" : "/"}${fullWithLine}`;
+  }
+
+  async function handleOpenSource(e, loc) {
+    e.preventDefault();
+    e.stopPropagation();
+    const mode = selIdeScheme.value;
+    if (mode === "copy") {
+      copyText(loc);
+      return;
+    }
+
+    // 优先使用本地 IPC 桥接服务直接在当前已打开的远程 Cursor 窗口打开文件+行号
+    if (mode === "auto") {
+      const base = ipcUrlInput.value.replace(/\/+$/, "");
+      try {
+        const r = await fetch(`${base}/_open?loc=${encodeURIComponent(loc)}`);
+        if (r.ok) {
+          const data = await r.json();
+          if (data.ok) {
+            ipcOnline = true;
+            ipcDot.classList.add("online");
+            showToast(`已在 Cursor 打开: ${loc}`);
+            return;
+          }
+        }
+      } catch (_) {
+        ipcOnline = false;
+        ipcDot.classList.remove("online");
+      }
+    }
+
+    // 回退到 SSH 远程 URI 协议 (外部浏览器可前台唤醒已连接的远程 Cursor 窗口)
+    const effectiveMode = mode === "auto" ? "cursor-ssh" : mode;
+    if (effectiveMode === "cursor-ssh" || effectiveMode === "vscode-ssh") {
+      if (!sshHostInput.value.trim()) {
+        sshHostInput.focus();
+        copyText(loc);
+        showToast(`请先在顶栏填写 SSH 主机名 (或运行 --serve 免配置直跳)；已为你复制 ${loc}`);
+        return;
+      }
+    }
+    const uri = buildStaticUri(loc, effectiveMode);
+    if (uri) {
+      window.location.href = uri;
+    }
+  }
+
+  const domLiById = new Map();
+
+  function createNodeLi(n, relDepth, expandLimit) {
+    const id = n[0];
+    const kind = n[1];
+    const seq = n[2];
+    const dur = n[5];
+    const label = n[7];
+    const args = n[8];
+    const ret = n[9];
+    const loc = n[10];
+    const skipNote = n[11];
+
+    const li = document.createElement("li");
+    li.className = "tree-li";
+    li.dataset.nid = id;
+
+    if (kind !== 0) {
+      const div = document.createElement("div");
+      const cls = kind === 1 ? "special-collapsed" : (kind === 2 ? "special-ccall" : "special-warn");
+      div.className = `node-row ${cls}`;
+      div.innerHTML = `<span class="twisty leaf">·</span><span class="seq-tag">#${String(seq).padStart(6, "0")}</span><span>${esc(label)}</span>`;
+      li.appendChild(div);
+      domLiById.set(id, li);
+      return li;
+    }
+
+    const visChildren = getVisibleChildren(n);
+    const hasKids = visChildren.length > 0;
+    const shouldOpen = hasKids && relDepth < expandLimit && (expandLimit >= 99 || visChildren.length <= 80);
+
+    const row = document.createElement("div");
+    row.className = "node-row";
+    if (searchQuery && matchesQuery(n, searchQuery)) {
+      row.classList.add("search-hit");
+    }
+
+    const twisty = document.createElement("span");
+    twisty.className = hasKids ? "twisty" : "twisty leaf";
+    twisty.textContent = hasKids ? (shouldOpen ? "▾" : "▸") : "·";
+    row.appendChild(twisty);
+
+    const seqSpan = document.createElement("span");
+    seqSpan.className = "seq-tag";
+    seqSpan.textContent = `#${String(seq).padStart(6, "0")}`;
+    row.appendChild(seqSpan);
+
+    if (dur >= 0) {
+      row.insertAdjacentHTML("beforeend", durBadgeHtml(dur));
+    }
+
+    if (hasKids) {
+      const cntBadge = document.createElement("span");
+      cntBadge.className = "n-cnt";
+      cntBadge.textContent = `${visChildren.length}`;
+      cntBadge.title = `包含 ${visChildren.length} 个直接子调用 (点击展开/折叠)`;
+      cntBadge.onclick = (e) => { e.stopPropagation(); toggleNode(id, li, n, relDepth); };
+      row.appendChild(cntBadge);
+    }
+
+    const sigSpan = document.createElement("span");
+    let sigHtml = `${formatLabelHtml(label)}(<span class="n-args">${esc(args)}</span>)`;
+    if (ret !== "") {
+      sigHtml += `<span class="n-arrow">=&gt;</span><span class="n-ret">${esc(ret)}</span>`;
+    }
+    if (skipNote) {
+      sigHtml += ` <span class="n-cnt">${esc(skipNote)}</span>`;
+    }
+    sigSpan.innerHTML = sigHtml;
+    row.appendChild(sigSpan);
+
+    if (loc) {
+      const locBox = document.createElement("span");
+      locBox.className = "loc-box";
+
+      const a = document.createElement("a");
+      a.className = "n-loc";
+      a.textContent = `@ ${loc}`;
+      a.href = `#${loc}`;
+      a.title = `点击在远程 Cursor 中打开 ${loc}`;
+      a.onclick = (e) => handleOpenSource(e, loc);
+      locBox.appendChild(a);
+
+      const cpBtn = document.createElement("button");
+      cpBtn.className = "copy-btn";
+      cpBtn.textContent = "复制";
+      cpBtn.title = "复制 相对路径:行号 (可在 Cursor 按 Ctrl+P 粘贴回车直达)";
+      cpBtn.onclick = (e) => {
+        e.stopPropagation();
+        copyText(loc);
+      };
+      locBox.appendChild(cpBtn);
+
+      row.appendChild(locBox);
+    }
+
+    if (hasKids) {
+      twisty.onclick = () => toggleNode(id, li, n, relDepth);
+      sigSpan.style.cursor = "pointer";
+      sigSpan.ondblclick = () => toggleNode(id, li, n, relDepth);
+    }
+
+    li.appendChild(row);
+    domLiById.set(id, li);
+
+    if (shouldOpen) {
+      renderChildrenUl(li, visChildren, relDepth + 1, expandLimit);
+      li.dataset.open = "1";
+    } else {
+      li.dataset.open = "0";
+    }
+    return li;
+  }
+
+  function renderChildrenUl(parentLi, visChildren, nextDepth, expandLimit) {
+    let ul = parentLi.querySelector(":scope > ul.tree-ul");
+    if (!ul) {
+      ul = document.createElement("ul");
+      ul.className = "tree-ul";
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < visChildren.length; i++) {
+        frag.appendChild(createNodeLi(visChildren[i], nextDepth, expandLimit));
+      }
+      ul.appendChild(frag);
+      parentLi.appendChild(ul);
+    }
+    ul.style.display = "block";
+  }
+
+  function toggleNode(id, li, n, relDepth, forceOpen) {
+    const isOpen = li.dataset.open === "1";
+    const targetOpen = forceOpen !== undefined ? forceOpen : !isOpen;
+    const twisty = li.querySelector(":scope > .node-row > .twisty");
+    if (targetOpen) {
+      const visChildren = getVisibleChildren(n);
+      if (!visChildren.length) return;
+      renderChildrenUl(li, visChildren, relDepth + 1, 0);
+      li.dataset.open = "1";
+      if (twisty) twisty.textContent = "▾";
+    } else {
+      const ul = li.querySelector(":scope > ul.tree-ul");
+      if (ul) ul.style.display = "none";
+      li.dataset.open = "0";
+      if (twisty) twisty.textContent = "▸";
+    }
+  }
+
+  function renderAllPhases(expandLimit) {
+    domLiById.clear();
+    phasesContainer.innerHTML = "";
+    const frag = document.createDocumentFragment();
+
+    phases.forEach((p, pIdx) => {
+      const card = document.createElement("section");
+      card.className = "phase-card";
+      card.dataset.pidx = pIdx;
+
+      const header = document.createElement("div");
+      header.className = "phase-header";
+      header.innerHTML = `<span>[+${p.ts_ms.toFixed(2)}ms] ${esc(p.title)}</span><span style="font-size:11px;color:var(--text-dim);">点击标题折叠阶段 ▾</span>`;
+      header.onclick = () => card.classList.toggle("collapsed");
+      card.appendChild(header);
+
+      const body = document.createElement("div");
+      body.className = "phase-body";
+      const rootUl = document.createElement("ul");
+      rootUl.className = "tree-ul tree-root";
+
+      for (const r of p.roots) {
+        if (!isNodeVisible(r)) continue;
+        rootUl.appendChild(createNodeLi(r, 0, expandLimit));
+      }
+      body.appendChild(rootUl);
+      card.appendChild(body);
+      frag.appendChild(card);
+    });
+
+    phasesContainer.appendChild(frag);
+  }
+
+  function revealAndFocusNode(targetId) {
+    const n = nodeById.get(targetId);
+    if (!n) return;
+
+    if (hideModule && n[7].endsWith("::<module>")) {
+      hideModule = false;
+      document.getElementById("chkHideModule").checked = false;
+      renderAllPhases(currentMaxDepth);
+    }
+    if (hideUtils && NOISE_PREFIX_RE.test(n[7])) {
+      hideUtils = false;
+      document.getElementById("chkHideUtils").checked = false;
+      renderAllPhases(currentMaxDepth);
+    }
+
+    const chain = [];
+    let cur = targetId;
+    while (cur && cur !== 0) {
+      chain.push(cur);
+      cur = parentById.get(cur) || 0;
+    }
+    chain.reverse();
+
+    const pIdx = phaseOfNode.get(targetId);
+    const card = phasesContainer.querySelector(`.phase-card[data-pidx="${pIdx}"]`);
+    if (card) card.classList.remove("collapsed");
+
+    for (let i = 0; i < chain.length - 1; i++) {
+      const ancId = chain[i];
+      const ancLi = domLiById.get(ancId);
+      const ancNode = nodeById.get(ancId);
+      if (ancLi && ancNode) {
+        toggleNode(ancId, ancLi, ancNode, i, true);
+      }
+    }
+
+    const targetLi = domLiById.get(targetId);
+    if (!targetLi) return;
+    const row = targetLi.querySelector(":scope > .node-row");
+    if (!row) return;
+
+    document.querySelectorAll(".node-row.flash").forEach(el => el.classList.remove("flash"));
+    row.classList.add("flash");
+    row.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+  }
+
+  function findNearestNodeBySeq(targetSeq) {
+    if (!seqIndex.length) return null;
+    let lo = 0, hi = seqIndex.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (seqIndex[mid].seq < targetSeq) lo = mid + 1;
+      else hi = mid;
+    }
+    let best = seqIndex[lo];
+    if (lo > 0 && Math.abs(seqIndex[lo - 1].seq - targetSeq) < Math.abs(best.seq - targetSeq)) {
+      best = seqIndex[lo - 1];
+    }
+    return best.id;
+  }
+
+  function tagColorClass(tag) {
+    if (tag.startsWith("STEP")) return "step";
+    if (tag.includes("ALLOC") || tag.includes("INIT")) return "alloc";
+    if (tag.includes("SLOT")) return "slot";
+    if (tag.includes("FREE") || tag.includes("PREEMPT")) return "free";
+    if (tag.includes("HIT")) return "hit";
+    return "ms";
+  }
+
+  function renderSidebar() {
+    sideList.innerHTML = "";
+    kvFilterBar.innerHTML = "";
+
+    if (activeSideTab === "kv") {
+      const tags = ["ALL", "STEP", "ALLOC", "SLOT", "FREE", "HIT"];
+      kvFilterBar.style.display = "flex";
+      tags.forEach(t => {
+        const b = document.createElement("button");
+        b.className = "tag-btn" + (kvTagFilter === t ? " active" : "");
+        b.textContent = t;
+        b.onclick = () => { kvTagFilter = t; renderSidebar(); };
+        kvFilterBar.appendChild(b);
+      });
+
+      const frag = document.createDocumentFragment();
+      kv_events.forEach(ev => {
+        if (kvTagFilter !== "ALL" && !ev.tag.includes(kvTagFilter)) return;
+        const item = document.createElement("div");
+        item.className = "bm-item";
+        const tsTxt = ev.ts_ms >= 0 ? `+${ev.ts_ms.toFixed(1)}ms ` : "";
+        item.innerHTML = `
+          <div class="bm-head">
+            <span class="bm-tag ${tagColorClass(ev.tag)}">${esc(ev.tag)}</span>
+            <span class="bm-seq">${tsTxt}seq~${String(ev.seq).padStart(6, "0")}</span>
+          </div>
+          <div class="bm-msg">${esc(ev.msg)}</div>
+        `;
+        item.onclick = () => {
+          const nid = findNearestNodeBySeq(ev.seq);
+          if (nid) revealAndFocusNode(nid);
+        };
+        frag.appendChild(item);
+      });
+      if (!kv_events.length) {
+        sideList.innerHTML = `<div style="padding:14px;color:var(--text-muted);">未检测到同目录 kv_events.log，可切换到「核心里程碑」标签页导航。</div>`;
+      } else {
+        sideList.appendChild(frag);
+      }
+    } else {
+      kvFilterBar.style.display = "none";
+      const frag = document.createDocumentFragment();
+      milestones.forEach(ms => {
+        const item = document.createElement("div");
+        item.className = "bm-item";
+        item.innerHTML = `
+          <div class="bm-head">
+            <span class="bm-tag ms">${esc(ms.title)}</span>
+            <span class="bm-seq">+${ms.ts_ms}ms #${String(ms.seq).padStart(6, "0")}</span>
+          </div>
+          <div class="bm-msg">${esc(ms.label)}</div>
+        `;
+        item.onclick = () => revealAndFocusNode(ms.node_id);
+        frag.appendChild(item);
+      });
+      sideList.appendChild(frag);
+    }
+  }
+
+  function matchesQuery(n, q) {
+    if (n[1] !== 0) return false;
+    return (
+      n[7].toLowerCase().includes(q) ||
+      n[8].toLowerCase().includes(q) ||
+      n[10].toLowerCase().includes(q)
+    );
+  }
+
+  function runSearch(q) {
+    searchQuery = q.trim().toLowerCase();
+    searchHits = [];
+    searchCursor = -1;
+    document.querySelectorAll(".node-row.search-hit, .node-row.search-current").forEach(el => {
+      el.classList.remove("search-hit", "search-current");
+    });
+
+    if (!searchQuery) {
+      document.getElementById("searchStat").textContent = "0/0";
+      return;
+    }
+
+    for (const [id, n] of nodeById.entries()) {
+      if (isNodeVisible(n) && matchesQuery(n, searchQuery)) {
+        searchHits.push(id);
+        const li = domLiById.get(id);
+        if (li) {
+          const r = li.querySelector(":scope > .node-row");
+          if (r) r.classList.add("search-hit");
+        }
+      }
+    }
+    if (searchHits.length > 0) {
+      stepSearch(1);
+    } else {
+      document.getElementById("searchStat").textContent = "0/0";
+    }
+  }
+
+  function stepSearch(delta) {
+    if (!searchHits.length) return;
+    searchCursor = (searchCursor + delta + searchHits.length) % searchHits.length;
+    document.getElementById("searchStat").textContent = `${searchCursor + 1}/${searchHits.length}`;
+    const targetId = searchHits[searchCursor];
+    revealAndFocusNode(targetId);
+    document.querySelectorAll(".node-row.search-current").forEach(el => el.classList.remove("search-current"));
+    const li = domLiById.get(targetId);
+    if (li) {
+      const r = li.querySelector(":scope > .node-row");
+      if (r) { r.classList.add("search-hit", "search-current"); }
+    }
+  }
+
+  document.querySelectorAll("button[data-depth]").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll("button[data-depth]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentMaxDepth = parseInt(btn.dataset.depth, 10);
+      renderAllPhases(currentMaxDepth);
+    };
+  });
+
+  document.getElementById("chkHideModule").onchange = (e) => {
+    hideModule = e.target.checked;
+    renderAllPhases(currentMaxDepth);
+  };
+  document.getElementById("chkHideUtils").onchange = (e) => {
+    hideUtils = e.target.checked;
+    renderAllPhases(currentMaxDepth);
+  };
+  document.getElementById("selMinDur").onchange = (e) => {
+    minDur = parseFloat(e.target.value);
+    renderAllPhases(currentMaxDepth);
+  };
+  document.getElementById("chkWrap").onchange = (e) => {
+    document.getElementById("contentArea").classList.toggle("wrap-mode", e.target.checked);
+  };
+  document.getElementById("btnToggleSide").onclick = () => {
+    document.getElementById("sidebar").classList.toggle("hidden");
+  };
+  document.getElementById("btnTheme").onclick = () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+  };
+
+  document.querySelectorAll(".side-tab").forEach(tab => {
+    tab.onclick = () => {
+      document.querySelectorAll(".side-tab").forEach(t => t.classList.remove("active"));
+      tab.classList.add("active");
+      activeSideTab = tab.dataset.tab;
+      renderSidebar();
+    };
+  });
+  if (activeSideTab === "ms") {
+    document.querySelectorAll(".side-tab").forEach(t => t.classList.toggle("active", t.dataset.tab === "ms"));
+  }
+
+  const searchInput = document.getElementById("searchInput");
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const q = searchInput.value.trim().toLowerCase();
+      if (q === searchQuery && searchHits.length > 0) {
+        stepSearch(e.shiftKey ? -1 : 1);
+      } else {
+        runSearch(searchInput.value);
+      }
+    }
+  });
+  document.getElementById("btnNext").onclick = () => {
+    if (searchInput.value.trim().toLowerCase() !== searchQuery) runSearch(searchInput.value);
+    else stepSearch(1);
+  };
+  document.getElementById("btnPrev").onclick = () => stepSearch(-1);
+
+  renderSidebar();
+  renderAllPhases(currentMaxDepth);
+})();
+</script>
+</body>
+</html>

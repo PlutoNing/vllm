@@ -50,6 +50,10 @@ ALL_P40_CASES: tuple[str, ...] = (
 
 FOCUS_PATH_PREFIXES: tuple[str, ...] = (
     "vllm/entrypoints/",
+    "vllm/config",
+    "vllm/inputs/",
+    "vllm/multimodal/",
+    "vllm/transformers_utils/tokenizer",
     "vllm/engine/",
     "vllm/v1/engine/",
     "vllm/v1/core/",
@@ -94,7 +98,6 @@ NOISY_FUNC_NAMES: frozenset[str] = frozenset(
         "__contains__",
         "__enter__",
         "__exit__",
-        "__post_init__",
         "__torch_function__",
         "init_logger",
         "_maybe_add_hidden_state",
@@ -102,6 +105,28 @@ NOISY_FUNC_NAMES: frozenset[str] = frozenset(
         "get_metadata",
         "spin",
         "sched_yield",
+        # 过滤高频无状态分布式组查询、配置上下文读取与整除/前缀拼接琐碎工具函数
+        "get_tp_group",
+        "get_pp_group",
+        "get_dp_group",
+        "get_dcp_group",
+        "get_ep_group",
+        "get_world_group",
+        "get_tensor_model_parallel_world_size",
+        "get_tensor_model_parallel_rank",
+        "get_pipeline_model_parallel_world_size",
+        "get_pipeline_model_parallel_rank",
+        "get_dcp_model_parallel_world_size",
+        "get_dcp_model_parallel_rank",
+        "has_kv_transfer_group",
+        "get_current_vllm_config",
+        "get_cached_compilation_config",
+        "divide",
+        "ensure_divisibility",
+        "maybe_prefix",
+        "adjust_bitblas_shard",
+        "is_pp_missing_parameter",
+        "get_pp_missing_layer_names",
     }
 )
 
@@ -358,7 +383,7 @@ def summarize_value(val: Any, max_len: int = 96, _depth: int = 0) -> str:
         more = "..." if len(dataclasses.fields(val)) > 3 else ""
         return f"{cls_name}({', '.join(parts)}{more})"
 
-    layer_name = getattr(val, "layer_name", None)
+    layer_name = inspect.getattr_static(val, "layer_name", None)
     if isinstance(layer_name, str):
         return f"<{cls_name} layer={layer_name}>"
 
@@ -505,11 +530,17 @@ class ExecutionTracer:
         if cached is not None:
             return cached
 
+        # 过滤 import 顶层模块 (<module>) 与 class 定义体语句块（仅真实函数/方法具备 CO_OPTIMIZED）
+        if not (code.co_flags & inspect.CO_OPTIMIZED):
+            res = (False, "")
+            self._code_cache[code] = res
+            return res
+
         func_name = code.co_name
         if func_name in NOISY_FUNC_NAMES or (
             func_name.startswith("__")
             and func_name.endswith("__")
-            and func_name not in ("__init__", "__call__")
+            and func_name not in ("__init__", "__call__", "__post_init__")
         ):
             res = (False, "")
             self._code_cache[code] = res
@@ -565,7 +596,7 @@ class ExecutionTracer:
             mod_name = self._module_names.get(obj_id)
             layer_idx = self._layer_indices.get(obj_id)
             if mod_name is None:
-                ln = getattr(self_obj, "layer_name", None)
+                ln = inspect.getattr_static(self_obj, "layer_name", None)
                 if isinstance(ln, str):
                     mod_name = ln
                     m = LAYER_INDEX_RE.search(ln)

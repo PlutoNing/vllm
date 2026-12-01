@@ -26,6 +26,7 @@ logger = init_logger(__name__)
 _R = TypeVar("_R", default=Any)
 
 
+""" executor 基类，定义了 Executor 的通用接口和方法。 """
 class ExecutorBase(ABC):
     """Base class for all executors.
 
@@ -37,6 +38,7 @@ class ExecutorBase(ABC):
     uses_ray: bool  # whether the executor uses Ray for orchestration.
     supports_pp: bool = False  # whether the executor supports PP
 
+    """ 初始化 ExecutorBase 时，会设置一些配置，并调用 _init_executor 方法初始化 Executor。 """
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -51,6 +53,7 @@ class ExecutorBase(ABC):
         self.device_config = vllm_config.device_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        """ 这里初始化具体executor """
         self._init_executor()
         self.is_sleeping = False
         self.sleeping_tags: set[str] = set()

@@ -29,6 +29,7 @@ from vllm.worker.model_runner_base import (BroadcastableModelInput,
 logger = init_logger(__name__)
 
 
+""" worker基类 """
 @warn_for_unimplemented_methods
 class WorkerBase:
     """Worker interface that allows vLLM to cleanly separate implementations for
@@ -484,6 +485,7 @@ class LocalOrDistributedWorkerBase(WorkerBase):
         )
 
 
+""" executor包含worker，初始化executor时初始化worker，先来到基类执行 """
 class WorkerWrapperBase:
     """
     This class represents one process in an executor/engine. It is responsible
@@ -546,6 +548,7 @@ class WorkerWrapperBase:
             del os.environ[key]
         update_environment_variables(envs)
 
+    """ 初始化executor时， 通过rpc调用这个方法 """
     def init_worker(self, all_kwargs: List[Dict[str, Any]]) -> None:
         """
         Here we inject some common logic before initializing the worker.
@@ -597,7 +600,7 @@ class WorkerWrapperBase:
                     worker_extension_cls, worker_class, extended_calls)
         with set_current_vllm_config(self.vllm_config):
             # To make vLLM config available during worker initialization
-            self.worker = worker_class(**kwargs)
+            self.worker = worker_class(**kwargs) # 初始化具体的worker
             assert self.worker is not None
 
     def initialize_from_config(self, kv_cache_configs: List[Any]) -> None:

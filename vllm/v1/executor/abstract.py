@@ -20,6 +20,12 @@ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 FailureCallback = Callable[[], None]
 
 
+""" 硬件执行层入口，负责管理：Executor
+→ Worker
+→ ModelRunner
+→ 模型权重和 GPU 算子
+具体 Executor 可能是：，单进程 Executor，Multiprocessing Executor，Ray Executor，CPU Executor，GPU Executor
+它负责把 Scheduler 的执行计划真正下发给设备。 """
 class Executor(ExecutorBase):
     """
     Abstract class for v1 executors, mainly define some methods for v1.

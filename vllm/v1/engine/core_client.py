@@ -231,6 +231,7 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
 
+""" Bench/LLMEngine 与 EngineCore 在同一进程 """
 class InprocClient(EngineCoreClient):
     """
     InprocClient: client for in-process EngineCore. Intended 
@@ -594,6 +595,10 @@ def _process_utility_output(output: UtilityOutput,
                 "with error: %s", failure_message)
 
 
+""" 主进程
+  ↓ 同步 ZMQ
+EngineCore 后台进程
+主进程同步发送请求、获取结果。 """
 class SyncMPClient(MPClient):
     """Synchronous client for multi-proc EngineCore."""
 
@@ -756,6 +761,12 @@ class SyncMPClient(MPClient):
         self.call_utility("save_sharded_state", path, pattern, max_size)
 
 
+""" AsyncLLM / API Server
+  ↓ asyncio + ZMQ
+EngineCore 后台进程
+适合：在线服务，OpenAI API Server，大量并发请求，非阻塞结果拉取
+它不会阻塞 asyncio 事件循环，是典型在线 Serving 路径。
+目前不支持：asyncio=True，multiprocess=False，即没有异步进程内 Client。 """
 class AsyncMPClient(MPClient):
     """Asyncio-compatible client for multi-proc EngineCore."""
 

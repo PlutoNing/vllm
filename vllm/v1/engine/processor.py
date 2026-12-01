@@ -29,8 +29,25 @@ from vllm.v1.structured_output.backend_xgrammar import (
     validate_xgrammar_grammar)
 
 
-class Processor:
+""" 
+所处层次: 用户请求
+  ↓
+Processor                  ← 当前类
+  ↓
+Tokenizer / 多模态预处理
+  ↓
+Token IDs、图片特征等模型输入
+  ↓
+Scheduler
+  ↓
+ModelRunner
+  ↓
+模型推理
+它位于请求入口和调度器之间的输入预处理层，不属于 Attention、MoE 或 GPU 算子层。
+"""
+class Processor:  # vLLM 的请求输入处理器，负责准备文本、多模态和生成配置相关的预处理组件。
 
+    """ __init__ 主要是在组装对象和保存配置，还没有真正处理请求。 """
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -38,6 +55,14 @@ class Processor:
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
     ):
 
+        """ vllm_config：vLLM 总配置。
+model_config：模型、上下文长度、数据类型等配置。
+cache_config：KV Cache 配置。
+lora_config：LoRA 配置。
+decoding_config：解码策略配置。
+tokenizer：把文本转换成 Token。
+mm_registry：管理图片、音频、视频等多模态处理器。
+input_preprocessor：真正执行文本和多模态输入预处理的组件。 """
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
@@ -45,10 +70,12 @@ class Processor:
         self.decoding_config = vllm_config.decoding_config
         self.tokenizer = tokenizer
 
+        """generation_config_fields：从模型目录读取默认生成参数。  """
         self.generation_config_fields = (
             self.model_config.try_get_generation_config())
 
         self.mm_registry = mm_registry
+        """ mm_processor_cache：缓存多模态预处理结果，避免重复处理。 """
         self.mm_processor_cache = processor_cache_from_config(
             vllm_config, mm_registry)
 

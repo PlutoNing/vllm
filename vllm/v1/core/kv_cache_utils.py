@@ -565,6 +565,7 @@ def hash_block_tokens(
             (parent_block_hash, curr_block_token_ids_tuple, extra_keys)))
 
 
+""" 把 Prompt 按 KV Block 切分并计算哈希 """
 def get_request_block_hasher(
     block_size: int,
     caching_hash_fn: Callable[[Any], bytes],

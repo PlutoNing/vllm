@@ -204,6 +204,7 @@ class GroupCoordinator:
     device_communicator: Optional[DeviceCommunicatorBase]
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
 
+    """ 初始化group coordinator """
     def __init__(
         self,
         group_ranks: list[list[int]],
@@ -861,6 +862,8 @@ def get_world_group() -> GroupCoordinator:
     return _WORLD
 
 
+""" 调用栈：init_distributed_environment --> init_world_group --> GroupCoordinator
+初始化executor时，通过rpc调用init device，会执行这个，内部会初始化world group，初始化group coordinator"""
 def init_world_group(ranks: list[int], local_rank: int,
                      backend: str) -> GroupCoordinator:
     return GroupCoordinator(
@@ -872,6 +875,7 @@ def init_world_group(ranks: list[int], local_rank: int,
     )
 
 
+"""  """
 def init_model_parallel_group(
     group_ranks: list[list[int]],
     local_rank: int,
@@ -979,6 +983,8 @@ def set_custom_all_reduce(enable: bool):
     _ENABLE_CUSTOM_ALL_REDUCE = enable
 
 
+""" 初始化分布式环境，初始化executor时，通过rpc调用init device，会执行这个
+内部会初始化world group，初始化group coordinator"""
 def init_distributed_environment(world_size: int = -1,
                                  rank: int = -1,
                                  distributed_init_method: str = "env://",
@@ -1035,6 +1041,7 @@ def init_distributed_environment(world_size: int = -1,
     global _WORLD, _NODE_COUNT
     if _WORLD is None:
         ranks = list(range(torch.distributed.get_world_size()))
+        """ 初始化world group，初始化group coordinator """
         _WORLD = init_world_group(ranks, local_rank, backend)
         _NODE_COUNT = _node_count(_WORLD.cpu_group)
         logger.debug("Detected %d nodes in the distributed environment",
@@ -1044,6 +1051,18 @@ def init_distributed_environment(world_size: int = -1,
             "world group already initialized with a different world size")
 
 
+""" Worker.init_device()
+→ 初始化 torch.distributed 全局通信组
+→ ensure_model_parallel_initialized()
+→ 创建 TP / PP / DCP 子通信组
+→ 创建 ModelRunner
+→ 加载模型。
+假设：
+world_size = 8
+TP = 2
+PP = 2
+系统通常会把 8 个 Rank 划分成多个通信组，例如：
+TP 组：每组 2 个 Rank，PP 组：每组 2 个 Rank。每个 Rank 会保存自己所属的 TP、PP、DCP GroupCoordinator，用于后续 Collective 通信。"""
 def initialize_model_parallel(
     tensor_model_parallel_size: int = 1,
     pipeline_model_parallel_size: int = 1,
@@ -1169,6 +1188,11 @@ def initialize_model_parallel(
         _EP.rank_in_group)
 
 
+""" 负责初始化或校验 模型并行通信组，主要包括：
+TP：Tensor Parallel，张量并行组
+PP：Pipeline Parallel，流水线并行组
+DCP：Decode Context Parallel，Decode 上下文并行组
+它不加载模型权重，也不分配 KV Cache，主要是建立 Rank 之间的通信关系。 """
 def ensure_model_parallel_initialized(
     tensor_model_parallel_size: int,
     pipeline_model_parallel_size: int,

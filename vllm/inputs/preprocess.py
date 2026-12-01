@@ -26,6 +26,31 @@ from .parse import is_explicit_encoder_decoder_prompt, parse_singleton_prompt
 logger = init_logger(__name__)
 
 
+""" 真正执行文本和多模态输入预处理的组件。 vLLM 的底层输入预处理组件，负责把用户输入转换成模型能够理解的数据。
+运行时通常处理：
+文本 Prompt → Token IDs
+已有 Token IDs → 校验、规范化
+图片、音频、视频 → 调用对应多模态 Processor
+文本中的多模态占位符与图片等数据对齐
+根据模型配置检查输入长度、格式和模型能力
+生成模型执行需要的标准化输入结构
+
+用户请求
+  ↓
+Processor                    请求级校验和编排
+  ↓
+InputPreprocessor            ← 当前类，具体输入转换
+  ├─ Tokenizer
+  └─ MultiModalProcessor
+  ↓
+Token IDs + 多模态模型输入
+  ↓
+Scheduler
+  ↓
+ModelRunner
+  ↓
+模型前向
+"""
 class InputPreprocessor:
 
     def __init__(

@@ -287,15 +287,40 @@ class RequestState:
         return PoolingOutput(data=pooling_output)
 
 
+"""  vLLM 的输出后处理总管，负责把引擎内部输出转换成用户可见的请求结果。
+通常负责：
+
+Token ID → 文本，使用 tokenizer
+按请求累计每一步生成的 Token
+处理流式输出
+组装 Logprobs、停止原因和完成状态
+管理 n > 1、Beam Search 等父子请求
+跟踪 LoRA 请求状态
+生成最终 RequestOutput
+可选记录统计和链路追踪信息
+=======================
+GPU ModelRunner
+  ↓
+EngineCoreOutput
+  ↓
+OutputProcessor             ← 当前类
+  ├─ Token 解码
+  ├─ 请求状态更新
+  ├─ 停止/完成判断
+  └─ 流式结果组装
+  ↓
+RequestOutput
+  ↓
+OpenAI API / 用户"""
 class OutputProcessor:
     """Process EngineCoreOutputs into RequestOutputs."""
 
     def __init__(self, tokenizer: TokenizerGroup, log_stats: bool):
-        self.log_stats = log_stats
-        self.tokenizer = tokenizer
-        self.request_states: dict[str, RequestState] = {}
-        self.parent_requests: dict[str, ParentRequest] = {}
-        self.lora_states = LoRARequestStates()
+        self.log_stats = log_stats #
+        self.tokenizer = tokenizer #把生成的 Token ID 解码为文本。
+        self.request_states: dict[str, RequestState] = {}  #保存每个请求的生成进度、Token、输出状态等。
+        self.parent_requests: dict[str, ParentRequest] = {} #管理一个用户请求拆出的多个候选子请求。
+        self.lora_states = LoRARequestStates() #管理 LoRA 请求生命周期。
         self.tracer: Optional[Tracer] = None
 
     def get_num_unfinished_requests(self):

@@ -14,6 +14,7 @@ from vllm.worker.worker_base import WorkerBase as WorkerBaseV0
 logger = init_logger(__name__)
 
 
+""" worker基类 """
 class WorkerBase(WorkerBaseV0):
     """
     Abstract class for v1 worker, mainly define some methods for v1.

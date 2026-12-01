@@ -18,6 +18,7 @@ from vllm.worker.worker_base import WorkerWrapperBase
 logger = init_logger(__name__)
 
 
+""" 单进程 Executor，用于单机单卡推理。 """
 class UniProcExecutor(ExecutorBase):
 
     uses_ray: bool = False
@@ -25,6 +26,7 @@ class UniProcExecutor(ExecutorBase):
     def _init_executor(self) -> None:
         """Initialize the worker and load the model.
         """
+        """ 这里只初始化了基类的worker """
         self.driver_worker = WorkerWrapperBase(vllm_config=self.vllm_config,
                                                rpc_rank=0)
         distributed_init_method = get_distributed_init_method(
@@ -45,9 +47,10 @@ class UniProcExecutor(ExecutorBase):
             is_driver_worker=is_driver_worker,
         )
         self.collective_rpc("init_worker", args=([kwargs], ))
-        self.collective_rpc("init_device")
+        self.collective_rpc("init_device") # 初始化device
         self.collective_rpc("load_model")
 
+    """ collective_rpc() 在这里并不是真正进行网络 RPC，而是直接调用当前进程中的 driver_worker 方法。 """
     def collective_rpc(self,
                        method: Union[str, Callable],
                        timeout: Optional[float] = None,

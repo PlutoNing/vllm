@@ -59,6 +59,13 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar('_R')  # Return type for collective_rpc
 
 
+""" vLLM 的核心推理循环：
+接收请求
+→ Scheduler 决定本轮运行哪些 Token
+→ Executor 执行模型
+→ 更新请求和 KV Cache 状态
+→ 返回 EngineCoreOutputs
+它不负责用户文本 Tokenize 和最终文本解码，那是外层 Processor 和 OutputProcessor 的工作。 """
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -68,7 +75,8 @@ class EngineCore:
                  log_stats: bool,
                  executor_fail_callback: Optional[Callable] = None):
 
-        # plugins need to be loaded at the engine/scheduler level too
+        # plugins need to be loaded at the engine/scheduler level too 
+        # 加载用户或第三方插件，让 Scheduler、模型、平台等扩展在初始化前生效。
         from vllm.plugins import load_general_plugins
         load_general_plugins()
 
@@ -86,7 +94,7 @@ class EngineCore:
 
         self.available_gpu_memory_for_kv_cache = -1
 
-        # Setup KV Caches and update CacheConfig after profiling.
+        # Setup KV Caches and update CacheConfig after profiling. 初始化KV Cache
         num_gpu_blocks, num_cpu_blocks, kv_cache_config = \
             self._initialize_kv_caches(vllm_config)
 
@@ -119,7 +127,7 @@ class EngineCore:
             # chunked prefill. But do SSM models?
             logger.info("Disabling chunked prefill for model without KVCache")
             vllm_config.scheduler_config.chunked_prefill_enabled = False
-
+        # 创建Scheduler
         self.scheduler: SchedulerInterface = Scheduler(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
@@ -130,7 +138,9 @@ class EngineCore:
         )
         self.use_spec_decode = vllm_config.speculative_config is not None
 
-        self.mm_registry = mm_registry = MULTIMODAL_REGISTRY
+        """ 负责 EngineCore 一侧接收和缓存：图片，视频，音频，对应的多模态处理结果
+减少跨进程或重复请求时的重复传输和处理。 """
+        self.mm_registry = mm_registry = MULTIMODAL_REGISTRY # 多模态处理器注册表
         self.mm_receiver_cache = receiver_cache_from_config(
             vllm_config, mm_registry)
 
@@ -139,6 +149,12 @@ class EngineCore:
         # schedule and execute batches, and is required by pipeline parallelism
         # to eliminate pipeline bubbles.
         self.batch_queue_size = self.model_executor.max_concurrent_batches
+        """ 当 Executor 支持多个并发 Batch 时启用：
+Scheduler 生成下一批
+        ↘
+上一批仍在 Pipeline 中执行
+队列中保存：Future[ModelRunnerOutput] + SchedulerOutput
+作用是让调度与模型执行异步重叠，并减少 Pipeline Parallel 的流水线气泡。 """
         self.batch_queue: Optional[deque[tuple[Future[ModelRunnerOutput],
                                                SchedulerOutput]]] = None
         if self.batch_queue_size > 1:
@@ -159,6 +175,11 @@ class EngineCore:
             self.request_block_hasher = get_request_block_hasher(
                 block_size, caching_hash_fn)
 
+    """ 大致流程：分析/探测可用显存
+→ 计算可容纳多少 KV Cache Block
+→ 得到 GPU Block 和 CPU Block 数量
+→ 更新 CacheConfig
+→ 通知所有 Worker 初始化 Cache """
     def _initialize_kv_caches(
             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
         start = time.time()
@@ -217,6 +238,12 @@ class EngineCore:
         elapsed = time.time() - start
         logger.info(("init engine (profile, create kv cache, "
                      "warmup model) took %.2f seconds"), elapsed)
+        """ kv_events.log 各事件对应的挂载点与数据来源
+install_kv_semantic_hooks 一共对 vLLM V1 架构中的 6 个关键类方法做了包装替换（其中 prefill-decode case触发了 5 个）：
+[KV-INIT-START] 与 [KV-INIT-DONE]
+挂载位置：EngineCore._initialize_kv_caches（对应原生代码 vllm/v1/engine/core.py:162）。
+拦截逻辑（第 858-882 行）：在原函数执行前打印 KV-INIT-START；原函数执行完返回三元组 (n_gpu, n_cpu, kv_cfg) 后，从中解包
+出 GPU/CPU 物理块总数和 KV Cache 组数，打印出 num_gpu_blocks=32, num_cpu_blocks=0, groups=1 """
         return num_gpu_blocks, num_cpu_blocks, scheduler_kv_cache_config
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:

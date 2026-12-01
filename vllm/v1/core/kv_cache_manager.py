@@ -189,6 +189,7 @@ class KVCacheManager:
 
         return KVCacheBlocks(computed_blocks), num_new_computed_tokens
 
+    """ 调度器为请求分配 KV 槽位 """
     def allocate_slots(
         self,
         request: Request,
@@ -302,6 +303,12 @@ class KVCacheManager:
 
         return KVCacheBlocks(new_blocks)
 
+    """ 根据 request.is_finished() 区分是正常结束还是空间不足被抢占（Preempt），
+    
+    某次trace：执行完原 free() 
+    后读取池中空闲块数和前缀缓存字典 self.block_pool.cached_block_hash_to_block。
+结合日志看：第 53 行释放了块 [1, 2, 3]，空闲块恢复为 28 + 3 = 31；同时因为总共处理了 35 个 token，
+只有前两个块（32 个 token）是写满的，第 3 个块未写满不会注册 Prefix Cache 哈希，所以 cached_hash_entries=2。 """
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted

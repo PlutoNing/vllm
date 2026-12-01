@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
 
+""" gpu worker """
 class Worker(WorkerBase):
 
     def __init__(
@@ -152,6 +153,7 @@ class Worker(WorkerBase):
         self.cache_config.num_gpu_blocks = num_gpu_blocks
         self.cache_config.num_cpu_blocks = num_cpu_blocks
 
+    """ 初始化device，初始化executor时，通过rpc调用 """
     def init_device(self):
         if self.device_config.device.type == "cuda":
             # torch.distributed.all_reduce does not free the input tensor until
@@ -190,6 +192,7 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 f"Not support device type: {self.device_config.device}")
         # Initialize the distributed environment.
+        """ 初始化分布式环境，group coordinator什么的 """
         init_worker_distributed_environment(self.vllm_config, self.rank,
                                             self.distributed_init_method,
                                             self.local_rank,
@@ -675,6 +678,7 @@ class Worker(WorkerBase):
         self.model_runner.ensure_kv_transfer_shutdown()
 
 
+""" 初始化分布式环境，初始化executor时，通过rpc调用init device，会执行这个 """
 def init_worker_distributed_environment(
     vllm_config: VllmConfig,
     rank: int,
@@ -686,6 +690,7 @@ def init_worker_distributed_environment(
     parallel_config = vllm_config.parallel_config
     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
 
+    """ 初始化world group，初始化group coordinator """
     init_distributed_environment(parallel_config.world_size, rank,
                                  distributed_init_method, local_rank, backend)
 

@@ -29,6 +29,8 @@ else:
 logger = init_logger(__name__)
 
 
+""" 结构化输出约束，例如：JSON Schema，正则约束，Grammar，Guided Decoding
+它向 Scheduler 或采样阶段提供允许生成哪些 Token 的信息。 """
 class StructuredOutputManager:
     """Engine-level manager for structured output requests."""
 

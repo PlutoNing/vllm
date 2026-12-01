@@ -164,6 +164,7 @@ class LLM:
         serving, use the [AsyncLLMEngine][vllm.AsyncLLMEngine] class instead.
     """
 
+    """ 推理最先进入这里 """
     def __init__(
         self,
         model: str,

@@ -89,6 +89,14 @@ class BlockTable:
 
         self.block_table_np[[src, tgt]] = self.block_table_np[[tgt, src]]
 
+    """ 在 GPU Worker 准备输入张量时，原方法会把逻辑块表换算成扁平的物理 KV Cache 槽位号写入 
+    NumPy 数组 self.slot_mapping_np。
+    
+    某次case的trace：
+    Hook 在原方法执行后切片读取 self.slot_mapping_np[:n_act]。
+    结合trace日志看：请求分到了物理块 1 和 2（block_size=16），所以逻辑位置 pos=[0..19] 算出来的
+    物理显存槽位正好是 1 * 16 + offset，即 slots=[16..35]；后续 Decode 的 pos=[20] 落在 slots=[36]，
+    以此类推。"""
     def compute_slot_mapping(self, req_indices: np.ndarray,
                              positions: np.ndarray) -> None:
         # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]

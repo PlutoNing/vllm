@@ -60,6 +60,7 @@ class Sampler(nn.Module):
     9. Return the final `SamplerOutput`.
     """
 
+    """ 初始化sampler， init device时初始化model runner调用 """
     def __init__(self,
                  logprobs_mode: LogprobsMode = LogprobsMode.RAW_LOGPROBS):
         super().__init__()

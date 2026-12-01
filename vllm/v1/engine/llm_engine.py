@@ -39,6 +39,7 @@ logger = init_logger(__name__)
 _R = TypeVar("_R", default=Any)
 
 
+""" 创建vllm v1的llm engine """
 class LLMEngine:
     """Legacy LLMEngine for backwards compatibility."""
 
@@ -93,7 +94,7 @@ class LLMEngine:
                 scheduler_config=vllm_config.scheduler_config,
                 lora_config=vllm_config.lora_config)
 
-        # Processor (convert Inputs --> EngineCoreRequests)
+        # Processor (convert Inputs --> EngineCoreRequests)，内含InputPreprocessor
         self.processor = Processor(vllm_config=vllm_config,
                                    tokenizer=self.tokenizer,
                                    mm_registry=mm_registry)
@@ -123,6 +124,7 @@ class LLMEngine:
         # Don't keep the dummy data in memory
         self.reset_mm_cache()
 
+    """ 从vllm_config创建engine """
     @classmethod
     def from_vllm_config(
         cls,

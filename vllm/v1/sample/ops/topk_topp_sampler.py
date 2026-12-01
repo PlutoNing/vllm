@@ -21,6 +21,7 @@ except ImportError:
     is_flashinfer_available = False
 
 
+""" topk topp sampler， init device时初始化model runner调用初始化sampler，会选择这个"""
 class TopKTopPSampler(nn.Module):
     """
     Module that performs optional top-k and top-p filtering followed by

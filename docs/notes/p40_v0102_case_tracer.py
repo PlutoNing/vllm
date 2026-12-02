@@ -67,10 +67,8 @@ FOCUS_PATH_PREFIXES: tuple[str, ...] = (
     "vllm/v1/kv_cache_interface.py",
     "vllm/v1/request.py",
     "vllm/distributed/",
-    "vllm/model_executor/layers/attention",
-    "vllm/model_executor/layers/linear.py",
-    "vllm/model_executor/layers/logits_processor.py",
-    "vllm/model_executor/models/",
+    "vllm/model_executor/",
+    "vllm/utils",
 )
 
 NOISY_FUNC_NAMES: frozenset[str] = frozenset(
@@ -141,11 +139,51 @@ DUMMY_WARMUP_METHODS: frozenset[str] = frozenset(
 
 LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 SUBPROC_CFG_ENV = "P40_VLLM_TRACE_SUBPROC_CFG"
+_GLOBAL_MODULE_NAMES: dict[int, str] = {}
+
+
+EXAMPLES_EPILOG = """\
+常用示例命令 (Examples):
+  # 先定义环境变量（P40 远端环境路径示例；本地调试直接用 python3 即可）
+  PY=/data/paul/work/p40-ai/envs/vllm-0102/bin/python
+  TRACER=/data/paul/work/p40-ai/src/bench/p40_v0102_case_tracer.py
+
+  1) 从 LLM.__init__ 起全流程、全模块无遗漏录制（查模型初始化/权重加载/完整调用栈首选）:
+     $PY $TRACER --case prefill-decode --trace-phase all --tag full_init
+
+  2) 默认推荐模式（完整追踪 vllm/ 全目录，但仅录制 KV 初始化 + 正式推理，跳过权重加载）:
+     $PY $TRACER --case prefill-decode
+     $PY $TRACER --case prefix-cache
+     $PY $TRACER --case chunked-prefill
+     $PY $TRACER --case preempt
+
+  3) 一键跑完内置全部 8 个单卡/多卡 Case 并自动打包 .tar.gz:
+     $PY $TRACER --case suite
+     $PY $TRACER --case suite --trace-phase all
+
+  4) 多卡分布式 (TP=2 / PP=2) 与单卡强制多进程 ZMQ 前后端拆解:
+     $PY $TRACER --case tp2 --trace-phase all
+     $PY $TRACER --case pp2
+     $PY $TRACER --case prefill-decode --multiproc --tag zmq_mp
+
+  5) 展开 Warmup 假跑细节 / 记录底层 C++/PyTorch 算子 (c_call) / 不折叠中间 Transformer 层:
+     $PY $TRACER --case prefill-decode --trace-phase all --include-warmup
+     $PY $TRACER --case prefill-decode --trace-phase generate --include-c-calls
+     $PY $TRACER --case prefill-decode --trace-phase generate --no-collapse-layers
+
+  6) 自定义只盯某几个特定源码文件（产出几百行极精炼专题调用树）:
+     $PY $TRACER --case prefix-cache --scope custom \\
+       --include-paths "scheduler.py,kv_cache_manager.py,block_pool.py" --tag kv_only
+
+  7) 拉回开发机后转换为交互式 HTML 并启动源码点击跳转服务:
+     python3 docs/notes/p40_trace_to_html.py <trace_dir_or_suite_dir> --serve
+"""
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__,
+        epilog=EXAMPLES_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
@@ -193,11 +231,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--scope",
-        choices=("kv_focus", "vllm_all", "custom"),
-        default="kv_focus",
+        choices=("vllm_all", "all", "kv_focus", "custom"),
+        default="vllm_all",
         help=(
-            "函数追踪范围：kv_focus(推荐，覆盖引擎/调度/KV/Executor/Worker/分布式/模型/Attention)，"
-            "vllm_all(整个 vllm/ 源码树)，custom(配合 --include-paths 自定义子串)"
+            "函数追踪范围：默认 vllm_all/all(无路径白名单，完整追踪整个 vllm/ 源码树)，"
+            "kv_focus(核心子系统前缀过滤)，custom(配合 --include-paths 自定义子串)"
         ),
     )
     parser.add_argument(
@@ -229,9 +267,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="同时记录 vllm 函数内部直接发起的底层 C/C++/PyTorch 算子调用事件 (c_call)",
     )
-    parser.add_argument("--max-depth", type=int, default=42, help="最大调用栈追踪深度")
+    parser.add_argument("--max-depth", type=int, default=64, help="最大调用栈追踪深度")
     parser.add_argument(
-        "--max-events", type=int, default=250_000, help="单文件最大记录事件行数上限"
+        "--max-events", type=int, default=1_000_000, help="单文件最大记录事件行数上限"
     )
     parser.add_argument(
         "--out-dir",
@@ -383,7 +421,9 @@ def summarize_value(val: Any, max_len: int = 96, _depth: int = 0) -> str:
         more = "..." if len(dataclasses.fields(val)) > 3 else ""
         return f"{cls_name}({', '.join(parts)}{more})"
 
-    layer_name = inspect.getattr_static(val, "layer_name", None)
+    layer_name = _GLOBAL_MODULE_NAMES.get(id(val)) or inspect.getattr_static(
+        val, "layer_name", None
+    )
     if isinstance(layer_name, str):
         return f"<{cls_name} layer={layer_name}>"
 
@@ -492,6 +532,7 @@ class ExecutionTracer:
                 continue
             mod_id = id(mod)
             self._module_names[mod_id] = name
+            _GLOBAL_MODULE_NAMES[mod_id] = name
             m = LAYER_INDEX_RE.search(name)
             if m:
                 idx = int(m.group(1))
@@ -569,7 +610,7 @@ class ExecutionTracer:
 
         if self.include_paths:
             keep = any(sub in rel_str for sub in self.include_paths)
-        elif self.scope == "vllm_all":
+        elif self.scope in ("vllm_all", "all"):
             keep = True
         else:
             keep = rel_str.startswith(FOCUS_PATH_PREFIXES)
@@ -701,15 +742,14 @@ class ExecutionTracer:
                 and layer_idx is not None
                 and func_name
                 in ("forward", "__call__", "get_kv_cache_spec", "get_attn_backend")
-                and layer_idx > first_l
-                and (last_l <= first_l + 1 or layer_idx < last_l)
+                and first_l < layer_idx < last_l
             ):
                 st["mute_frame"] = frame
                 st["mute_reason"] = "layer"
                 st["muted_subcalls"] = 0
                 if not st["collapsed_banner_emitted"]:
                     st["collapsed_banner_emitted"] = True
-                    end_l = last_l - 1 if last_l > first_l + 1 else layer_idx
+                    end_l = last_l - 1
                     indent = "  " * depth
                     now_ms = (time.perf_counter() - self._t0) * 1000.0
                     self._emit_line(
@@ -778,6 +818,12 @@ class ExecutionTracer:
                     return
 
             _, label, stat_key, start_t = stack.pop()
+            if frame.f_code.co_name == "initialize_model" and hasattr(
+                arg, "named_modules"
+            ):
+                with self.paused(), contextlib.suppress(Exception):
+                    self._index_model(arg)
+
             now = time.perf_counter()
             dur_ms = (now - start_t) * 1000.0
             now_ms = (now - self._t0) * 1000.0
@@ -885,15 +931,21 @@ def install_kv_semantic_hooks(
         kv_log_fp.write(line)
         kv_log_fp.flush()
 
-    if trace_phase == "kv_init+generate":
+    if trace_phase in ("kv_init+generate", "all"):
         orig_init_kv = EngineCore._initialize_kv_caches
 
         @functools.wraps(orig_init_kv)
         def wrapped_init_kv(self, vllm_config):
-            tracer.register_from_engine_core(self)
-            tracer.mark_phase("PHASE 1: EngineCore._initialize_kv_caches")
-            emit_kv("KV-INIT-START", "Starting KV Cache spec query, memory profile & allocation")
-            tracer.start()
+            with tracer.paused():
+                tracer.register_from_engine_core(self)
+                if trace_phase == "kv_init+generate":
+                    tracer.mark_phase("PHASE 1: EngineCore._initialize_kv_caches")
+                emit_kv(
+                    "KV-INIT-START",
+                    "Starting KV Cache spec query, memory profile & allocation",
+                )
+            if trace_phase == "kv_init+generate":
+                tracer.start()
             try:
                 res = orig_init_kv(self, vllm_config)
                 with tracer.paused():
@@ -908,7 +960,8 @@ def install_kv_semantic_hooks(
                         emit_kv("KV-INIT-DONE", f"result={summarize_value(res)}")
                 return res
             finally:
-                tracer.stop()
+                if trace_phase == "kv_init+generate":
+                    tracer.stop()
 
         EngineCore._initialize_kv_caches = wrapped_init_kv
 
@@ -1286,6 +1339,7 @@ def configure_p40_env_before_import(args: argparse.Namespace) -> tuple[str, str]
     os.environ.setdefault("HF_HOME", str(p40_root / "models" / ".cache"))
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     os.environ.setdefault("TRITON_CACHE_DIR", str(cache_base / "triton"))
     os.environ.setdefault("VLLM_CACHE_ROOT", str(cache_base / "vllm"))

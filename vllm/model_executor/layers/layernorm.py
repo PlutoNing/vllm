@@ -133,6 +133,7 @@ def dispatch_rocm_rmsnorm_func(with_fused_add: bool, dtype: torch.dtype):
     return rms_norm
 
 
+""" qwen2 会使用这个类来初始化 norm """
 @CustomOp.register("rms_norm")
 class RMSNorm(CustomOp):
     """Root mean square normalization.

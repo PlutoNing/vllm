@@ -287,7 +287,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             vocab_size=self.model_config.get_vocab_size(),
             block_sizes=[self.cache_config.block_size],
             is_spec_decode=bool(self.vllm_config.speculative_config),
-            # """ 20261201203817 """
+            # model ruuner 初始化自己的logitsprocs
             logitsprocs=build_logitsprocs(
                 self.vllm_config, self.device, self.pin_memory,
                 self.is_pooling_model,
@@ -2332,6 +2332,9 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             new_config = update_config(config, config_overrides)
             setattr(self, config_name, new_config)
 
+    """ worker 初始化 runner， load 模型，具体是让 runner 来做。
+    -> UniProcExecutor(ExecutorBase).__init__ -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc 
+    -> Worker.load_model -> GPUModelRunner.load_model"""
     def load_model(self, eep_scale_up: bool = False) -> None:
         """
         Args:
@@ -2370,6 +2373,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             time_before_load = time.perf_counter()
             model_loader = get_model_loader(self.load_config)
             logger.info("Loading model from scratch...")
+            """ 让 model loader 加载模型 """
             self.model = model_loader.load_model(
                 vllm_config=self.vllm_config, model_config=self.model_config)
             if self.lora_config:
@@ -3159,6 +3163,12 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                             remove_lora=False)
         self.maybe_remove_all_loras(self.lora_config)
 
+    """ 初始化 kvcache 一路走到这里
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+    -> EngineCore._initialize_kv_caches -> UniProcExecutor(Executor).initialize_from_config 
+    -> UniProcExecutor.collective_rpc -> run_method -> WorkerWrapperBase.initialize_from_config 
+    -> Worker.initialize_from_config -> GPUModelRunner.initialize_kv_cache -> GPUModelRunner.initialize_attn_backend """
     def initialize_attn_backend(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize the attention backends and attention metadata builders.
@@ -3506,6 +3516,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                                          stride=(hidden_size, 2 * hidden_size,
                                                  *kv_cache.stride()[2:]))
 
+    """ runner 初始化 kvcache 一路走到这里  """
     def initialize_kv_cache_tensors(
             self, kv_cache_config: KVCacheConfig) -> dict[str, torch.Tensor]:
         """
@@ -3563,7 +3574,9 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                         layer_name)
                 else:
                     break
-
+    
+    """ runner 初始化 kvcache， 通过 rpc 调用层层来到这里
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> EngineCore._initialize_kv_caches -> UniProcExecutor(Executor).initialize_from_config -> UniProcExecutor.collective_rpc -> run_method -> WorkerWrapperBase.initialize_from_config -> Worker.initialize_from_config -> GPUModelRunner.initialize_kv_cache"""
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -3576,6 +3589,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         self.may_reinitialize_input_batch(kv_cache_config)
         self.may_add_encoder_only_layers_to_kv_cache_config()
         self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
+        """ 初始化 attention backend， 这里是本函数主要的初始化逻辑 """
         self.initialize_attn_backend(kv_cache_config)
         kv_caches = self.initialize_kv_cache_tensors(kv_cache_config)
 
@@ -3629,7 +3643,11 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             spec, layer_names = encoder_only_attn_specs.popitem()
             self.kv_cache_config.kv_cache_groups.append(
                 KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec))
-
+    """ 初始化时，获取具体的 kvcache 配置，通过 rpc 调用，最终找到 runner，它比较了解
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> EngineCore._initialize_kv_caches 
+    -> UniProcExecutor(Executor).get_kv_cache_specs -> UniProcExecutor.collective_rpc -> run_method 
+    -> Worker.get_kv_cache_spec -> GPUModelRunner.get_kv_cache_spec"""
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Generates the KVCacheSpec by parsing the kv cache format from each

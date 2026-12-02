@@ -38,6 +38,7 @@ def set_default_torch_dtype(dtype: torch.dtype):
     torch.set_default_dtype(old_dtype)
 
 
+""" 从这里调用具体的初始化模型 """
 def initialize_model(
     vllm_config: VllmConfig,
     *,
@@ -49,7 +50,7 @@ def initialize_model(
     if model_config is None:
         model_config = vllm_config.model_config
     if model_class is None:
-        model_class, _ = get_model_architecture(model_config)
+        model_class, _ = get_model_architecture(model_config) # 获取模型类
 
     if vllm_config.quant_config is not None:
         configure_quant_config(vllm_config.quant_config, model_class)
@@ -91,9 +92,12 @@ def initialize_model(
     with set_current_vllm_config(vllm_config,
                                  check_compile=True,
                                  prefix=prefix):
-        return model_class(**kwargs)
+        return model_class(**kwargs) # 调用模型类初始化模型
 
 
+""" load 完之后，处理权重，
+
+"""
 def process_weights_after_loading(model: nn.Module, model_config: ModelConfig,
                                   target_device: torch.device) -> None:
     for _, module in model.named_modules():

@@ -148,12 +148,18 @@ class Worker(WorkerBase):
             context = nullcontext()
         return context
 
+    """ 初始化 kvcache 时调用 """
     def initialize_cache(self, num_gpu_blocks: int,
                          num_cpu_blocks: int) -> None:
         self.cache_config.num_gpu_blocks = num_gpu_blocks
         self.cache_config.num_cpu_blocks = num_cpu_blocks
 
-    """ 初始化device，初始化executor时，通过rpc调用 """
+    """ 初始化device，初始化executor时，通过rpc调用
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client 
+    -> InprocClient.__init__ -> EngineCore.__init__ -> UniProcExecutor(ExecutorBase).__init__ 
+    -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc 
+    -> WorkerWrapperBase.init_device -> Worker.init_device
+    """
     def init_device(self):
         if self.device_config.device.type == "cuda":
             # torch.distributed.all_reduce does not free the input tensor until
@@ -209,7 +215,8 @@ class Worker(WorkerBase):
             report_usage_stats(self.vllm_config)
 
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
-    # to hijack tensor allocation.
+    # to hijack tensor allocation. 创建 worker 时，init device 之后，rpc 调用 load model
+    # LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> UniProcExecutor(ExecutorBase).__init__ -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc -> Worker.load_model
     def load_model(self) -> None:
         eep_scale_up = os.environ.get("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH") == "1"
         with self._maybe_get_memory_pool_context(tag="weights"):
@@ -304,9 +311,21 @@ class Worker(WorkerBase):
 
         return int(self.available_kv_cache_memory_bytes)
 
+    """ 初始化时，通过 rpc 获取各个 worker 的 KV Cache 配置
+    worker 当然是让 runner 查询
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> EngineCore._initialize_kv_caches 
+    -> UniProcExecutor(Executor).get_kv_cache_specs -> UniProcExecutor.collective_rpc -> run_method 
+    -> Worker.get_kv_cache_spec"""
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return self.model_runner.get_kv_cache_spec()
 
+    """ 初始化 kvcache 调用， rpc 触发各个 worker 初始化
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+    -> EngineCore._initialize_kv_caches -> UniProcExecutor(Executor).initialize_from_config 
+    -> UniProcExecutor.collective_rpc -> run_method -> WorkerWrapperBase.initialize_from_config 
+    -> Worker.initialize_from_config"""
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
 
@@ -318,6 +337,7 @@ class Worker(WorkerBase):
         else:
             context = nullcontext()
         with context:
+            """ 底层是让 runner 初始化 """
             self.model_runner.initialize_kv_cache(kv_cache_config)
 
     def compile_or_warm_up_model(self) -> None:

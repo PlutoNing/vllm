@@ -48,7 +48,7 @@ class UniProcExecutor(ExecutorBase):
         )
         self.collective_rpc("init_worker", args=([kwargs], ))
         self.collective_rpc("init_device") # 初始化device
-        self.collective_rpc("load_model")
+        self.collective_rpc("load_model") # 加载模型
 
     """ collective_rpc() 在这里并不是真正进行网络 RPC，而是直接调用当前进程中的 driver_worker 方法。 """
     def collective_rpc(self,

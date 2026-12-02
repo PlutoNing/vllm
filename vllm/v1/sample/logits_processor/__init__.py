@@ -164,6 +164,14 @@ def _load_custom_logitsprocs(
             _load_logitsprocs_by_fqcns(logits_processors))
 
 
+""" model runner build_logitsprocs 初始化自己的logitsprocs 
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+-> UniProcExecutor(ExecutorBase).__init__ -> UniProcExecutor._init_executor 
+-> UniProcExecutor.collective_rpc -> WorkerWrapperBase.init_device 
+-> Worker.init_device 
+-> GPUModelRunner.__init__ 
+-> build_logitsprocs"""
 def build_logitsprocs(
     vllm_config: "VllmConfig",
     device: torch.device,

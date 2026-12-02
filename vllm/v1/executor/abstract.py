@@ -69,14 +69,23 @@ class Executor(ExecutorBase):
                              f"{distributed_executor_backend}")
         return executor_class
 
+    """ 初始化 kvcache 时调用
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+    -> EngineCore._initialize_kv_caches 
+    -> UniProcExecutor(Executor).initialize_from_config """
     def initialize_from_config(self,
                                kv_cache_configs: list[KVCacheConfig]) -> None:
         """
         Initialize the KV caches and begin the model execution loop of the
         underlying workers.
         """
+        """ 将 kv_cache_configs 下发给所有 Worker，按配置分配并初始化各自的 KV Cache。
+        它让后续推理中的 Attention 能直接读写已准备好的缓存块。 """
         self.collective_rpc("initialize_from_config",
                             args=(kv_cache_configs, ))
+        """ 通知所有 Worker 编译计算图或执行模型预热，提前触发算子选择、内核加载和必要的显存分配。
+        它用于降低首次正式推理的延迟，并确保模型执行环境可用。 """
         self.collective_rpc("compile_or_warm_up_model")
 
     def register_failure_callback(self, callback: FailureCallback):
@@ -89,6 +98,7 @@ class Executor(ExecutorBase):
     def determine_available_memory(self) -> list[int]:  # in bytes
         return self.collective_rpc("determine_available_memory")
 
+    """ 通过 prc 获取各个 worker 的 KV Cache 配置 """
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         return self.collective_rpc("get_kv_cache_spec")
 
@@ -107,6 +117,7 @@ class Executor(ExecutorBase):
         output = self.collective_rpc("take_draft_token_ids")
         return output[0]
 
+    """ LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> UniProcExecutor(Executor).max_concurrent_batches """
     @property
     def max_concurrent_batches(self) -> int:
         return 1

@@ -69,6 +69,27 @@ class CachedRequestState:
         return self.output_token_ids[idx - self.num_prompt_tokens]
 
 
+""" InputBatch 是推理引擎中一个批次请求的状态容器和数据准备中心。
+它把多个并发请求的：，Token 序列与长度，KV Cache 块映射，采样参数，推测解码状态，LoRA 配置，Logits 处理规则，Pooling 参数 
+集中整理成 CPU/GPU 可高效访问的批量数据，供后续模型执行和采样使用。
+代表当前正在处理的一批请求，是一个长期复用、随请求增删不断更新的批次状态对象。
+它同时维护：
+req_id → batch 索引 的映射
+CPU 上便于调度器修改的数据
+GPU 上供算子直接读取的 Tensor
+每个请求的生成配置与运行状态
+位于调度器和模型执行器之间的数据准备层：用户请求
+   ↓
+请求调度器：选择本轮运行哪些请求
+   ↓
+InputBatch：整理批次状态、Token、KV Cache 和采样参数
+   ↓
+模型执行：Embedding → Attention / MoE → Logits
+   ↓
+Logits 处理与采样
+   ↓
+输出 Token
+"""
 class InputBatch:
 
     def __init__(
@@ -120,7 +141,7 @@ class InputBatch:
         self.num_computed_tokens_cpu = \
             self.num_computed_tokens_cpu_tensor.numpy()
 
-        # Block table.
+        # Block table. 维护每个请求的 Token 与 KV Cache 物理块之间的映射。
         self.block_table = MultiGroupBlockTable(
             max_num_reqs=max_num_reqs,
             max_model_len=max_model_len,
@@ -233,7 +254,7 @@ class InputBatch:
 
         # Internal representation of per-step batch state changes, used for
         # reordering persistent batch and generating logitsprocs batch state
-        # updates. Should reset each step.
+        # updates. Should reset each step. 记录每一步请求加入、移除和重排造成的批次变化。
         self.batch_update_builder = BatchUpdateBuilder()
 
         # TODO convert this to LogitsProcessor
@@ -252,10 +273,10 @@ class InputBatch:
         self.req_output_token_ids: list[Optional[list[int]]] = []
 
         # Store provided logitsprocs. If none are provided, initialize empty
-        # data structure
+        # data structure 管理对模型输出分数的约束和修改规则。
         self.logitsprocs = logitsprocs or LogitsProcessors()
 
-        # This is updated each time the batch constituents change.
+        # This is updated each time the batch constituents change. 把温度、Top-K、Top-P、惩罚参数等整理成采样器可使用的元数据。
         self.sampling_metadata = self._make_sampling_metadata()
 
         self.pooling_params: dict[str, PoolingParams] = {}
@@ -666,6 +687,11 @@ class InputBatch:
         if batch_update:
             self.sampling_metadata = self._make_sampling_metadata()
 
+    """
+    生成采样器可使用的元数据
+    UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc 
+    -> WorkerWrapperBase.init_device -> Worker.init_device 
+    -> GPUModelRunner.__init__ -> InputBatch.__init__ -> InputBatch._make_sampling_metadata """
     def _make_sampling_metadata(self) -> SamplingMetadata:
         num_reqs = self.num_reqs
         if not self.all_greedy:

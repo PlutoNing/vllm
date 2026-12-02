@@ -109,6 +109,7 @@ class LLMEngine:
             self.output_processor.tracer = tracer
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)
+        """ 初始化核心 engine """
         self.engine_core = EngineCoreClient.make_client(
             multiprocess_mode=multiprocess_mode,
             asyncio_mode=False,
@@ -279,6 +280,8 @@ class LLMEngine:
     def stop_profile(self):
         self.engine_core.profile(False)
 
+    """ 初始化 llm engine 差不多完成时，去除各个东西的缓存
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> LLMEngine.reset_mm_cache"""
     def reset_mm_cache(self):
         self.processor.clear_cache()
         self.engine_core.reset_mm_cache()

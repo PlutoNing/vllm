@@ -202,6 +202,14 @@ class KVCacheBlock:
                 f"next_free_block={next_block_id})")
 
 
+""" 
+初始化 scheduler 时调用，作为 kvcache manager 的核心组件，的 block pool 的 queue。
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+-> Scheduler.__init__ 
+-> KVCacheManager.__init__ -> get_kv_cache_coordinator 
+-> UnitaryKVCacheCoordinator.__init__ -> UnitaryKVCacheCoordinator(KVCacheCoordinator).__init__ 
+-> BlockPool.__init__ -> FreeKVCacheBlockQueue.__init__ """
 class FreeKVCacheBlockQueue:
     """This class organizes a list of KVCacheBlock objects to a doubly linked
     list of free blocks. We implement this class instead of using Python
@@ -668,6 +676,7 @@ def estimate_max_model_len(vllm_config: VllmConfig,
     return result
 
 
+""" 初始化 kvcache 时调用 """
 def check_enough_kv_cache_memory(vllm_config: VllmConfig,
                                  kv_cache_spec: dict[str, KVCacheSpec],
                                  available_memory: int):
@@ -1092,6 +1101,7 @@ def unify_hybrid_kv_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]):
                          "convert the KV cache specs to one unified type.")
 
 
+""" 初始化 kvcache 时调用 """
 def get_kv_cache_config(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],

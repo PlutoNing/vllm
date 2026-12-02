@@ -198,6 +198,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
 
+    """ LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+    -> UniProcExecutor(ExecutorBase).__init__ -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc 
+    -> Worker.load_model -> GPUModelRunner.load_model -> UnquantizedLinearMethod.process_weights_after_loading """
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if current_platform.is_cpu():
             from vllm.model_executor.layers.utils import (

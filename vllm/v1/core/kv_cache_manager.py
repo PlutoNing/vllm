@@ -81,6 +81,10 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple([] for _ in range(len(self.blocks))))
 
 
+""" 初始化 engine 时， 初始化完 kvcache，初始化 scheduler 时调用
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ 
+-> KVCacheManager.__init__"""
 class KVCacheManager:
 
     def __init__(
@@ -117,6 +121,7 @@ class KVCacheManager:
                 # by a factor of dcp_size × pcp_size?
                 self.block_size *= dcp_world_size
 
+        """ 主要是初始化这个东西 """
         self.coordinator = get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,

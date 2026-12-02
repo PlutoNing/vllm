@@ -97,6 +97,7 @@ class EventPublisher(ABC):
         """Shutdown the publisher."""
 
 
+""" LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ -> EventPublisherFactory.create -> NullEventPublisher(EventPublisher).__init__ """
 class NullEventPublisher(EventPublisher):
     """No-op implementation (default when disabled)."""
 
@@ -329,6 +330,7 @@ class ZmqEventPublisher(EventPublisher):
         raise ValueError("Invalid endpoint: must contain 'inproc' or 'tcp'")
 
 
+""" LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ -> EventPublisherFactory.create """
 class EventPublisherFactory:
     _registry: dict[str, Callable[..., EventPublisher]] = {
         "null": NullEventPublisher,

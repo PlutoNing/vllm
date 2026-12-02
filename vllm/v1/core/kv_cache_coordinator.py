@@ -30,6 +30,7 @@ class KVCacheCoordinator(ABC):
         self.max_model_len = max_model_len
         self.enable_caching = enable_caching
 
+        """ 初始化 block pool """
         self.block_pool = BlockPool(kv_cache_config.num_blocks, enable_caching,
                                     enable_kv_cache_events)
 
@@ -223,6 +224,12 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         return blocks, 0
 
 
+"""
+scheduler 的 kvcache coordinator，只负责一个 kvcache group
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ 
+-> KVCacheManager.__init__ -> get_kv_cache_coordinator -> UnitaryKVCacheCoordinator.__init__
+"""
 class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     """
     KV cache coordinator for models with only one KV cache group. This is the
@@ -233,6 +240,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     def __init__(self, kv_cache_config: KVCacheConfig, max_model_len: int,
                  use_eagle: bool, enable_caching: bool,
                  enable_kv_cache_events: bool, dcp_world_size: int):
+        """ 调用父类 """
         super().__init__(kv_cache_config,
                          max_model_len,
                          use_eagle,
@@ -414,6 +422,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         return hit_blocks, hit_length
 
 
+"""
+初始化 scheduler 时调用
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ 
+-> KVCacheManager.__init__ -> get_kv_cache_coordinator"""
 def get_kv_cache_coordinator(kv_cache_config: KVCacheConfig,
                              max_model_len: int, use_eagle: bool,
                              enable_caching: bool,
@@ -426,6 +439,7 @@ def get_kv_cache_coordinator(kv_cache_config: KVCacheConfig,
                                                enable_kv_cache_events,
                                                dcp_world_size=dcp_world_size)
     if len(kv_cache_config.kv_cache_groups) == 1:
+        """ 一般路径选这个 """
         return UnitaryKVCacheCoordinator(kv_cache_config,
                                          max_model_len,
                                          use_eagle,

@@ -547,5 +547,6 @@ input_preprocessor：真正执行文本和多模态输入预处理的组件。 "
             # check that chunked prefill does not truncate them
             # max_batch_len = self.scheduler_config.max_num_batched_tokens
 
+    """ LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> LLMEngine.reset_mm_cache -> Processor.clear_cache """
     def clear_cache(self) -> None:
         self.input_preprocessor.clear_cache()

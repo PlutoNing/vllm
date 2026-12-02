@@ -603,6 +603,8 @@ class WorkerWrapperBase:
             self.worker = worker_class(**kwargs) # 初始化具体的worker
             assert self.worker is not None
 
+    """ 初始化 kvcache 调用；
+    让各个 worker 根据配置初始化各自的 KV Cache。"""
     def initialize_from_config(self, kv_cache_configs: List[Any]) -> None:
         kv_cache_config = kv_cache_configs[self.rpc_rank]
         with set_current_vllm_config(self.vllm_config):

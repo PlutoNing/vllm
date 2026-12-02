@@ -84,6 +84,12 @@ class FullAttentionSpec(AttentionSpec):
     Default to None for not using sliding window attention.
     """
 
+    """ 调用栈
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+    -> EngineCore._initialize_kv_caches 
+    -> get_kv_cache_config -> check_enough_kv_cache_memory -> max_memory_usage_bytes 
+    -> FullAttentionSpec.max_memory_usage_bytes"""
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         max_model_len = vllm_config.model_config.max_model_len
         dcp_world_size = \

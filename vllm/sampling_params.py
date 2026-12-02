@@ -294,6 +294,7 @@ class SamplingParams(
             extra_args=extra_args,
         )
 
+    """ SamplingParams.__post_init__ """
     def __post_init__(self) -> None:
         # how we deal with `best_of``:
         # if `best_of`` is not set, we default to `n`;

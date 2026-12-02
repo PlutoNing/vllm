@@ -94,15 +94,18 @@ class EngineCore:
 
         self.available_gpu_memory_for_kv_cache = -1
 
-        # Setup KV Caches and update CacheConfig after profiling. 初始化KV Cache
+        # Setup KV Caches and update CacheConfig after profiling. 初始化KV Cache，
+        # 初始化完 executor 之后调用
         num_gpu_blocks, num_cpu_blocks, kv_cache_config = \
             self._initialize_kv_caches(vllm_config)
 
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         vllm_config.cache_config.num_cpu_blocks = num_cpu_blocks
+        """ 触发各个 worker 去 initialize_cache """
         self.collective_rpc("initialize_cache",
                             args=(num_gpu_blocks, num_cpu_blocks))
 
+        """ 初始化 structured output manager """
         self.structured_output_manager = StructuredOutputManager(vllm_config)
 
         # Setup scheduler.
@@ -127,7 +130,7 @@ class EngineCore:
             # chunked prefill. But do SSM models?
             logger.info("Disabling chunked prefill for model without KVCache")
             vllm_config.scheduler_config.chunked_prefill_enabled = False
-        # 创建Scheduler
+        # 创建Scheduler，初始化
         self.scheduler: SchedulerInterface = Scheduler(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
@@ -141,6 +144,7 @@ class EngineCore:
         """ 负责 EngineCore 一侧接收和缓存：图片，视频，音频，对应的多模态处理结果
 减少跨进程或重复请求时的重复传输和处理。 """
         self.mm_registry = mm_registry = MULTIMODAL_REGISTRY # 多模态处理器注册表
+        """ 初始化多模态缓存 """
         self.mm_receiver_cache = receiver_cache_from_config(
             vllm_config, mm_registry)
 
@@ -184,7 +188,7 @@ Scheduler 生成下一批
             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
         start = time.time()
 
-        # Get all kv cache needed by the model
+        # Get all kv cache needed by the model，通过 rpc 获取各个 worker 的 kv 配置
         kv_cache_specs = self.model_executor.get_kv_cache_specs()
 
         has_kv_cache = any(kv_cache_spec for kv_cache_spec in kv_cache_specs)
@@ -199,7 +203,7 @@ Scheduler 生成下一批
                 ] * len(kv_cache_specs)
             else:
                 # Profiles the peak memory usage of the model to determine how
-                # much memory can be allocated for kv cache.
+                # much memory can be allocated for kv cache.一般路径走这里
                 available_gpu_memory = (
                     self.model_executor.determine_available_memory())
                 self.available_gpu_memory_for_kv_cache = \
@@ -395,6 +399,8 @@ install_kv_semantic_hooks 一共对 vLLM V1 架构中的 6 个关键类方法做
     def profile(self, is_start: bool = True):
         self.model_executor.profile(is_start)
 
+    """ LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> LLMEngine.reset_mm_cache -> InprocClient.reset_mm_cache -> EngineCore.reset_mm_cache """
     def reset_mm_cache(self):
         # NOTE: Since this is mainly for debugging, we don't attempt to
         # re-sync the internal caches (P0 processor, P0 mirror, P1 mirror)

@@ -14,6 +14,11 @@ from vllm.v1.kv_cache_interface import (ChunkedLocalAttentionSpec,
 from vllm.v1.request import Request
 
 
+""" LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ 
+-> KVCacheManager.__init__ -> get_kv_cache_coordinator -> UnitaryKVCacheCoordinator.__init__ 
+-> UnitaryKVCacheCoordinator(KVCacheCoordinator).__init__ -> get_manager_for_kv_cache_spec 
+-> FullAttentionManager(SingleTypeKVCacheManager).__init__ """
 class SingleTypeKVCacheManager(ABC):
     """
     An abstract base class for a manager that handle the kv cache management 
@@ -663,8 +668,15 @@ spec_manager_map: dict[type[KVCacheSpec], type[SingleTypeKVCacheManager]] = {
 }
 
 
+""" 初始化 scheduler 时调用
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ 
+-> KVCacheManager.__init__ -> get_kv_cache_coordinator -> UnitaryKVCacheCoordinator.__init__ 
+-> UnitaryKVCacheCoordinator(KVCacheCoordinator).__init__ 
+-> get_manager_for_kv_cache_spec"""
 def get_manager_for_kv_cache_spec(kv_cache_spec: KVCacheSpec,
                                   **kwargs) -> SingleTypeKVCacheManager:
+    """ 一般是FullAttentionManager#1(SingleTypeKVCacheManager) """
     manager_class = spec_manager_map[type(kv_cache_spec)]
     manager = manager_class(kv_cache_spec, **kwargs)
     return manager

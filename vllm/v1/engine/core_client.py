@@ -266,6 +266,7 @@ class InprocClient(EngineCoreClient):
     def profile(self, is_start: bool = True) -> None:
         self.engine_core.profile(is_start)
 
+    """ LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> LLMEngine.reset_mm_cache -> InprocClient.reset_mm_cache """
     def reset_mm_cache(self) -> None:
         self.engine_core.reset_mm_cache()
 

@@ -278,6 +278,9 @@ class Qwen2DecoderLayer(nn.Module):
     })
 class Qwen2Model(nn.Module):
 
+    """ 加载 qwen2 模型，由子类调用
+    -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc -> Worker.load_model 
+    -> GPUModelRunner.load_model -> Qwen2ForCausalLM.__init__ -> Qwen2Model.__init__"""
     def __init__(self,
                  *,
                  vllm_config: VllmConfig,
@@ -317,6 +320,7 @@ class Qwen2Model(nn.Module):
 
         # Use the provided decoder layer type or default to Qwen2DecoderLayer
         decoder_layer_type = decoder_layer_type or Qwen2DecoderLayer
+        """ 绝大部分逻辑都花在 make layer """
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: decoder_layer_type(config=config,
@@ -329,6 +333,7 @@ class Qwen2Model(nn.Module):
         self.make_empty_intermediate_tensors = (
             make_empty_intermediate_tensors_factory(
                 ["hidden_states", "residual"], config.hidden_size))
+        """ 初始化 norm """
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -456,7 +461,13 @@ class Qwen2ForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle3):
         ],
     }
 
+    """ worker 让 runner 加载模型时调用
+    LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> UniProcExecutor(ExecutorBase).__init__ 
+    -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc -> Worker.load_model 
+    -> GPUModelRunner.load_model -> Qwen2ForCausalLM.__init__"""
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        """ 主要的逻辑花在父类的 init """
         super().__init__()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
@@ -516,6 +527,9 @@ class Qwen2ForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle3):
                                        sampling_metadata)
         return logits
 
+    """ LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> UniProcExecutor(ExecutorBase).__init__ -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc 
+    -> Worker.load_model -> GPUModelRunner.load_model -> Qwen2ForCausalLM.load_weights """
     def load_weights(self, weights: Iterable[tuple[str,
                                                    torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(

@@ -166,6 +166,7 @@ def get_masked_input_and_mask(
     return input_, ~vocab_mask
 
 
+""" qwen2 会使用这个类来初始化 embed_tokens """
 @CustomOp.register("vocab_parallel_embedding")
 class VocabParallelEmbedding(CustomOp):
     """Embedding parallelized in the vocabulary dimension.

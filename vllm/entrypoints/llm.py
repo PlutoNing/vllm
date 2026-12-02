@@ -280,6 +280,7 @@ class LLM:
         log_non_default_args(engine_args)
 
         # Create the Engine (autoselects V0 vs V1)
+        """ 创建核心 engine """
         self.llm_engine = LLMEngine.from_engine_args(
             engine_args=engine_args, usage_context=UsageContext.LLM_CLASS)
         self.engine_class = type(self.llm_engine)
@@ -328,6 +329,7 @@ class LLM:
             return SamplingParams.from_optional(**self.default_sampling_params)
         return SamplingParams()
 
+    """ LLM.generate """
     def generate(
         self,
         prompts: Union[PromptType, Sequence[PromptType]],
@@ -1454,6 +1456,7 @@ class LLM:
         assert isinstance(self.llm_engine, V1LLMEngine)
         return self.llm_engine.get_metrics()
 
+    """ 校验和添加一个新请求 20261202012458 """
     def _validate_and_add_requests(
         self,
         prompts: Union[PromptType, Sequence[PromptType]],

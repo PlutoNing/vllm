@@ -15,6 +15,12 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+"""
+在调度器初始化时创建，用于管理多模态编码器输出（如图像 embedding）的缓存，避免相同输入被重复编码。
+它以 Token 数量控制容量，并通过请求引用计数保护正在使用的数据；空间不足时，优先淘汰最早且已无请求引用的缓存。
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client 
+-> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ -> EncoderCacheManager.__init__ """
 class EncoderCacheManager:
     """Manages caching of encoder outputs for multimodal models in vLLM V1.
 
@@ -245,6 +251,8 @@ class EncoderCacheManager:
         return freed
 
 
+""" 在调度器初始化时根据模型是否支持多模态，分别计算编码器单轮执行的 Token 预算和编码器缓存的空间预算。
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ -> compute_encoder_budget """
 def compute_encoder_budget(
     model_config: "ModelConfig",
     scheduler_config: "SchedulerConfig",

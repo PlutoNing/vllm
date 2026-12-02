@@ -19,6 +19,13 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 
 
+""" 初始化 scheduler 时调用 ，作为 kvcache manager 的核心组件
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> Scheduler.__init__ 
+-> KVCacheManager.__init__ -> get_kv_cache_coordinator 
+-> UnitaryKVCacheCoordinator.__init__ 
+-> UnitaryKVCacheCoordinator(KVCacheCoordinator).__init__ 
+-> BlockPool.__init__"""
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.
     It provides methods to allocate, free and cache the kv cache blocks. The
@@ -49,6 +56,7 @@ class BlockPool:
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
+        """ 初始化 free block queue """
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
         # {block_hash: {block ID: block}}. A cached block is

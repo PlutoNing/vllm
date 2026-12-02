@@ -32,6 +32,10 @@ class BaseModelLoader(ABC):
         inplace weights loading for an already-initialized model"""
         raise NotImplementedError
 
+    """ LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+    -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ 
+    -> UniProcExecutor(ExecutorBase).__init__ -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc 
+    -> run_method -> Worker.load_model -> GPUModelRunner.load_model -> DefaultModelLoader(BaseModelLoader).load_model """
     def load_model(self, vllm_config: VllmConfig,
                    model_config: ModelConfig) -> nn.Module:
         """Load a model with the given configurations."""
@@ -42,6 +46,7 @@ class BaseModelLoader(ABC):
         target_device = torch.device(load_device)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
+                """ 调用 initialize_model 初始化模型加载模型 """
                 model = initialize_model(vllm_config=vllm_config,
                                          model_config=model_config)
 

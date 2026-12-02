@@ -13,6 +13,10 @@ if TYPE_CHECKING:
     from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 
 
+""" BatchUpdateBuilder 是用于跟踪批次状态变化并构建批次更新数据结构的辅助类。
+它帮助维护批次中请求的加入、移除和重排操作，并生成符合 logitsprocs 接口要求的批次更新数据结构。
+Worker.init_device -> GPUModelRunner.__init__ -> InputBatch.__init__ -> BatchUpdateBuilder.__init__
+"""
 class BatchUpdateBuilder:
     """Helps track persistent batch state changes and build
     a batch update data structure for logitsprocs
@@ -145,6 +149,7 @@ class BatchUpdateBuilder:
 class LogitsProcessors:
     """Encapsulates initialized logitsproc objects."""
 
+    """  """
     def __init__(
             self,
             logitsprocs: Optional[Iterator["LogitsProcessor"]] = None) -> None:

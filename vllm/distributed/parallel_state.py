@@ -1223,6 +1223,12 @@ def ensure_model_parallel_initialized(
         f"wanted: {pipeline_model_parallel_size=}")
 
 
+""" model runner 初始化调用
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ 
+-> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> UniProcExecutor(ExecutorBase).__init__ 
+-> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc -> run_method -> Worker.load_model 
+-> GPUModelRunner.load_model -> prepare_communication_buffer_for_model
+"""
 def prepare_communication_buffer_for_model(model: torch.nn.Module):
     """Prepare the communication buffer for the model.
     Traditional communication libraries like NCCL are almost

@@ -161,6 +161,10 @@ class BlockTable:
         return self.block_table_np
 
 
+""" MultiGroupBlockTable 是用于管理多个并发请求的 KV Cache 块映射的容器。
+它把每个请求的 Token 与 KV Cache 物理块之间的映射整理成 CPU/GPU 可高效访问的批量数据，供后续模型执行和采样使用。
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config -> LLMEngine.__init__ -> EngineCoreClient.make_client -> InprocClient.__init__ -> EngineCore.__init__ -> UniProcExecutor(ExecutorBase).__init__ -> UniProcExecutor._init_executor -> UniProcExecutor.collective_rpc -> WorkerWrapperBase.init_device -> Worker.init_device -> GPUModelRunner.__init__ -> InputBatch.__init__ -> MultiGroupBlockTable.__init__
+"""
 class MultiGroupBlockTable:
     """The BlockTables for each KV cache group."""
 
@@ -182,6 +186,7 @@ class MultiGroupBlockTable:
             # DCP might not be initialized in testing
             dcp_world_size = 1
 
+        # 每个请求的 KV Cache 块映射
         self.block_tables = [
             BlockTable(
                 block_size, max_num_reqs,

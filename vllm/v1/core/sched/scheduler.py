@@ -38,6 +38,11 @@ from vllm.v1.structured_output import StructuredOutputManager
 logger = init_logger(__name__)
 
 
+""" 初始化调度器
+LLM.__init__ -> LLMEngine.from_engine_args -> LLMEngine.from_vllm_config 
+-> LLMEngine.__init__ -> EngineCoreClient.make_client 
+-> InprocClient.__init__ -> EngineCore.__init__ 
+-> Scheduler.__init__"""
 class Scheduler(SchedulerInterface):
 
     def __init__(

@@ -41,7 +41,7 @@ DEFAULT_SERVE_PORT = 18765
 PHASE_RE = re.compile(r"^={10,}\s*\[\+\s*([0-9.]+)ms\]\s*(.+?)\s*={10,}\s*$")
 EVENT_PREFIX_RE = re.compile(r"^(\d{6,})\s+([0-9.]+)ms\s+\[([^\]]+)\] (.*)$")
 CALL_TARGET_RE = re.compile(
-    r"^([A-Za-z0-9_#.:\[\]<>-]+(?:\([A-Za-z0-9_.]+\))?\.[A-Za-z0-9_<>]+|"
+    r"^([A-Za-z0-9_#.:\[\]<>/-]+(?:\([A-Za-z0-9_.]+\))?\.[A-Za-z0-9_<>]+|"
     r"[A-Za-z0-9_.]+\:\:[A-Za-z0-9_.<>]+)\((.*)\)$",
     re.DOTALL,
 )
@@ -668,6 +668,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .twisty.leaf { color: var(--text-muted); cursor: default; transform: none; }
 
   .seq-tag { color: var(--text-muted); font-size: 10.5px; flex-shrink: 0; user-select: none; }
+  .thread-badge {
+    font-size: 10px; padding: 0 5px; border-radius: 3px;
+    background: rgba(192, 132, 252, 0.15); color: var(--mod-color);
+    border: 1px solid rgba(192, 132, 252, 0.35); flex-shrink: 0;
+  }
+  .bg-thread-box {
+    margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 6px;
+  }
+  .bg-thread-box > summary {
+    cursor: pointer; user-select: none; font-size: 11.5px;
+    color: var(--mod-color); padding: 3px 6px; border-radius: 4px;
+    background: rgba(192, 132, 252, 0.08); display: inline-block; margin-bottom: 4px;
+  }
+  .bg-thread-box > summary:hover { background: rgba(192, 132, 252, 0.16); }
   .dur-badge {
     font-size: 10.5px; padding: 0 5px; border-radius: 3px;
     background: var(--bg-badge); flex-shrink: 0;
@@ -772,11 +786,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="ctrl-group">
-      <label class="chk" title="隐藏 Python 首次 import 模块产生的 ::<module>() 节点">
+      <label class="chk" title="隐藏 Python 首次 import 模块产生的 ::<module>() 节点（其内部调用会自动上提保留）">
         <input type="checkbox" id="chkHideModule" checked> 隐藏 &lt;module&gt;
       </label>
-      <label class="chk" title="隐藏 vllm.utils / logger / plugins 等辅助工具函数">
-        <input type="checkbox" id="chkHideUtils" checked> 隐藏 utils/plugins
+      <label class="chk" title="隐藏 vllm.utils / logging_utils / plugins / envs 辅助包装与日志格式化节点（内部业务子调用会自动上提，不会断树）">
+        <input type="checkbox" id="chkHideUtils"> 隐藏 utils/日志/plugins
       </label>
       <select id="selMinDur" title="只显示耗时达到阈值的调用分支">
         <option value="0">耗时: 全部</option>
@@ -849,7 +863,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       nodeById.set(id, n);
       parentById.set(id, parentId);
       phaseOfNode.set(id, phaseIdx);
-      if (n[2] > 0) seqIndex.push({ seq: n[2], id });
+      if (n[2] > 0) seqIndex.push({ seq: n[2], id, thread: n[6] });
       if (n[12] && n[12].length) indexTree(n[12], id, phaseIdx);
     }
   }
@@ -857,7 +871,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   seqIndex.sort((a, b) => a.seq - b.seq);
 
   let hideModule = true;
-  let hideUtils = true;
+  let hideUtils = false;
   let minDur = 0;
   let currentMaxDepth = 2;
   let activeSideTab = kv_events.length > 0 ? "kv" : "ms";
@@ -984,13 +998,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  const NOISE_PREFIX_RE = /^vllm\.(utils|logger|plugins|envs)\b/;
+  const NOISE_PREFIX_RE = /^vllm\.(utils|logger|logging_utils|plugins|envs)\b/;
+  function isNoiseUtilNode(n) {
+    if (n[1] !== 0) return false;
+    const label = n[7] || "";
+    const loc = n[10] || "";
+    return NOISE_PREFIX_RE.test(label) || loc.startsWith("vllm/logging_utils/");
+  }
+
+  // 判断节点是否应“透明跳过（隐藏自身，但将其内部可见业务子节点平滑上提）”
+  function isTransparentSkipped(n) {
+    if (n[1] !== 0) return false;
+    const label = n[7] || "";
+    if (hideModule && label.endsWith("::<module>")) return true;
+    if (hideUtils && isNoiseUtilNode(n)) return true;
+    return false;
+  }
+
   function isNodeVisible(n) {
     const kind = n[1];
     const dur = n[5];
-    const label = n[7];
-    if (hideModule && kind === 0 && label.endsWith("::<module>")) return false;
-    if (hideUtils && kind === 0 && NOISE_PREFIX_RE.test(label)) return false;
+    if (isTransparentSkipped(n)) return false;
     if (minDur > 0 && kind === 0) {
       if (dur >= 0 && dur < minDur && !hasSlowDescendant(n, minDur)) return false;
     }
@@ -1005,20 +1033,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     return false;
   }
 
-  function getVisibleChildren(n) {
-    const raw = n[12];
+  function collectVisibleList(raw) {
     if (!raw || !raw.length) return [];
     const out = [];
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i];
-      if (hideModule && c[1] === 0 && c[7].endsWith("::<module>")) {
-        const lifted = getVisibleChildren(c);
-        for (const lc of lifted) out.push(lc);
+      if (isTransparentSkipped(c)) {
+        const lifted = collectVisibleList(c[12]);
+        for (let j = 0; j < lifted.length; j++) out.push(lifted[j]);
         continue;
       }
       if (isNodeVisible(c)) out.push(c);
     }
     return out;
+  }
+
+  function getVisibleChildren(n) {
+    return collectVisibleList(n[12]);
   }
 
   function formatLabelHtml(label) {
@@ -1056,7 +1087,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const node = nodeById.get(cur);
       if (node) {
         if (node[1] === 0) {
-          if (!(hideModule && cur !== targetId && node[7].endsWith("::<module>"))) {
+          if (cur === targetId || !isTransparentSkipped(node)) {
             frames.push(formatStackFrame(node[7]));
           }
         } else if (cur === targetId) {
@@ -1069,13 +1100,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     return frames.join(" -> ");
   }
 
-  // 查找当前节点的父函数节点（自动跳过被隐藏的 ::<module> 节点）
+  // 查找当前节点的父函数节点（自动跳过被透明隐藏上提的节点）
   function resolveParentCallNode(id) {
     let pid = parentById.get(id) || 0;
     while (pid && pid !== 0) {
       const pn = nodeById.get(pid);
       if (!pn) break;
-      if (pn[1] === 0 && !(hideModule && pn[7].endsWith("::<module>"))) {
+      if (pn[1] === 0 && !isTransparentSkipped(pn)) {
         if (pn[10]) return pn;
       }
       pid = parentById.get(pid) || 0;
@@ -1137,7 +1168,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function durBadgeHtml(dur) {
-    if (dur < 0) return "";
+    if (dur < 0) {
+      return `<span class="dur-badge dur-fast" title="后台守护线程常驻阻塞，或录制结束时尚未返回">未返回</span>`;
+    }
     let cls = "dur-fast";
     if (dur >= 100) cls = "dur-hot";
     else if (dur >= 10) cls = "dur-slow";
@@ -1287,6 +1320,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const kind = n[1];
     const seq = n[2];
     const dur = n[5];
+    const thread = n[6];
     const label = n[7];
     const args = n[8];
     const ret = n[9];
@@ -1304,7 +1338,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (isRowHighlighted(id)) {
         div.classList.add("row-hl");
       }
-      div.innerHTML = `<span class="twisty leaf">·</span><span class="seq-tag">#${String(seq).padStart(6, "0")}</span><span>${esc(label)}</span>`;
+      const tBadge = thread && thread !== "MainThread" ? `<span class="thread-badge">🧵 ${esc(thread)}</span>` : "";
+      div.innerHTML = `<span class="twisty leaf">·</span><span class="seq-tag">#${String(seq).padStart(6, "0")}</span>${tBadge}<span>${esc(label)}</span>`;
       if (kind === 2) {
         appendLocBox(div, id, "", true);
       }
@@ -1316,7 +1351,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const visChildren = getVisibleChildren(n);
     const hasKids = visChildren.length > 0;
-    const shouldOpen = hasKids && relDepth < expandLimit && (expandLimit >= 99 || visChildren.length <= 80);
+    const shouldOpen = hasKids && relDepth < expandLimit && (expandLimit >= 99 || visChildren.length <= 250);
 
     const row = document.createElement("div");
     row.className = "node-row";
@@ -1337,9 +1372,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     seqSpan.textContent = `#${String(seq).padStart(6, "0")}`;
     row.appendChild(seqSpan);
 
-    if (dur >= 0) {
-      row.insertAdjacentHTML("beforeend", durBadgeHtml(dur));
+    if (thread && thread !== "MainThread") {
+      const thSpan = document.createElement("span");
+      thSpan.className = "thread-badge";
+      thSpan.textContent = `🧵 ${thread}`;
+      thSpan.title = `并发/后台线程: ${thread}`;
+      row.appendChild(thSpan);
     }
+
+    row.insertAdjacentHTML("beforeend", durBadgeHtml(dur));
 
     if (hasKids) {
       const cntBadge = document.createElement("span");
@@ -1436,11 +1477,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const rootUl = document.createElement("ul");
       rootUl.className = "tree-ul tree-root";
 
-      for (const r of p.roots) {
-        if (!isNodeVisible(r)) continue;
-        rootUl.appendChild(createNodeLi(r, 0, expandLimit));
+      const visRoots = collectVisibleList(p.roots);
+      const hasMain = visRoots.some(r => !r[6] || r[6] === "MainThread");
+      const primaryThread = hasMain ? "MainThread" : (visRoots[0] ? visRoots[0][6] : "MainThread");
+      const bgGroups = new Map();
+
+      for (const r of visRoots) {
+        const th = r[6] || "MainThread";
+        if (th === primaryThread) {
+          rootUl.appendChild(createNodeLi(r, 0, expandLimit));
+        } else {
+          if (!bgGroups.has(th)) bgGroups.set(th, []);
+          bgGroups.get(th).push(r);
+        }
       }
       body.appendChild(rootUl);
+
+      // 将后台/并发辅助线程单独归组到卡片底部折叠区，避免穿插在主线程末尾造成序号倒跳错觉
+      for (const [thName, bgRoots] of bgGroups.entries()) {
+        const details = document.createElement("details");
+        details.className = "bg-thread-box";
+        const isTelemetry = thName.includes("usage");
+        if (!isTelemetry && expandLimit >= 99) {
+          details.open = true;
+        }
+        const firstSeq = String(bgRoots[0][2]).padStart(6, "0");
+        const summary = document.createElement("summary");
+        summary.textContent = `🧵 并发/后台线程 [${thName}] · ${bgRoots.length} 个根调用 (起始 #${firstSeq}，独立于主线程栈)`;
+        details.appendChild(summary);
+
+        const bgUl = document.createElement("ul");
+        bgUl.className = "tree-ul tree-root";
+        for (const br of bgRoots) {
+          bgUl.appendChild(createNodeLi(br, 0, expandLimit));
+        }
+        details.appendChild(bgUl);
+        body.appendChild(details);
+      }
+
       card.appendChild(body);
       frag.appendChild(card);
     });
@@ -1452,14 +1526,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const n = nodeById.get(targetId);
     if (!n) return;
 
+    let needRerender = false;
     if (hideModule && n[7].endsWith("::<module>")) {
       hideModule = false;
       document.getElementById("chkHideModule").checked = false;
-      renderAllPhases(currentMaxDepth);
+      needRerender = true;
     }
-    if (hideUtils && NOISE_PREFIX_RE.test(n[7])) {
+    if (hideUtils && isNoiseUtilNode(n)) {
       hideUtils = false;
       document.getElementById("chkHideUtils").checked = false;
+      needRerender = true;
+    }
+    if (minDur > 0 && !isNodeVisible(n)) {
+      minDur = 0;
+      document.getElementById("selMinDur").value = "0";
+      needRerender = true;
+    }
+    if (needRerender) {
       renderAllPhases(currentMaxDepth);
     }
 
@@ -1480,12 +1563,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const ancLi = domLiById.get(ancId);
       const ancNode = nodeById.get(ancId);
       if (ancLi && ancNode) {
+        const bgBox = ancLi.closest("details.bg-thread-box");
+        if (bgBox) bgBox.open = true;
         toggleNode(ancId, ancLi, ancNode, i, true);
       }
     }
 
     const targetLi = domLiById.get(targetId);
     if (!targetLi) return;
+    const bgBox = targetLi.closest("details.bg-thread-box");
+    if (bgBox) bgBox.open = true;
     const row = targetLi.querySelector(":scope > .node-row");
     if (!row) return;
 
@@ -1496,15 +1583,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function findNearestNodeBySeq(targetSeq) {
     if (!seqIndex.length) return null;
-    let lo = 0, hi = seqIndex.length - 1;
+    // 优先匹配主线程且当前未被透明隐藏的业务节点，避免误跳到后台线程或被折叠的包装层
+    const pool = seqIndex.filter(it => {
+      const nd = nodeById.get(it.id);
+      return nd && (!it.thread || it.thread === "MainThread") && !isTransparentSkipped(nd);
+    });
+    const arr = pool.length ? pool : seqIndex;
+    let lo = 0, hi = arr.length - 1;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (seqIndex[mid].seq < targetSeq) lo = mid + 1;
+      if (arr[mid].seq < targetSeq) lo = mid + 1;
       else hi = mid;
     }
-    let best = seqIndex[lo];
-    if (lo > 0 && Math.abs(seqIndex[lo - 1].seq - targetSeq) < Math.abs(best.seq - targetSeq)) {
-      best = seqIndex[lo - 1];
+    let best = arr[lo];
+    if (lo > 0 && Math.abs(arr[lo - 1].seq - targetSeq) < Math.abs(best.seq - targetSeq)) {
+      best = arr[lo - 1];
     }
     return best.id;
   }
